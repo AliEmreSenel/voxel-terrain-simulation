@@ -15,7 +15,7 @@ use winit::{
     event::*,
     event_loop::{ControlFlow, EventLoop},
     keyboard::{KeyCode, PhysicalKey},
-    window::WindowBuilder,
+    window::{CursorGrabMode, WindowBuilder},
 };
 
 use svo::{build_svo, BuildProgress, GpuSvo, PerlinWorld};
@@ -65,18 +65,23 @@ struct CameraUbo {
 #[repr(C, align(16))]
 #[derive(Clone, Copy, Debug)]
 struct WorldUbo {
-    // 16 bytes block
     root_size: f32,
-    _pad0: [f32; 3],
-    // 16 bytes block
     root_index: u32,
     node_count: u32,
     child_count: u32,
-    _pad1: u32,
-    // tail padding so total == 48 bytes (3 * 16)
-    _pad_tail: [u32; 4],
 }
 
+#[repr(C, align(16))]
+#[derive(Clone, Copy, Debug)]
+struct LightingUbo {
+    sun_dir: [f32; 4],           // xyz = direction (normalized)
+    sun_col_intensity: [f32; 4], // rgb = color, a = intensity
+}
+#[repr(C, align(16))]
+#[derive(Clone, Copy, Debug)]
+struct Palette {
+    color: [f32; 3], // xyz = direction (normalized)
+}
 fn make_fullscreen_pipeline(
     device: &wgpu::Device,
     format: wgpu::TextureFormat,
@@ -132,6 +137,28 @@ fn make_fullscreen_pipeline(
                 visibility: wgpu::ShaderStages::FRAGMENT,
                 ty: wgpu::BindingType::Buffer {
                     ty: wgpu::BufferBindingType::Storage { read_only: true },
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+            // Material Palette
+            wgpu::BindGroupLayoutEntry {
+                binding: 4,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only: true },
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+            // NEW: lighting
+            wgpu::BindGroupLayoutEntry {
+                binding: 5,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
                     has_dynamic_offset: false,
                     min_binding_size: None,
                 },
@@ -201,6 +228,22 @@ fn upload_cam(
     queue.write_buffer(cam_buf, 0, bytemuck::cast_slice(&[ubo]));
 }
 
+fn set_mouse_capture(window: &winit::window::Window, capture: bool) -> bool {
+    if capture {
+        // Try Locked; if not supported (e.g., on some Wayland setups), fall back to Confined.
+        let ok = window
+            .set_cursor_grab(CursorGrabMode::Locked)
+            .or_else(|_| window.set_cursor_grab(CursorGrabMode::Confined))
+            .is_ok();
+        window.set_cursor_visible(false);
+        ok
+    } else {
+        let _ = window.set_cursor_grab(CursorGrabMode::None);
+        window.set_cursor_visible(true);
+        true
+    }
+}
+
 fn main() {
     let cli = Cli::parse();
 
@@ -230,6 +273,26 @@ fn main() {
     );
     let t0 = Instant::now();
     let svo = build_svo(&world, cli.size, &mut prog);
+    let leafs = svo.nodes.iter().filter(|n| n.tag == 1).count();
+    let internals = svo.nodes.iter().filter(|n| n.tag == 2).count();
+    eprintln!(
+        "SVO sanity: leaves={}, internals={}, nodes={}, children={}",
+        leafs,
+        internals,
+        svo.nodes.len(),
+        svo.children.len()
+    );
+
+    if let Some(root) = svo.root {
+        let r = &svo.nodes[root as usize];
+        eprintln!(
+            "Root: tag={} mask=0b{:08b} first_child={} (children total={})",
+            r.tag,
+            r.child_mask,
+            r.first_child,
+            svo.children.len()
+        );
+    }
     if let Some(b) = &spinner {
         b.finish_with_message(format!(
             "SVO ready in {:.2?} | nodes={} child_ptrs={}",
@@ -269,8 +332,8 @@ fn main() {
     // >>>>>>> IMPORTANT: request the adapter's full limits (not the 256 MiB defaults)
     let adapter_limits = adapter.limits();
     let mut required_limits = wgpu::Limits::downlevel_defaults().using_resolution(adapter_limits);
-    required_limits.max_buffer_size = 1024 * 1024 * 1024 * 3;
-    required_limits.max_storage_buffer_binding_size = 1024 * 1024 * 1024 * 1;
+    required_limits.max_buffer_size = 1024 * 1024 * 1024 * 4;
+    required_limits.max_storage_buffer_binding_size = 1024 * 1024 * 1024 * 2;
     eprintln!(
         "GPU limits: max_buffer_size={} MB, max_storage_buffer_binding_size={} MB",
         required_limits.max_buffer_size / (1024 * 1024) as u64,
@@ -342,12 +405,19 @@ fn main() {
         label: Some("world_ubo"),
         contents: bytemuck::cast_slice(&[WorldUbo {
             root_size: gpu_svo.padded_size as f32,
-            _pad0: [0.0; 3],
             root_index: gpu_svo.root_index,
             node_count: gpu_svo.nodes.len() as u32,
             child_count: gpu_svo.children.len() as u32,
-            _pad1: 0,
-            _pad_tail: [0; 4],
+        }]),
+        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+    });
+    let sun_dir = Vec3::new(0.8, 0.4, 0.8).normalize(); // tweak to taste
+    let sun_color = [1.0, 0.97, 0.90, 1.0]; // warm + intensity in .w
+    let lighting_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("lighting_ubo"),
+        contents: bytemuck::cast_slice(&[LightingUbo {
+            sun_dir: [sun_dir.x, sun_dir.y, sun_dir.z, 0.0],
+            sun_col_intensity: sun_color,
         }]),
         usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
     });
@@ -359,6 +429,26 @@ fn main() {
     let children_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("children"),
         contents: bytemuck::cast_slice(&gpu_svo.children),
+        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+    });
+
+    let palette: Vec<Palette> = vec![
+        Palette {
+            color: [0.0, 0.0, 0.0],
+        },
+        Palette {
+            color: [0.3, 0.3, 0.3],
+        },
+        Palette {
+            color: [0.6, 0.3, 0.0],
+        },
+        Palette {
+            color: [0.3, 1.0, 0.3],
+        },
+    ];
+    let palette_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("palette"),
+        contents: bytemuck::cast_slice(&palette),
         usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
     });
 
@@ -381,6 +471,14 @@ fn main() {
             wgpu::BindGroupEntry {
                 binding: 3,
                 resource: children_buf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 4,
+                resource: palette_buf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 5,
+                resource: lighting_buf.as_entire_binding(),
             },
         ],
     });
@@ -407,8 +505,6 @@ fn main() {
 
     // Input
     let mut keys: HashSet<KeyCode> = HashSet::new();
-    let mut mouse_pressed = false;
-    let mut last_mouse = Vec2::ZERO;
 
     // timing
     let mut last_frame = Instant::now();
@@ -417,9 +513,38 @@ fn main() {
     let window_c = window.clone();
     let queue_c = queue.clone();
 
+    // Mouse capture state
+    let mut mouse_captured = true;
+    let _ = set_mouse_capture(window_c.as_ref(), true);
+    // Optional: small dead zone/sensitivity
+    let mouse_sensitivity: f32 = 0.0025;
+
     event_loop
         .run(move |event, elwt| {
             match event {
+                // Raw mouse delta when captured
+                Event::DeviceEvent {
+                    event: DeviceEvent::MouseMotion { delta },
+                    ..
+                } => {
+                    if mouse_captured {
+                        // delta: (dx, dy) in logical pixels
+                        yaw -= (delta.0 as f32) * mouse_sensitivity;
+                        pitch -= (delta.1 as f32) * mouse_sensitivity;
+                        pitch = pitch.clamp(-1.5, 1.5);
+                        upload_cam(
+                            queue_c.as_ref(),
+                            &cam_buf,
+                            cam_pos,
+                            yaw,
+                            pitch,
+                            gpu_svo.padded_size as f32,
+                            config.width as f32 / config.height as f32,
+                        );
+                        window_c.request_redraw();
+                    }
+                }
+
                 Event::WindowEvent { event, .. } => match event {
                     WindowEvent::CloseRequested => elwt.exit(),
                     WindowEvent::Resized(size) => {
@@ -436,8 +561,13 @@ fn main() {
                                 gpu_svo.padded_size as f32,
                                 config.width as f32 / config.height as f32,
                             );
-                            // redraw after resize
                             window_c.request_redraw();
+                        }
+                    }
+                    WindowEvent::Focused(f) => {
+                        // Reapply capture on refocus if it was on
+                        if f && mouse_captured {
+                            let _ = set_mouse_capture(window_c.as_ref(), true);
                         }
                     }
                     WindowEvent::KeyboardInput {
@@ -452,7 +582,13 @@ fn main() {
                         let pressed = state == ElementState::Pressed;
                         if let PhysicalKey::Code(code) = physical_key {
                             if pressed {
-                                keys.insert(code);
+                                // Toggle capture with F1
+                                if code == KeyCode::F1 {
+                                    mouse_captured = !mouse_captured;
+                                    let _ = set_mouse_capture(window_c.as_ref(), mouse_captured);
+                                } else {
+                                    keys.insert(code);
+                                }
                             } else {
                                 keys.remove(&code);
                             }
@@ -460,32 +596,6 @@ fn main() {
                                 elwt.exit();
                             }
                         }
-                    }
-                    WindowEvent::MouseInput {
-                        state,
-                        button: MouseButton::Left,
-                        ..
-                    } => {
-                        mouse_pressed = state == ElementState::Pressed;
-                    }
-                    WindowEvent::CursorMoved { position, .. } => {
-                        let p = Vec2::new(position.x as f32, position.y as f32);
-                        if mouse_pressed {
-                            let delta = (p - last_mouse) * 0.005;
-                            yaw -= delta.x;
-                            pitch = (pitch + delta.y).clamp(-1.5, 1.5);
-                            upload_cam(
-                                queue_c.as_ref(),
-                                &cam_buf,
-                                cam_pos,
-                                yaw,
-                                pitch,
-                                gpu_svo.padded_size as f32,
-                                config.width as f32 / config.height as f32,
-                            );
-                            window_c.request_redraw();
-                        }
-                        last_mouse = p;
                     }
                     // draw on RedrawRequested
                     WindowEvent::RedrawRequested => {
@@ -518,10 +628,10 @@ fn main() {
                         if keys.contains(&KeyD) {
                             cam_pos += right * speed;
                         }
-                        if keys.contains(&KeyQ) {
+                        if keys.contains(&ShiftLeft) {
                             cam_pos -= up * speed;
                         }
-                        if keys.contains(&KeyE) {
+                        if keys.contains(&Space) {
                             cam_pos += up * speed;
                         }
 
@@ -599,6 +709,7 @@ unsafe impl bytemuck::Zeroable for CameraUbo {}
 unsafe impl bytemuck::Pod for CameraUbo {}
 unsafe impl bytemuck::Zeroable for WorldUbo {}
 unsafe impl bytemuck::Pod for WorldUbo {}
-unsafe impl bytemuck::Zeroable for svo::GpuNode {}
-unsafe impl bytemuck::Pod for svo::GpuNode {}
-
+unsafe impl bytemuck::Zeroable for Palette {}
+unsafe impl bytemuck::Pod for Palette {}
+unsafe impl bytemuck::Zeroable for LightingUbo {}
+unsafe impl bytemuck::Pod for LightingUbo {}
