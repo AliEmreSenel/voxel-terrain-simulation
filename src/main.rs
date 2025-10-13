@@ -20,6 +20,8 @@ use winit::{
 
 use svo::{build_svo, BuildProgress, GpuSvo, PerlinWorld};
 
+use crate::svo::build_svo_par;
+
 #[derive(Parser, Debug)]
 #[command(
     name = "svo_gpu",
@@ -59,7 +61,8 @@ struct Cli {
 #[derive(Clone, Copy, Debug)]
 struct CameraUbo {
     inv_view_proj: [[f32; 4]; 4],
-    cam_pos: [f32; 4], // xyz + pad
+    cam_pos: [f32; 3], // xyz + pad
+    render_mode: u32,
 }
 
 #[repr(C, align(16))]
@@ -210,6 +213,7 @@ fn upload_cam(
     pitch: f32,
     root_size: f32,
     aspect: f32,
+    render_mode: u32,
 ) {
     let dir = Vec3::new(
         pitch.cos() * yaw.sin(),
@@ -223,7 +227,8 @@ fn upload_cam(
     let inv_vp = (proj * view).inverse();
     let ubo = CameraUbo {
         inv_view_proj: inv_vp.to_cols_array_2d(),
-        cam_pos: [cam_pos.x, cam_pos.y, cam_pos.z, 0.0],
+        cam_pos: [cam_pos.x, cam_pos.y, cam_pos.z],
+        render_mode: render_mode,
     };
     queue.write_buffer(cam_buf, 0, bytemuck::cast_slice(&[ubo]));
 }
@@ -272,7 +277,7 @@ fn main() {
         cli.cave_threshold,
     );
     let t0 = Instant::now();
-    let svo = build_svo(&world, cli.size, &mut prog);
+    let svo = build_svo_par(&world, cli.size, &mut prog);
     let leafs = svo.nodes.iter().filter(|n| n.tag == 1).count();
     let internals = svo.nodes.iter().filter(|n| n.tag == 2).count();
     eprintln!(
@@ -501,10 +506,12 @@ fn main() {
         pitch,
         gpu_svo.padded_size as f32,
         config.width as f32 / config.height as f32,
+        0,
     );
 
     // Input
     let mut keys: HashSet<KeyCode> = HashSet::new();
+    let mut key_just_pressed: HashSet<KeyCode> = HashSet::new();
 
     // timing
     let mut last_frame = Instant::now();
@@ -518,6 +525,7 @@ fn main() {
     let _ = set_mouse_capture(window_c.as_ref(), true);
     // Optional: small dead zone/sensitivity
     let mouse_sensitivity: f32 = 0.0025;
+    let mut render_mode = 0;
 
     event_loop
         .run(move |event, elwt| {
@@ -540,6 +548,7 @@ fn main() {
                             pitch,
                             gpu_svo.padded_size as f32,
                             config.width as f32 / config.height as f32,
+                            render_mode,
                         );
                         window_c.request_redraw();
                     }
@@ -560,6 +569,7 @@ fn main() {
                                 pitch,
                                 gpu_svo.padded_size as f32,
                                 config.width as f32 / config.height as f32,
+                                render_mode,
                             );
                             window_c.request_redraw();
                         }
@@ -588,6 +598,7 @@ fn main() {
                                     let _ = set_mouse_capture(window_c.as_ref(), mouse_captured);
                                 } else {
                                     keys.insert(code);
+                                    key_just_pressed.insert(code);
                                 }
                             } else {
                                 keys.remove(&code);
@@ -613,9 +624,12 @@ fn main() {
                         .normalize();
                         let right = dir.cross(Vec3::Y).normalize();
                         let up = Vec3::Y;
-                        let speed = 500.0 * dt;
+                        let mut speed = 100.0 * dt;
 
                         use winit::keyboard::KeyCode::*;
+                        if keys.contains(&ControlLeft) {
+                            speed *= 5.0;
+                        }
                         if keys.contains(&KeyW) {
                             cam_pos += dir * speed;
                         }
@@ -634,6 +648,9 @@ fn main() {
                         if keys.contains(&Space) {
                             cam_pos += up * speed;
                         }
+                        if key_just_pressed.contains(&KeyM) {
+                            render_mode = (render_mode + 1) % 2;
+                        }
 
                         upload_cam(
                             queue_c.as_ref(),
@@ -643,6 +660,7 @@ fn main() {
                             pitch,
                             gpu_svo.padded_size as f32,
                             config.width as f32 / config.height as f32,
+                            render_mode,
                         );
 
                         // Render
@@ -689,6 +707,7 @@ fn main() {
                         }
                         queue_c.submit(Some(encoder.finish()));
                         frame.present();
+                        key_just_pressed.clear();
                     }
                     _ => {}
                 },

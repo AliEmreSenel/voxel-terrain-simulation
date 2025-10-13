@@ -2,7 +2,8 @@
 // ---------- Camera UBO ----------
 struct Camera {
   inv_view_proj : mat4x4<f32>,
-  cam_pos : vec4<f32>, // xyz + pad
+  cam_pos : vec3<f32>, // xyz + pad
+  render_mode: u32,
 };
 @group(0) @binding(0) var<uniform> UCam : Camera;
 
@@ -17,10 +18,11 @@ struct World {
 
 // ---------- Nodes/Children storage ----------
 struct Node {
-  tag         : u32,   // 1=leaf, 2=internal
-  mask        : u32,   // present children mask
   first_child : u32,   // index into Child[]
-  value       : u32,   // low 32 bits of payload
+  data : u32, // tag: u8, mask: u8, value: u16
+//  tag         : u8,   // 1=leaf, 2=internal
+//  mask        : u8,   // present children mask
+//  value       : u16,   // low 32 bits of payload
 };
 @group(0) @binding(2) var<storage, read> Nodes : array<Node>;
 @group(0) @binding(3) var<storage, read> Child : array<u32>;
@@ -97,10 +99,10 @@ fn trace_shadow(ro: vec3<f32>, rd: vec3<f32>) -> bool {
     if (e.tmax < e.tmin) { continue; }
 
     let n = Nodes[e.idx];
-    if (n.tag == 1u) {
+    if ((n.data & 0x01000000) > 0) {
       return true; // occluded
     }
-    if (n.tag == 2u) {
+    if ((n.data & 0x02000000) > 0) {
       let size = e.bmax - e.bmin;
       let half = size * 0.5;
       let base = e.bmin;
@@ -113,7 +115,7 @@ fn trace_shadow(ro: vec3<f32>, rd: vec3<f32>) -> bool {
       var cnt: i32 = 0;
 
       for (var oct: u32 = 0u; oct < 8u; oct = oct + 1u) {
-        if ((n.mask & (1u << oct)) == 0u) { continue; }
+        if ((n.data & (1u << (oct + 16))) == 0u) { continue; }
         let ox = select(0.0, half.x, (oct & 1u) != 0u);
         let oy = select(0.0, half.y, (oct & 2u) != 0u);
         let oz = select(0.0, half.z, (oct & 4u) != 0u);
@@ -125,7 +127,7 @@ fn trace_shadow(ro: vec3<f32>, rd: vec3<f32>) -> bool {
         let t0 = max(isect.x, e.tmin);
         let t1 = min(isect.y, e.tmax);
         if (t1 >= max(t0, 0.0)) {
-          let rank = rank_bits(n.mask, oct);
+          let rank = rank_bits(n.data, oct + 16);
           let child = Child[n.first_child + rank];
 
           // insertion sort by t0
@@ -154,7 +156,27 @@ fn trace_shadow(ro: vec3<f32>, rd: vec3<f32>) -> bool {
 }
 
 
+// ---------- Small integer hash -> [0,1) ----------
+fn hash_u32(x: u32) -> u32 {
+  var h = x;
+  h ^= h >> 16u;  h *= 0x7feb352du;
+  h ^= h >> 15u;  h *= 0x846ca68bu;
+  h ^= h >> 16u;
+  return h;
+}
+fn hash3_u32(p: vec3<u32>) -> u32 {
+  var h = p.x * 0x8da6b343u; // large distinct odd constants
+  h ^= p.y * 0xd8163841u;
+  h ^= p.z * 0xcb1ab31fu;
+  return hash_u32(h);
+}
+fn hash01_from_u32(h: u32) -> f32 {
+  // Convert to [0,1). 1/2^32 with f32 precision is fine here.
+  return f32(h) * (1.0 / 4294967296.0);
+}
+const HASH_CELL_SIZE : f32 = 1.0; // world-space size of one hash cell; tune to taste
 
+fn Heat(x: f32) -> vec3<f32> { return sin(clamp(x, 0.0, 1.0) * 3.0 - vec3(1, 2, 3)) * 0.5 + 0.5; }
 // ---------- Fragment (primary ray + hard shadows) ----------
 @fragment
 fn fs_ray_octree(in: VSOut) -> @location(0) vec4<f32> {
@@ -162,7 +184,7 @@ fn fs_ray_octree(in: VSOut) -> @location(0) vec4<f32> {
   let ndc = vec4<f32>(in.uv*2.0-1.0, 1.0, 1.0);
   let world_far = (UCam.inv_view_proj * ndc);
   let p_far = world_far.xyz / world_far.w;
-  let ro = UCam.cam_pos.xyz;
+  let ro = UCam.cam_pos;
   let rd = normalize(p_far - ro);
 
   let bbox_min = vec3<f32>(0.0);
@@ -177,6 +199,7 @@ fn fs_ray_octree(in: VSOut) -> @location(0) vec4<f32> {
   // Stack-based traversal
   var S: array<StackEntry, 64>;
   var sp: i32 = 0;
+  var d: i32 = 0;
 
   let root = UWorld.root_index;
   let root_entry = intersect_aabb(ro, rd, bbox_min, bbox_max);
@@ -194,17 +217,47 @@ fn fs_ray_octree(in: VSOut) -> @location(0) vec4<f32> {
 
     let n = Nodes[e.idx];
 
-    if (n.tag == 1u) {
-      hit_t = max(e.tmin, 0.0);
+
+
+    if ((n.data & 0x01000000) > 0) {
+      hit_t   = max(e.tmin, 0.0);
       hit_bmin = e.bmin;
       hit_bmax = e.bmax;
 
-      // simple material from value (low 32 bits): hash to a color
-      hit_col = Palette[n.value];
+      var albedo = Palette[n.data & 0xFFFF];
+
+      // --- FIXED WORLD GRID (LOD-independent) ---
+      // Use the voxel's world-space center, quantized to a constant cell size.
+      let center = 0.5 * (hit_bmin + hit_bmax);
+
+      // Choose cell size:
+      //   (A) constant: let cell = HASH_CELL_SIZE;
+      //   (B) derived:  let cell = hash_cell_size();
+      let cell = HASH_CELL_SIZE;
+
+      let g = vec3<u32>(
+        u32(floor(center.x / cell)),
+        u32(floor(center.y / cell)),
+        u32(floor(center.z / cell))
+      );
+
+      // Hash -> [-0.5, 0.5)
+      let j = hash01_from_u32(hash3_u32(g)) - 0.5;
+
+      // Small, stable tint (±8%), identical regardless of voxel size/LOD
+      let strength: f32 = 0.28;
+      albedo = clamp(albedo * (1.0 + strength * j), vec3<f32>(0.0), vec3<f32>(1.0));
+
+      if(UCam.render_mode == 0){
+          hit_col = albedo;
+      }else{
+          hit_col = Heat(f32(d)/128.0f);
+      }
       break;
     }
 
-    if (n.tag == 2u) {
+    if ((n.data & 0x02000000) > 0) {
+            d += 1;
       let size = e.bmax - e.bmin;
       let half = size * 0.5;
       let base = e.bmin;
@@ -217,7 +270,7 @@ fn fs_ray_octree(in: VSOut) -> @location(0) vec4<f32> {
       var cnt: i32 = 0;
 
       for (var oct: u32 = 0u; oct < 8u; oct = oct + 1u) {
-        if ((n.mask & (1u << oct)) == 0u) { continue; }
+        if ((n.data & (1u << (oct + 16))) == 0u) { continue; }
         let ox = select(0.0, half.x, (oct & 1u) != 0u);
         let oy = select(0.0, half.y, (oct & 2u) != 0u);
         let oz = select(0.0, half.z, (oct & 4u) != 0u);
@@ -226,7 +279,7 @@ fn fs_ray_octree(in: VSOut) -> @location(0) vec4<f32> {
 
         let isect = intersect_aabb(ro, rd, cmin, cmax);
         if (isect.y >= max(isect.x, 0.0)) {
-          let rank = rank_bits(n.mask, oct);
+          let rank = rank_bits(n.data, oct + 16);
           let child = Child[n.first_child + rank];
 
           // insertion sort by tnear
