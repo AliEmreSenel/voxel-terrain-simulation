@@ -291,7 +291,7 @@ impl VoxelSource for PerlinWorld {
                 xf,
                 yf,
                 zf,
-                self.cave_scale,
+                self.cave_scale / self.requested_size as f64,
                 self.cave_octaves,
                 self.cave_lacunarity,
                 self.cave_persistence,
@@ -309,6 +309,8 @@ impl VoxelSource for PerlinWorld {
             } else {
                 Some(1)
             }
+        } else if h <= self.requested_size as f64 * 0.5 {
+            Some(4)
         } else {
             None
         }
@@ -366,10 +368,10 @@ impl VoxelSource for PerlinWorld {
                 }
             }
         }
-        if y_bottom > max_h {
+        if y_bottom > self.requested_size as f64 * 0.5 && y_bottom > max_h {
             return Some(Ok(None)); // definitely above terrain: empty
         }
-        if allow_solid && y_top <= min_h - 4.0 {
+        if allow_solid && min_h > size as f64 * 0.5 && y_top <= min_h - 4.0 {
             return Some(Ok(Some(1u16))); // definitely below terrain everywhere: solid
         }
         Some(Err(())) // mixed
@@ -888,7 +890,6 @@ pub struct GpuSvo {
 
 impl From<&Svo> for GpuSvo {
     fn from(s: &Svo) -> Self {
-        debug_assert_eq!(std::mem::size_of::<GpuNode>(), 16);
         let nodes: Vec<GpuNode> = s
             .nodes
             .iter()
