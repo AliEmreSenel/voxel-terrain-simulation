@@ -26,7 +26,7 @@ struct Node {
 };
 @group(0) @binding(2) var<storage, read> Nodes : array<Node>;
 @group(0) @binding(3) var<storage, read> Child : array<u32>;
-@group(0) @binding(4) var<storage, read> Palette: array<vec3<f32>>;
+@group(0) @binding(4) var<storage, read> Palette: array<vec4<f32>>;
 
 // ---------- Lighting UBO (2 * vec4 = 32 bytes, explicit; avoids padding pitfalls) ----------
 struct Lighting {
@@ -206,7 +206,7 @@ fn fs_ray_octree(in: VSOut) -> @location(0) vec4<f32> {
   push(&S, &sp, StackEntry(root, bbox_min, bbox_max, root_entry.x, root_entry.y));
 
   var hit_t: f32 = 1e30;
-  var hit_col: vec3<f32> = vec3<f32>(0.0);
+  var hit_col: vec4<f32> = vec4<f32>(0.0);
   var hit_bmin: vec3<f32> = vec3<f32>(0.0);
   var hit_bmax: vec3<f32> = vec3<f32>(0.0);
 
@@ -246,12 +246,12 @@ fn fs_ray_octree(in: VSOut) -> @location(0) vec4<f32> {
 
       // Small, stable tint (±8%), identical regardless of voxel size/LOD
       let strength: f32 = 0.28;
-      albedo = clamp(albedo * (1.0 + strength * j), vec3<f32>(0.0), vec3<f32>(1.0));
+      albedo = clamp(albedo * (1.0 + strength * j), vec4<f32>(0.0), vec4<f32>(1.0));
 
       if(UCam.render_mode == 0){
           hit_col = albedo;
       }else{
-          hit_col = Heat(f32(d)/128.0f);
+          hit_col = vec4<f32>(Heat(f32(d)/128.0f), 0.0);
       }
       break;
     }
@@ -343,8 +343,8 @@ fn fs_ray_octree(in: VSOut) -> @location(0) vec4<f32> {
   let occluded = trace_shadow(ro + rd * hit_t + nrm * eps, L);
 
   let sun_rgb = ULight.sun_col_intensity.xyz * ULight.sun_col_intensity.w;
-  let ambient = vec3<f32>(0.12, 0.12, 0.13);
+  let ambient = vec3<f32>(0.08, 0.08, 0.08);
 
-  let lit = ambient * hit_col + (select(1.0, 0.0, occluded) * NdotL) * sun_rgb * hit_col;
+  let lit = ambient * hit_col.xyz + (select(1.0, 0.0, occluded) * NdotL) * sun_rgb * hit_col.xyz;
   return vec4<f32>(lit, 1.0);
 }

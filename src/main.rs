@@ -80,10 +80,10 @@ struct LightingUbo {
     sun_dir: [f32; 4],           // xyz = direction (normalized)
     sun_col_intensity: [f32; 4], // rgb = color, a = intensity
 }
-#[repr(C, align(16))]
+#[repr(C)]
 #[derive(Clone, Copy, Debug)]
 struct Palette {
-    color: [f32; 3], // xyz = direction (normalized)
+    color: [f32; 4], // xyz = direction (normalized)
 }
 fn make_fullscreen_pipeline(
     device: &wgpu::Device,
@@ -439,16 +439,19 @@ fn main() {
 
     let palette: Vec<Palette> = vec![
         Palette {
-            color: [0.0, 0.0, 0.0],
+            color: [0.0, 0.0, 0.0, 0.0],
         },
         Palette {
-            color: [0.3, 0.3, 0.3],
+            color: [0.3, 0.3, 0.3, 1.0],
         },
         Palette {
-            color: [0.6, 0.3, 0.0],
+            color: [0.6, 0.3, 0.0, 1.0],
         },
         Palette {
-            color: [0.3, 1.0, 0.3],
+            color: [0.3, 1.0, 0.3, 1.0],
+        },
+        Palette {
+            color: [0.0, 0.3, 1.0, 0.5],
         },
     ];
     let palette_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
