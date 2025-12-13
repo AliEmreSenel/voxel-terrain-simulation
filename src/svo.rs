@@ -60,13 +60,6 @@ impl BuildProgress {
         self.maybe();
     }
     #[inline]
-    pub fn add_internal(&mut self, present: u32) {
-        self.internals += 1;
-        self.nodes += 1;
-        self.child_ptrs += present as u64;
-        self.maybe();
-    }
-    #[inline]
     pub fn add_empty(&mut self) {
         self.empties += 1;
         self.maybe();
@@ -128,13 +121,11 @@ pub trait VoxelSource {
 
 pub struct PerlinWorld {
     pub requested_size: u32,
-    pub seed: u32,
     pub terrain_scale: f64,
     pub height_fraction: f64,
     pub cave_scale: f64,
     pub cave_threshold: f64,
 
-    // NEW: fractal controls (with sane defaults)
     pub height_octaves: u32,
     pub height_persistence: f64,
     pub height_lacunarity: f64,
@@ -211,35 +202,21 @@ impl PerlinWorld {
     ) -> Self {
         Self {
             requested_size,
-            seed,
             terrain_scale,
             height_fraction,
             cave_scale,
             cave_threshold,
-            // NEW defaults
+
             height_octaves: 5,
             height_persistence: 0.5,
             height_lacunarity: 2.0,
             cave_octaves: 4,
             cave_persistence: 0.5,
             cave_lacunarity: 2.0,
+
             h2d: Perlin::new(seed),
             c3d: Perlin::new(seed.wrapping_mul(1664525).wrapping_add(1013904223)),
         }
-    }
-
-    // Optional fluent setters so you don't break call sites:
-    pub fn with_height_fractal(mut self, oct: u32, persistence: f64, lacunarity: f64) -> Self {
-        self.height_octaves = oct.max(1);
-        self.height_persistence = persistence;
-        self.height_lacunarity = lacunarity;
-        self
-    }
-    pub fn with_cave_fractal(mut self, oct: u32, persistence: f64, lacunarity: f64) -> Self {
-        self.cave_octaves = oct.max(1);
-        self.cave_persistence = persistence;
-        self.cave_lacunarity = lacunarity;
-        self
     }
 
     #[inline]
@@ -251,10 +228,6 @@ impl PerlinWorld {
         let s = self.requested_size as f64;
         let h_max = (self.height_fraction.clamp(0.0, 1.0) * s).max(1.0);
 
-        // OLD: single octave
-        // let n = self.h2d.get([x * self.terrain_scale, z * self.terrain_scale]);
-
-        // NEW: multi-octave fBm
         let n = fbm2d(
             &self.h2d,
             x,
@@ -282,10 +255,7 @@ impl VoxelSource for PerlinWorld {
         let mut solid = yf <= h;
 
         if solid && self.cave_scale > 0.0 {
-            // OLD: single octave
-            // let n3 = self.c3d.get([xf * self.cave_scale, yf * self.cave_scale, zf * self.cave_scale]);
 
-            // NEW: multi-octave fBm
             let n3 = fbm3d(
                 &self.c3d,
                 xf,
@@ -380,173 +350,9 @@ impl VoxelSource for PerlinWorld {
 
 /* ==================== Deferred-commit builder ==================== */
 
-/// Result of attempting to build a subtree without committing allocations yet.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Out {
-    Empty,
-    Leaf(u16),
-    Node(u32),
-}
-
-pub fn build_svo<S: VoxelSource>(src: &S, requested_size: u32, prog: &mut BuildProgress) -> Svo {
-    let padded = requested_size.next_power_of_two();
-    let mut svo = Svo {
-        nodes: Vec::new(),
-        children: Vec::new(),
-        root: None,
-        padded_size: padded,
-        requested_size,
-    };
-
-    fn build_rec<S: VoxelSource>(
-        svo: &mut Svo,
-        src: &S,
-        x0: u32,
-        y0: u32,
-        z0: u32,
-        size: u32,
-        prog: &mut BuildProgress,
-    ) -> Out {
-        // 1) Oracle first (definitive)
-        if let Some(h) = src.uniform_hint(x0, y0, z0, size) {
-            match h {
-                Ok(None) => {
-                    prog.add_empty();
-                    return Out::Empty;
-                }
-                Ok(Some(v)) => {
-                    return Out::Leaf(v);
-                }
-                Err(()) => {} // mixed, continue
-            }
-        }
-
-        // 2) Base case
-        if size == 1 {
-            if let Some(v) = src.voxel(x0, y0, z0) {
-                return Out::Leaf(v);
-            }
-            prog.add_empty();
-            return Out::Empty;
-        }
-
-        // 3) Subdivide (deferred)
-        let h = size / 2;
-        let mut kids: [Out; 8] = [Out::Empty; 8];
-        let mut mask: u8 = 0;
-        for oct in 0..8 {
-            let dx = if (oct & 1) != 0 { h } else { 0 };
-            let dy = if (oct & 2) != 0 { h } else { 0 };
-            let dz = if (oct & 4) != 0 { h } else { 0 };
-            let out = build_rec(svo, src, x0 + dx, y0 + dy, z0 + dz, h, prog);
-            kids[oct] = out;
-            if !matches!(out, Out::Empty) {
-                mask |= 1 << oct;
-            }
-        }
-
-        // 4) Fast exits
-        if mask == 0 {
-            // all empty
-            return Out::Empty;
-        }
-
-        // 5) Merge: if all 8 are Leaf with the same value, collapse to single Leaf
-        let mut all_leaf = true;
-        let mut first_val: Option<u16> = None;
-        for oct in 0..8 {
-            match kids[oct] {
-                Out::Leaf(v) => match first_val {
-                    None => first_val = Some(v),
-                    Some(fv) if fv != v => {
-                        all_leaf = false;
-                        break;
-                    }
-                    _ => {}
-                },
-                _ => {
-                    all_leaf = false;
-                    break;
-                }
-            }
-        }
-        if all_leaf {
-            return Out::Leaf(first_val.unwrap());
-        }
-
-        // 6) Commit: need a real internal node
-        let first_child_ptr = svo.children.len() as u32;
-
-        // Append present children in octant order; allocate Leaf nodes as needed
-        for oct in 0..8 {
-            match kids[oct] {
-                Out::Empty => {}
-                Out::Leaf(v) => {
-                    let idx = svo.nodes.len() as u32;
-                    svo.nodes.push(Node {
-                        tag: 1,
-                        child_mask: 0,
-                        first_child: 0,
-                        value: v,
-                    });
-                    svo.children.push(idx);
-                    prog.add_leaf();
-                }
-                Out::Node(idx) => {
-                    svo.children.push(idx);
-                }
-            }
-        }
-
-        let idx = svo.nodes.len() as u32;
-        svo.nodes.push(Node {
-            tag: 2,
-            child_mask: mask,
-            first_child: first_child_ptr,
-            value: 0,
-        });
-        prog.add_internal(mask.count_ones());
-        Out::Node(idx)
-    }
-
-    let t0 = Instant::now();
-    let out = build_rec(&mut svo, src, 0, 0, 0, padded, prog);
-    svo.root = match out {
-        Out::Empty => {
-            prog.add_empty();
-            None
-        }
-        Out::Leaf(v) => {
-            let idx = svo.nodes.len() as u32;
-            svo.nodes.push(Node {
-                tag: 1,
-                child_mask: 0,
-                first_child: 0,
-                value: v,
-            });
-            prog.add_leaf();
-            Some(idx)
-        }
-        Out::Node(i) => Some(i),
-    };
-
-    eprintln!(
-        "SVO built in {:.2?}: nodes={}, child_ptrs={}, ~{:.2} MB (root={:?})",
-        t0.elapsed(),
-        svo.nodes.len(),
-        svo.children.len(),
-        (svo.nodes.len() * std::mem::size_of::<Node>()
-            + svo.children.len() * std::mem::size_of::<u32>()) as f64
-            / (1024.0 * 1024.0),
-        svo.root
-    );
-    prog.finish();
-    svo
-}
 
 // ========= parallel builder (add below your existing code) =========
 use rayon::join;
-use rayon::prelude::*;
 
 // tune: below this cube size we switch to serial to avoid overhead
 const PAR_CUTOFF: u32 = 32;
@@ -569,25 +375,9 @@ enum OutPar {
     Tree(Subtree),
 }
 
-impl Subtree {
-    #[inline]
-    fn with_leaf(v: u16) -> Self {
-        let mut st = Subtree::default();
-        st.nodes.push(Node {
-            tag: 1,
-            child_mask: 0,
-            first_child: 0,
-            value: v,
-        });
-        st.root = Some(0);
-        st.leaves = 1;
-        st
-    }
-}
-
 #[inline]
 fn merge8(
-    mut kids: [OutPar; 8],
+    kids: [OutPar; 8],
     // returns either Empty, Leaf, or an internal node Subtree assembled from kids
 ) -> OutPar {
     // mask of present children + quick exits
@@ -786,7 +576,6 @@ fn build_rec_parallel<S: VoxelSource + Sync>(
         },
     );
 
-    // ⬇️ move, not copy
     let [k0, k1, k2, k3] = a;
     let [k4, k5, k6, k7] = b;
     let kids: [OutPar; 8] = [k0, k1, k2, k3, k4, k5, k6, k7];

@@ -1,7 +1,7 @@
 mod svo;
 
 use clap::Parser;
-use glam::{Mat4, Vec2, Vec3};
+use glam::{Mat4, Vec3};
 use indicatif::{ProgressBar, ProgressStyle};
 use pollster::block_on;
 use std::{
@@ -18,7 +18,7 @@ use winit::{
     window::{CursorGrabMode, WindowBuilder},
 };
 
-use svo::{build_svo, BuildProgress, GpuSvo, PerlinWorld};
+use svo::{BuildProgress, GpuSvo, PerlinWorld};
 
 use crate::svo::build_svo_par;
 
