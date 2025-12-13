@@ -595,17 +595,29 @@ fn main() {
                         let pressed = state == ElementState::Pressed;
                         if let PhysicalKey::Code(code) = physical_key {
                             if pressed {
-                                // Toggle capture with F1
-                                if code == KeyCode::F1 {
-                                    mouse_captured = !mouse_captured;
-                                    let _ = set_mouse_capture(window_c.as_ref(), mouse_captured);
-                                } else {
-                                    keys.insert(code);
-                                    key_just_pressed.insert(code);
+                                match code {
+                                    // Toggle mouse capture with F1 or P
+                                    KeyCode::F1 | KeyCode::KeyP => {
+                                        mouse_captured = !mouse_captured;
+                                        let _ =
+                                            set_mouse_capture(window_c.as_ref(), mouse_captured);
+                                    }
+                                    // q closes the window
+                                    KeyCode::KeyQ => {
+                                        elwt.exit();
+                                    }
+                                    _ => {
+                                        // normal key handling
+                                        keys.insert(code);
+                                        key_just_pressed.insert(code);
+                                    }
                                 }
                             } else {
+                                // key released
                                 keys.remove(&code);
                             }
+
+                            // Escape still closes as well
                             if let KeyCode::Escape = code {
                                 elwt.exit();
                             }
