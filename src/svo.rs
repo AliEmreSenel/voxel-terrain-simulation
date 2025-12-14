@@ -255,7 +255,6 @@ impl VoxelSource for PerlinWorld {
         let mut solid = yf <= h;
 
         if solid && self.cave_scale > 0.0 {
-            
             let n3 = fbm3d(
                 &self.c3d,
                 xf,
@@ -343,7 +342,7 @@ impl VoxelSource for PerlinWorld {
                 }
             }
         }
-        if y_bottom > self.requested_size as f64 * 0.5 && y_bottom > max_h {
+        if y_bottom > self.requested_size as f64 * 0.2 && y_bottom > max_h {
             return Some(Ok(None)); // definitely above terrain: empty
         }
         if allow_solid && min_h > size as f64 * 0.5 && y_top <= min_h - 4.0 {
@@ -354,7 +353,6 @@ impl VoxelSource for PerlinWorld {
 }
 
 /* ==================== Deferred-commit builder ==================== */
-
 
 // ========= parallel builder (add below your existing code) =========
 use rayon::join;
