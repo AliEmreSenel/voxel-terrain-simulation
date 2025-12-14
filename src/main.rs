@@ -701,7 +701,7 @@ fn main() {
                             cam_pos += up * speed;
                         }
                         if key_just_pressed.contains(&KeyM) {
-                            render_mode = (render_mode + 1) % 2;
+                            render_mode = (render_mode + 1) % 3;
                         }
 
                         upload_cam(

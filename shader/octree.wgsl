@@ -68,23 +68,29 @@ fn rank_bits_masked(mask8: u32, upto_oct: u32) -> u32 {
   let before = mask8 & ((1u << upto_oct) - 1u);
   return countOneBits(before);
 }
+const STACK_SIZE : i32 = 32;
 
-const STACK_SIZE = 64;
-
-// ---------- Traversal helpers ----------
 struct StackEntry {
-  idx:  u32,
-  bmin: vec3<f32>,
-  bmax: vec3<f32>,
-  tmin: f32,
-  tmax: f32,
+  idx  : u32,       // node index
+  bmin : vec3<f32>, // box min
+  size : f32,       // edge length of this node’s cube
+  tmin : f32,       // ray segment within this node
+  tmax : f32
 };
+
 fn push(S: ptr<function, array<StackEntry, STACK_SIZE>>, sp: ptr<function, i32>, e: StackEntry) {
-  (*S)[*sp] = e; *sp = *sp + 1;
+  // Optional guard to avoid overflow; can be dropped if you know STACK_SIZE is enough.
+  if (*sp < STACK_SIZE) {
+    (*S)[*sp] = e;
+    *sp = *sp + 1;
+  }
 }
+
 fn pop(S: ptr<function, array<StackEntry, STACK_SIZE>>, sp: ptr<function, i32>) -> StackEntry {
-  *sp = *sp - 1; return (*S)[*sp];
+  *sp = *sp - 1;
+  return (*S)[*sp];
 }
+
 
 // ---------- Small integer hash -> [0,1) ----------
 fn hash_u32(x: u32) -> u32 {
@@ -147,123 +153,138 @@ fn apply_post(col_in: vec3<f32>, dist: f32, uv: vec2<f32>) -> vec3<f32> {
 }
 
 
+
 fn trace_shadow(ro: vec3<f32>, rd: vec3<f32>) -> bool {
   let inv = 1.0 / rd;
   let bbox_min = vec3<f32>(0.0);
   let bbox_max = vec3<f32>(UWorld.root_size);
   let seg = intersect_aabb_preinv(ro, inv, bbox_min, bbox_max);
-  if (!aabb_segment_hit(seg)) { return false; }
+  if (!aabb_segment_hit(seg)) {
+    return false;
+  }
 
   var S: array<StackEntry, STACK_SIZE>;
   var sp: i32 = 0;
-  push(&S, &sp, StackEntry(UWorld.root_index, bbox_min, bbox_max, max(0.0, seg.x), seg.y));
-
-  // sign-based octant permutation
-  let sign_mask =
-    (select(0u, 1u, rd.x < 0.0)) |
-    (select(0u, 2u, rd.y < 0.0)) |
-    (select(0u, 4u, rd.z < 0.0));
-
-  loop {
-    if (sp == 0) { break; }
-    let e = pop(&S, &sp);
-    if (e.tmax < e.tmin) { continue; }
-
-    let n = Nodes[e.idx];
-
-    // Solid leaf occludes
-    if ((n.data & 0x01000000u) != 0u) { return true; }
-
-    // Internal: traverse children near→far without sorting
-    if ((n.data & 0x02000000u) != 0u) {
-      let size = e.bmax - e.bmin;
-      let half = size * 0.5;
-      let base = e.bmin;
-      let childMask8 = (n.data >> 16u) & 0xFFu;
-
-      // Push far→near so near pops first
-      for (var gi: i32 = 7; gi >= 0; gi -= 1) {
-        // Gray code index without array: g = i ^ (i >> 1)
-        let g   = u32(gi) ^ (u32(gi) >> 1u);
-        let oct = (g ^ sign_mask) & 7u;
-
-        if ((childMask8 & (1u << oct)) != 0u) {
-          let ox = select(0.0, half.x, (oct & 1u) != 0u);
-          let oy = select(0.0, half.y, (oct & 2u) != 0u);
-          let oz = select(0.0, half.z, (oct & 4u) != 0u);
-          let cmin = base + vec3<f32>(ox, oy, oz);
-          let cmax = cmin + half;
-
-          let isect = intersect_aabb_preinv(ro, inv, cmin, cmax);
-          let t0 = max(isect.x, e.tmin);
-          let t1 = min(isect.y, e.tmax);
-          if (t1 >= max(t0, 0.0)) {
-            let rank = rank_bits_masked(childMask8, oct);
-            let child = Child[n.first_child + rank];
-            push(&S, &sp, StackEntry(child, cmin, cmax, t0, t1));
-          }
-        }
-
-        if (gi == 0) { break; }
-      }
-    }
-  }
-  return false;
-}
-
-
-// ---------- Fragment (primary ray + hard shadows) ----------
-@fragment
-fn fs_ray_octree(in: VSOut) -> @location(0) vec4<f32> {
-  // Reconstruct view ray
-  let ndc = vec4<f32>(in.uv*2.0-1.0, 1.0, 1.0);
-  let world_far = (UCam.inv_view_proj * ndc);
-  let p_far = world_far.xyz / world_far.w;
-  let ro = UCam.cam_pos;
-  let rd = normalize(p_far - ro);
-  let inv = 1.0 / rd;
-
-  let bbox_min = vec3<f32>(0.0);
-  let bbox_max = vec3<f32>(UWorld.root_size);
-  let world_seg = intersect_aabb_preinv(ro, inv, bbox_min, bbox_max);
-  if (!aabb_segment_hit(world_seg)) {
-      let s = clamp(dot(rd, vec3<f32>(0.0,1.0,0.0)) * 0.5 + 0.5, 0.0, 1.0);
-      let sky = mix(vec3<f32>(0.06,0.08,0.12), vec3<f32>(0.30,0.45,0.70), s);
-      let sky_post = apply_post(sky, 1e6, in.uv);     // treat as very far for haze/vignette
-      return vec4<f32>(sky_post, 1.0);
-  }
-
-  // Stack-based traversal
-  var S: array<StackEntry, STACK_SIZE>;
-  var sp: i32 = 0;
-  var d: u32 = 0u;
-
-  push(&S, &sp, StackEntry(UWorld.root_index, bbox_min, bbox_max, max(0.0, world_seg.x), world_seg.y));
-
-  var hit_t: f32 = 1e30;
-  var hit_col: vec4<f32> = vec4<f32>(0.0);
-  var hit_bmin: vec3<f32> = vec3<f32>(0.0);
-  var hit_bmax: vec3<f32> = vec3<f32>(0.0);
+  push(&S, &sp, StackEntry(
+    UWorld.root_index,
+    bbox_min,
+    UWorld.root_size,
+    max(0.0, seg.x),
+    seg.y
+  ));
 
   loop {
     if (sp == 0) { break; }
+
     let e = pop(&S, &sp);
-    d += 1u;
-    if (e.tmin > hit_t || e.tmax < 0.0) { continue; }
 
     let n = Nodes[e.idx];
     let data = n.data;
 
-    // Leaf
+    // Solid leaf => occluded
     if ((data & 0x01000000u) != 0u) {
-      hit_t    = max(e.tmin, 0.0);
-      hit_bmin = e.bmin;
-      hit_bmax = e.bmax;
+      return true;
+    }
+
+    // Internal node
+    if ((data & 0x02000000u) != 0u) {
+      let half = e.size * 0.5;
+      let base = e.bmin;
+      let childMask8 = (data >> 16u) & 0xFFu;
+
+      // Simple 0..7 order is fine for shadows
+      for (var oct: u32 = 0u; oct < 8u; oct = oct + 1u) {
+        if ((childMask8 & (1u << oct)) == 0u) {
+          continue;
+        }
+
+        let ox = select(0.0, half, (oct & 1u) != 0u);
+        let oy = select(0.0, half, (oct & 2u) != 0u);
+        let oz = select(0.0, half, (oct & 4u) != 0u);
+        let cmin = base + vec3<f32>(ox, oy, oz);
+        let cmax = cmin + vec3<f32>(half);
+
+        let isect = intersect_aabb_preinv(ro, inv, cmin, cmax);
+        let t0 = max(isect.x, e.tmin);
+        let t1 = min(isect.y, e.tmax);
+        if (t1 >= max(t0, 0.0)) {
+          let rank  = rank_bits_masked(childMask8, oct);
+          let child = Child[n.first_child + rank];
+          push(&S, &sp, StackEntry(child, cmin, half, t0, t1));
+        }
+      }
+    }
+  }
+
+  return false;
+}
+
+
+
+// ---------- Fragment (primary ray + hard shadows) ----------
+
+
+@fragment
+fn fs_ray_octree(in: VSOut) -> @location(0) vec4<f32> {
+  // Reconstruct view ray
+  let ndc       = vec4<f32>(in.uv * 2.0 - 1.0, 1.0, 1.0);
+  let world_far = (UCam.inv_view_proj * ndc);
+  let p_far     = world_far.xyz / world_far.w;
+  let ro        = UCam.cam_pos;
+  let rd        = normalize(p_far - ro);
+  let inv       = 1.0 / rd;
+
+  // Root AABB
+  let bbox_min = vec3<f32>(0.0);
+  let bbox_max = vec3<f32>(UWorld.root_size);
+  let world_seg = intersect_aabb_preinv(ro, inv, bbox_min, bbox_max);
+  if (!aabb_segment_hit(world_seg)) {
+    let s = clamp(dot(rd, vec3<f32>(0.0,1.0,0.0)) * 0.5 + 0.5, 0.0, 1.0);
+    let sky = mix(vec3<f32>(0.06,0.08,0.12), vec3<f32>(0.30,0.45,0.70), s);
+    let sky_post = apply_post(sky, 1e6, in.uv);
+    return vec4<f32>(sky_post, 1.0);
+  }
+
+  // Stack
+  var S : array<StackEntry, STACK_SIZE>;
+  var sp: i32 = 0;
+  var d : u32 = 0u;
+
+  push(&S, &sp, StackEntry(
+    UWorld.root_index,
+    bbox_min,
+    UWorld.root_size,
+    max(0.0, world_seg.x),
+    world_seg.y
+  ));
+
+  var hit_found: bool      = false;
+  var hit_t    : f32       = 0.0;
+  var hit_bmin : vec3<f32> = vec3<f32>(0.0);
+  var hit_size : f32       = 0.0;
+  var hit_col  : vec4<f32> = vec4<f32>(0.0);
+
+  loop {
+    if (sp == 0) { break; }
+
+    let e = pop(&S, &sp);
+    d += 1u;
+
+    let n    = Nodes[e.idx];
+    let data = n.data;
+
+    // ---------- Leaf ----------
+    if ((data & 0x01000000u) != 0u) {
+      let t_hit = max(e.tmin, 0.0);
+      hit_found = true;
+      hit_t     = t_hit;
+      hit_bmin  = e.bmin;
+      hit_size  = e.size;
 
       var albedo = Palette[data & 0xFFFFu];
 
-      // Stable, LOD-independent jitter tint
-      let center = 0.5 * (hit_bmin + hit_bmax);
+      // Stable jitter based on voxel center
+      let center = hit_bmin + vec3<f32>(hit_size * 0.5);
       let g = vec3<u32>(
         u32(floor(center.x * HASH_CELL_INV)),
         u32(floor(center.y * HASH_CELL_INV)),
@@ -274,80 +295,89 @@ fn fs_ray_octree(in: VSOut) -> @location(0) vec4<f32> {
       albedo = clamp(albedo * (1.0 + strength * j), vec4<f32>(0.0), vec4<f32>(1.0));
 
       hit_col = albedo;
-      break;
+      break; // nearest leaf hit → stop traversing
     }
 
-    // Inner
+    // ---------- Internal node ----------
     if ((data & 0x02000000u) != 0u) {
-      let size = e.bmax - e.bmin;
-      let half = size * 0.5;
-      let base = e.bmin;
-
-      var tnear: array<f32, 8>;
-      var tfar:  array<f32, 8>;
-      var bmins: array<vec3<f32>, 8>;
-      var bmaxs: array<vec3<f32>, 8>;
-      var child_idx: array<u32, 8>;
-      var cnt: i32 = 0;
-
+      let half_size = e.size * 0.5;
+      let half      = vec3<f32>(half_size, half_size, half_size);
+      let base      = e.bmin;
       let childMask8 = (data >> 16u) & 0xFFu;
 
+      // Collect child segments, sorted by t0 (near first)
+      var tnear : array<f32, 8>;
+      var tfar  : array<f32, 8>;
+      var octant: array<u32, 8>;
+      var cnt   : i32 = 0;
+
       for (var oct: u32 = 0u; oct < 8u; oct = oct + 1u) {
-        if ((childMask8 & (1u << oct)) == 0u) { continue; }
+        if ((childMask8 & (1u << oct)) == 0u) {
+          continue;
+        }
+
         let ox = select(0.0, half.x, (oct & 1u) != 0u);
         let oy = select(0.0, half.y, (oct & 2u) != 0u);
         let oz = select(0.0, half.z, (oct & 4u) != 0u);
         let cmin = base + vec3<f32>(ox, oy, oz);
         let cmax = cmin + half;
 
-        // clamp to parent segment
         let isect = intersect_aabb_preinv(ro, inv, cmin, cmax);
         let t0 = max(isect.x, e.tmin);
         let t1 = min(isect.y, e.tmax);
         if (t1 >= max(t0, 0.0)) {
-          let rank = rank_bits_masked(childMask8, oct);
-          let child = Child[n.first_child + rank];
-
-          // insertion sort by t0 (near first)
+          // insertion sort by t0
           var i = cnt;
-          while (i > 0 && tnear[i-1] > t0) {
-            tnear[i] = tnear[i-1]; tfar[i]  = tfar[i-1];
-            bmins[i] = bmins[i-1]; bmaxs[i] = bmaxs[i-1];
-            child_idx[i] = child_idx[i-1];
+          while (i > 0 && tnear[i - 1] > t0) {
+            tnear[i]   = tnear[i - 1];
+            tfar[i]    = tfar[i - 1];
+            octant[i]  = octant[i - 1];
             i -= 1;
           }
-          tnear[i] = t0; tfar[i] = t1;
-          bmins[i] = cmin; bmaxs[i] = cmax;
-          child_idx[i] = child;
+          tnear[i]  = t0;
+          tfar[i]   = t1;
+          octant[i] = oct;
           cnt += 1;
         }
       }
 
-      // push far-to-near so near pops first
+      // Push children far→near so they pop near→far
       for (var i: i32 = cnt - 1; i >= 0; i -= 1) {
-        if (tnear[i] > hit_t) { if (i == 0) { } continue; }
-        push(&S, &sp, StackEntry(child_idx[i], bmins[i], bmaxs[i], tnear[i], tfar[i]));
+        let oct = octant[i];
+
+        let ox = select(0.0, half_size, (oct & 1u) != 0u);
+        let oy = select(0.0, half_size, (oct & 2u) != 0u);
+        let oz = select(0.0, half_size, (oct & 4u) != 0u);
+        let cmin = base + vec3<f32>(ox, oy, oz);
+
+        let rank  = rank_bits_masked(childMask8, oct);
+        let child = Child[n.first_child + rank];
+
+        push(&S, &sp, StackEntry(child, cmin, half_size, tnear[i], tfar[i]));
+
         if (i == 0) { break; }
       }
     }
   }
 
-  // Miss => background
-  if (hit_t >= 1e29) {
+  // ---------- Miss ----------
+  if (!hit_found) {
     let s = clamp(dot(rd, vec3<f32>(0.0,1.0,0.0)) * 0.5 + 0.5, 0.0, 1.0);
-    if (UCam.render_mode != 0u) {
-      return vec4<f32>(Heat(f32(d)/128.0), 0.0);
+    if (UCam.render_mode == 2u) {
+      return vec4<f32>(Heat(f32(d) / 128.0), 0.0);
     }
     return vec4<f32>(mix(vec3<f32>(0.06,0.08,0.12), vec3<f32>(0.30,0.45,0.70), s), 1.0);
   }
 
-  // Geometric face normal from the cube we entered (axis whose near t is the largest)
-  let inv_rd = inv; // reuse
-  let t0 = (hit_bmin - ro) * inv_rd;
-  let t1 = (hit_bmax - ro) * inv_rd;
-  let tx0 = min(t0.x, t1.x);
-  let ty0 = min(t0.y, t1.y);
-  let tz0 = min(t0.z, t1.z);
+  // ---------- Hit shading ----------
+  let hit_bmax = hit_bmin + vec3<f32>(hit_size, hit_size, hit_size);
+
+  let inv_rd = inv;
+  let t0v = (hit_bmin - ro) * inv_rd;
+  let t1v = (hit_bmax - ro) * inv_rd;
+  let tx0 = min(t0v.x, t1v.x);
+  let ty0 = min(t0v.y, t1v.y);
+  let tz0 = min(t0v.z, t1v.z);
   let t_enter = max(max(tx0, ty0), tz0);
 
   var nrm = vec3<f32>(0.0);
@@ -359,28 +389,29 @@ fn fs_ray_octree(in: VSOut) -> @location(0) vec4<f32> {
     nrm = vec3<f32>(0.0, 0.0, select(1.0, -1.0, rd.z > 0.0));
   }
 
-  // Lighting (sun_dir is already normalized by contract)
-  let L = ULight.sun_dir.xyz;
+  let L     = ULight.sun_dir.xyz;
   let NdotL = max(dot(nrm, L), 0.0);
 
-  // Shadow ray (small offset to avoid self-hit)
-  let vox_size = hit_bmax - hit_bmin;
-  let eps = max(1e-3, 1e-3 * max(max(vox_size.x, vox_size.y), vox_size.z));
+  let vox_size_vec = vec3<f32>(hit_size, hit_size, hit_size);
+  let eps = max(1e-3, 1e-3 * max(max(vox_size_vec.x, vox_size_vec.y), vox_size_vec.z));
   let occluded = trace_shadow(ro + rd * hit_t + nrm * eps, L);
 
   let sun_rgb = ULight.sun_col_intensity.xyz * ULight.sun_col_intensity.w;
   let ambient = vec3<f32>(0.08, 0.08, 0.08);
 
+  if (UCam.render_mode == 2u) {
+    let heat = Heat(f32(d) / 128.0);
+    let lit  = ambient * heat + (select(1.0, 0.0, occluded) * NdotL) * sun_rgb * heat;
+    return vec4<f32>(lit, 1.0);
+  }
 
-if (UCam.render_mode != 0u) {
-  let heat = Heat(f32(d)/128.0);
-  let lit = ambient * heat + (select(1.0, 0.0, occluded) * NdotL) * sun_rgb * heat;
+  let lit = ambient * hit_col.xyz
+          + (select(1.0, 0.0, occluded) * NdotL) * sun_rgb * hit_col.xyz;
+
+  if(UCam.render_mode == 0u) {
+    let col = apply_post(lit, hit_t, in.uv);
+  return vec4<f32>(col, 1.0);
+  }else{
   return vec4<f32>(lit, 1.0);
-}
-
-
-let lit = ambient * hit_col.xyz + (select(1.0, 0.0, occluded) * NdotL) * sun_rgb * hit_col.xyz;
-let col = apply_post(lit, hit_t, in.uv);
-return vec4<f32>(col, 1.0);
-
+  }
 }
