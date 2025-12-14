@@ -80,6 +80,18 @@ struct LightingUbo {
     sun_dir: [f32; 4],           // xyz = direction (normalized)
     sun_col_intensity: [f32; 4], // rgb = color, a = intensity
 }
+#[repr(C, align(16))]
+#[derive(Clone, Copy, Debug)]
+struct PostUbo {
+    // fog_color = rgb, a unused
+    fog_color: [f32; 4],
+    // x=fog_density, y=fog_start, z=exposure, w=gamma (set 1.0 if target is sRGB)
+    params0: [f32; 4],
+    // x=fog_max_distance, y=vignette_strength [0..1], z/w reserved
+    params1: [f32; 4],
+}
+unsafe impl bytemuck::Zeroable for PostUbo {}
+unsafe impl bytemuck::Pod for PostUbo {}
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 struct Palette {
@@ -159,6 +171,16 @@ fn make_fullscreen_pipeline(
             // NEW: lighting
             wgpu::BindGroupLayoutEntry {
                 binding: 5,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 6,
                 visibility: wgpu::ShaderStages::FRAGMENT,
                 ty: wgpu::BindingType::Buffer {
                     ty: wgpu::BufferBindingType::Uniform,
@@ -337,7 +359,7 @@ fn main() {
     // >>>>>>> IMPORTANT: request the adapter's full limits (not the 256 MiB defaults)
     let adapter_limits = adapter.limits();
     let mut required_limits = wgpu::Limits::downlevel_defaults().using_resolution(adapter_limits);
-    required_limits.max_buffer_size = 1024 * 1024 * 1024 * 4;
+    required_limits.max_buffer_size = 1024 * 1024 * 1024 * 2 - 1;
     required_limits.max_storage_buffer_binding_size = 1024 * 1024 * 1024 * 2;
     eprintln!(
         "GPU limits: max_buffer_size={} MB, max_storage_buffer_binding_size={} MB",
@@ -393,7 +415,7 @@ fn main() {
         present_mode: wgpu::PresentMode::AutoVsync,
         alpha_mode: surface_caps.alpha_modes[0],
         view_formats: vec![],
-        desired_maximum_frame_latency: 2,
+        desired_maximum_frame_latency: 1,
     };
     surface.configure(&device, &config);
 
@@ -460,6 +482,17 @@ fn main() {
         usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
     });
 
+    let post_defaults = PostUbo {
+        fog_color: [0.80, 0.90, 1.00, 1.0],  // slightly bluish haze
+        params0: [0.0004, 1000.0, 1.5, 1.0], // density, start, exposure, gamma
+        params1: [200000.0, 0.20, 0.0, 0.0], // max dist, vignette, -, -
+    };
+    let post_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("post_ubo"),
+        contents: bytemuck::cast_slice(&[post_defaults]),
+        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+    });
+
     let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("bind"),
         layout: &bgl,
@@ -487,6 +520,10 @@ fn main() {
             wgpu::BindGroupEntry {
                 binding: 5,
                 resource: lighting_buf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 6,
+                resource: post_buf.as_entire_binding(),
             },
         ],
     });
