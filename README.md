@@ -31,15 +31,5 @@ Every step can be described in a somewhat minimal manner.
 
 
 ```shell
-cargo run --release -- \
-  256 \
-  --seed 42 \
-  --terrain-scale 0.85 \
-  --height-fraction 0.7 \
-  --cave-scale 0.003 \
-  --cave-threshold 0.4 \
-  --quiet \
-  --progress-ms 250 \
-  --width 800 \
-  --height 500
+cargo run --release --   256   --seed 42   --terrain-scale 0.85   --height-fraction 0.25   --cave-scale 0.003   --cave-threshold 0.4   --quiet   --progress-ms 250   --width 800   --height 500
 ```

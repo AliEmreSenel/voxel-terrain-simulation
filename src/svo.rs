@@ -255,7 +255,7 @@ impl VoxelSource for PerlinWorld {
         let mut solid = yf <= h;
 
         if solid && self.cave_scale > 0.0 {
-
+            
             let n3 = fbm3d(
                 &self.c3d,
                 xf,
@@ -272,6 +272,7 @@ impl VoxelSource for PerlinWorld {
         }
 
         if solid {
+            // grass / dirt / stone
             if h <= yf + 1.0 {
                 Some(3)
             } else if yf >= h - 4.0 {
@@ -279,10 +280,14 @@ impl VoxelSource for PerlinWorld {
             } else {
                 Some(1)
             }
-        } else if h <= self.requested_size as f64 * 0.5 {
-            Some(4)
         } else {
-            None
+            // global water plane
+            let water_level = self.requested_size as f64 * 0.2;
+            if yf <= water_level {
+                Some(4) // water
+            } else {
+                None // air
+            }
         }
     }
 
