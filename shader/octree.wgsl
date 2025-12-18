@@ -68,6 +68,20 @@ fn rank_bits_masked(mask8: u32, upto_oct: u32) -> u32 {
   let before = mask8 & ((1u << upto_oct) - 1u);
   return countOneBits(before);
 }
+
+fn lod_should_stop(node_size: f32, tmin: f32) -> bool {
+  let lod_scale = UPost.params1.z;
+  if (lod_scale <= 0.0) {
+    return false;
+  }
+
+  let lod_min_size = max(UPost.params1.w, 1.0);
+  let dist = max(tmin, 0.0);
+
+  let limit = max(lod_min_size, dist * lod_scale);
+
+  return node_size <= limit;
+}
 const STACK_SIZE : i32 = 32;
 
 struct StackEntry {
@@ -79,11 +93,8 @@ struct StackEntry {
 };
 
 fn push(S: ptr<function, array<StackEntry, STACK_SIZE>>, sp: ptr<function, i32>, e: StackEntry) {
-  // Optional guard to avoid overflow; can be dropped if you know STACK_SIZE is enough.
-  if (*sp < STACK_SIZE) {
     (*S)[*sp] = e;
     *sp = *sp + 1;
-  }
 }
 
 fn pop(S: ptr<function, array<StackEntry, STACK_SIZE>>, sp: ptr<function, i32>) -> StackEntry {
@@ -154,6 +165,7 @@ fn apply_post(col_in: vec3<f32>, dist: f32, uv: vec2<f32>) -> vec3<f32> {
 
 
 
+
 fn trace_shadow(ro: vec3<f32>, rd: vec3<f32>) -> bool {
   let inv = 1.0 / rd;
   let bbox_min = vec3<f32>(0.0);
@@ -178,21 +190,26 @@ fn trace_shadow(ro: vec3<f32>, rd: vec3<f32>) -> bool {
 
     let e = pop(&S, &sp);
 
-    let n = Nodes[e.idx];
+    let n    = Nodes[e.idx];
     let data = n.data;
 
-    // Solid leaf => occluded
-    if ((data & 0x01000000u) != 0u) {
+    let is_leaf     = (data & 0x01000000u) != 0u;
+    let is_internal = (data & 0x02000000u) != 0u;
+
+    // LOD leaf in shadow pass as well
+    let lod_leaf = is_internal && lod_should_stop(e.size, e.tmin);
+
+    // Any leaf or LOD leaf along the shadow ray fully occludes
+    if (is_leaf || lod_leaf) {
       return true;
     }
 
     // Internal node
-    if ((data & 0x02000000u) != 0u) {
+    if (is_internal) {
       let half = e.size * 0.5;
       let base = e.bmin;
       let childMask8 = (data >> 16u) & 0xFFu;
 
-      // Simple 0..7 order is fine for shadows
       for (var oct: u32 = 0u; oct < 8u; oct = oct + 1u) {
         if ((childMask8 & (1u << oct)) == 0u) {
           continue;
@@ -221,7 +238,38 @@ fn trace_shadow(ro: vec3<f32>, rd: vec3<f32>) -> bool {
 
 
 
+
 // ---------- Fragment (primary ray + hard shadows) ----------
+fn voxel_normal(
+  ro     : vec3<f32>,
+  rd     : vec3<f32>,
+  inv_rd : vec3<f32>,
+  bmin   : vec3<f32>,
+  size   : f32
+) -> vec3<f32> {
+  let bmax = bmin + vec3<f32>(size, size, size);
+
+  let t0v = (bmin - ro) * inv_rd;
+  let t1v = (bmax - ro) * inv_rd;
+
+  let tx0 = min(t0v.x, t1v.x);
+  let ty0 = min(t0v.y, t1v.y);
+  let tz0 = min(t0v.z, t1v.z);
+
+  let t_enter = max(max(tx0, ty0), tz0);
+
+  var nrm = vec3<f32>(0.0);
+  if (t_enter == tx0) {
+    nrm = vec3<f32>(select(1.0, -1.0, rd.x > 0.0), 0.0, 0.0);
+  } else if (t_enter == ty0) {
+    nrm = vec3<f32>(0.0, select(1.0, -1.0, rd.y > 0.0), 0.0);
+  } else {
+    nrm = vec3<f32>(0.0, 0.0, select(1.0, -1.0, rd.z > 0.0));
+  }
+  return nrm;
+}
+
+
 
 
 @fragment
@@ -248,7 +296,7 @@ fn fs_ray_octree(in: VSOut) -> @location(0) vec4<f32> {
   // Stack
   var S : array<StackEntry, STACK_SIZE>;
   var sp: i32 = 0;
-  var d : u32 = 0u;
+  var d : u32 = 0u;  // node visits for debug heat
 
   push(&S, &sp, StackEntry(
     UWorld.root_index,
@@ -258,14 +306,21 @@ fn fs_ray_octree(in: VSOut) -> @location(0) vec4<f32> {
     world_seg.y
   ));
 
-  var hit_found: bool      = false;
-  var hit_t    : f32       = 0.0;
-  var hit_bmin : vec3<f32> = vec3<f32>(0.0);
-  var hit_size : f32       = 0.0;
-  var hit_col  : vec4<f32> = vec4<f32>(0.0);
+  // First-hit record
+  var hit_pal_idx : u32       = 0u;
+  var hit_bmin    : vec3<f32> = vec3<f32>(0.0);
+  var hit_size    : f32       = 0.0;
+  var hit_t       : f32       = 0.0;
+  var have_hit    : bool      = false;
 
+  let L       = ULight.sun_dir.xyz;
+  let sun_rgb = ULight.sun_col_intensity.xyz * ULight.sun_col_intensity.w;
+  let ambient = vec3<f32>(0.08, 0.08, 0.08);
+
+  // Traversal – only find first hit; no shading/compositing here
   loop {
     if (sp == 0) { break; }
+    if (have_hit) { break; }
 
     let e = pop(&S, &sp);
     d += 1u;
@@ -273,36 +328,30 @@ fn fs_ray_octree(in: VSOut) -> @location(0) vec4<f32> {
     let n    = Nodes[e.idx];
     let data = n.data;
 
-    // ---------- Leaf ----------
-    if ((data & 0x01000000u) != 0u) {
+    let is_leaf     = (data & 0x01000000u) != 0u;
+    let is_internal = (data & 0x02000000u) != 0u;
+
+    // Per-node LOD decision (only meaningful on internal nodes)
+    let lod_leaf = is_internal && lod_should_stop(e.size, e.tmin);
+
+    // ---------- Leaf or LOD leaf (record first hit only) ----------
+    if (is_leaf || lod_leaf) {
       let t_hit = max(e.tmin, 0.0);
-      hit_found = true;
-      hit_t     = t_hit;
-      hit_bmin  = e.bmin;
-      hit_size  = e.size;
 
-      var albedo = Palette[data & 0xFFFFu];
+      have_hit    = true;
+      hit_t       = t_hit;
+      hit_pal_idx = data & 0xFFFFu;
+      hit_bmin    = e.bmin;
+      hit_size    = e.size;
 
-      // Stable jitter based on voxel center
-      let center = hit_bmin + vec3<f32>(hit_size * 0.5);
-      let g = vec3<u32>(
-        u32(floor(center.x * HASH_CELL_INV)),
-        u32(floor(center.y * HASH_CELL_INV)),
-        u32(floor(center.z * HASH_CELL_INV))
-      );
-      let j = hash01_from_u32(hash3_u32(g)) - 0.5;
-      let strength: f32 = 0.28;
-      albedo = clamp(albedo * (1.0 + strength * j), vec4<f32>(0.0), vec4<f32>(1.0));
-
-      hit_col = albedo;
-      break; // nearest leaf hit → stop traversing
+      continue;
     }
 
-    // ---------- Internal node ----------
-    if ((data & 0x02000000u) != 0u) {
-      let half_size = e.size * 0.5;
-      let half      = vec3<f32>(half_size, half_size, half_size);
-      let base      = e.bmin;
+    // ---------- Internal node (traverse children) ----------
+    if (is_internal) {
+      let half_size  = e.size * 0.5;
+      let half       = vec3<f32>(half_size, half_size, half_size);
+      let base       = e.bmin;
       let childMask8 = (data >> 16u) & 0xFFu;
 
       // Collect child segments, sorted by t0 (near first)
@@ -360,58 +409,66 @@ fn fs_ray_octree(in: VSOut) -> @location(0) vec4<f32> {
     }
   }
 
-  // ---------- Miss ----------
-  if (!hit_found) {
-    let s = clamp(dot(rd, vec3<f32>(0.0,1.0,0.0)) * 0.5 + 0.5, 0.0, 1.0);
+  // ---------- Resolve sky + post ----------
+
+  let s = clamp(dot(rd, vec3<f32>(0.0,1.0,0.0)) * 0.5 + 0.5, 0.0, 1.0);
+  let sky = mix(vec3<f32>(0.06,0.08,0.12), vec3<f32>(0.30,0.45,0.70), s);
+
+  // No hit at all → sky (with post, unless heat debug)
+  if (!have_hit) {
     if (UCam.render_mode == 2u) {
+      // Heat-only debug if nothing hit
       return vec4<f32>(Heat(f32(d) / 128.0), 0.0);
     }
-    return vec4<f32>(mix(vec3<f32>(0.06,0.08,0.12), vec3<f32>(0.30,0.45,0.70), s), 1.0);
+    let sky_post = apply_post(sky, 1e6, in.uv);
+    return vec4<f32>(sky_post, 1.0);
   }
 
-  // ---------- Hit shading ----------
-  let hit_bmax = hit_bmin + vec3<f32>(hit_size, hit_size, hit_size);
+  // ---------- Shading for first hit only (outside traversal loop) ----------
 
-  let inv_rd = inv;
-  let t0v = (hit_bmin - ro) * inv_rd;
-  let t1v = (hit_bmax - ro) * inv_rd;
-  let tx0 = min(t0v.x, t1v.x);
-  let ty0 = min(t0v.y, t1v.y);
-  let tz0 = min(t0v.z, t1v.z);
-  let t_enter = max(max(tx0, ty0), tz0);
+  // Albedo from palette, ignore alpha completely
+  var albedo = Palette[hit_pal_idx].xyz;
 
-  var nrm = vec3<f32>(0.0);
-  if (t_enter == tx0) {
-    nrm = vec3<f32>(select(1.0, -1.0, rd.x > 0.0), 0.0, 0.0);
-  } else if (t_enter == ty0) {
-    nrm = vec3<f32>(0.0, select(1.0, -1.0, rd.y > 0.0), 0.0);
-  } else {
-    nrm = vec3<f32>(0.0, 0.0, select(1.0, -1.0, rd.z > 0.0));
-  }
+  // Jitter (same logic as before, but done once)
+  let center = hit_bmin + vec3<f32>(hit_size * 0.5);
+  let g = vec3<u32>(
+    u32(floor(center.x * HASH_CELL_INV)),
+    u32(floor(center.y * HASH_CELL_INV)),
+    u32(floor(center.z * HASH_CELL_INV))
+  );
+  let j = hash01_from_u32(hash3_u32(g)) - 0.5;
+  let strength: f32 = 0.28;
+  let jitter = 1.0 + strength * j;
+  albedo = clamp(albedo * jitter, vec3<f32>(0.0), vec3<f32>(1.0));
 
-  let L     = ULight.sun_dir.xyz;
-  let NdotL = max(dot(nrm, L), 0.0);
+  // Normal from hit voxel
+  let nrm = voxel_normal(ro, rd, inv, hit_bmin, hit_size);
 
+  // Shadow ray
   let vox_size_vec = vec3<f32>(hit_size, hit_size, hit_size);
   let eps = max(1e-3, 1e-3 * max(max(vox_size_vec.x, vox_size_vec.y), vox_size_vec.z));
   let occluded = trace_shadow(ro + rd * hit_t + nrm * eps, L);
 
-  let sun_rgb = ULight.sun_col_intensity.xyz * ULight.sun_col_intensity.w;
-  let ambient = vec3<f32>(0.08, 0.08, 0.08);
+  let NdotL     = max(dot(nrm, L), 0.0);
+  let shadowMul = select(1.0, 0.0, occluded);
 
+  let lit = ambient * albedo
+          + shadowMul * NdotL * sun_rgb * albedo;
+
+  // Heat / debug mode: modulate lit by heat, computed after traversal
   if (UCam.render_mode == 2u) {
     let heat = Heat(f32(d) / 128.0);
-    let lit  = ambient * heat + (select(1.0, 0.0, occluded) * NdotL) * sun_rgb * heat;
-    return vec4<f32>(lit, 1.0);
+    return vec4<f32>(lit * heat, 1.0);
   }
 
-  let lit = ambient * hit_col.xyz
-          + (select(1.0, 0.0, occluded) * NdotL) * sun_rgb * hit_col.xyz;
+  let dist = hit_t;
 
-  if(UCam.render_mode == 0u) {
-    let col = apply_post(lit, hit_t, in.uv);
-  return vec4<f32>(col, 1.0);
-  }else{
-  return vec4<f32>(lit, 1.0);
+  if (UCam.render_mode == 0u) {
+    // Full post: fog + exposure + gamma + vignette
+    let col = apply_post(lit, dist, in.uv);
+    return vec4<f32>(col, 1.0);
+  } else {
+    // Mode 1: raw lit color, no post
+    return vec4<f32>(lit, 1.0);
   }
 }

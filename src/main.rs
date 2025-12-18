@@ -483,9 +483,9 @@ fn main() {
     });
 
     let post_defaults = PostUbo {
-        fog_color: [0.80, 0.90, 1.00, 1.0],  // slightly bluish haze
-        params0: [0.0004, 1000.0, 1.5, 1.0], // density, start, exposure, gamma
-        params1: [200000.0, 0.20, 0.0, 0.0], // max dist, vignette, -, -
+        fog_color: [0.80, 0.90, 1.00, 1.0],    // slightly bluish haze
+        params0: [0.0004, 1000.0, 1.5, 1.0],   // density, start, exposure, gamma
+        params1: [200000.0, 0.20, 0.002, 1.0], // max dist, vignette, -, -
     };
     let post_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("post_ubo"),

@@ -378,7 +378,6 @@ enum OutPar {
     Tree(Subtree),
 }
 
-#[inline]
 fn merge8(
     kids: [OutPar; 8],
     // returns either Empty, Leaf, or an internal node Subtree assembled from kids
@@ -391,6 +390,32 @@ fn merge8(
 
     let mut empties_acc = 0u64;
 
+    // --- NEW: track most common child value ---------------------------------
+    let mut freq: Vec<(u16, u32)> = Vec::new();
+    let mut mode_value: u16 = 0;
+    let mut mode_count: u32 = 0;
+
+    let mut bump_mode =
+        |v: u16, freq: &mut Vec<(u16, u32)>, mode_value: &mut u16, mode_count: &mut u32| {
+            for (val, count) in freq.iter_mut() {
+                if *val == v {
+                    *count += 1;
+                    if *count > *mode_count {
+                        *mode_count = *count;
+                        *mode_value = v;
+                    }
+                    return;
+                }
+            }
+            // first time we see this value
+            freq.push((v, 1));
+            if *mode_count < 1 {
+                *mode_count = 1;
+                *mode_value = v;
+            }
+        };
+    // ------------------------------------------------------------------------
+
     for (oct, k) in kids.iter().enumerate() {
         match k {
             OutPar::Empty { empties } => {
@@ -399,16 +424,26 @@ fn merge8(
             OutPar::Leaf(v) => {
                 all_empty = false;
                 mask |= 1 << oct;
+
+                // NEW: count this child value
+                bump_mode(*v, &mut freq, &mut mode_value, &mut mode_count);
+
                 match first_leaf {
                     None => first_leaf = Some(*v),
                     Some(fv) if fv != *v => all_leaf_same = false,
                     _ => {}
                 }
             }
-            OutPar::Tree(_) => {
+            OutPar::Tree(ch) => {
                 all_empty = false;
                 all_leaf_same = false;
                 mask |= 1 << oct;
+
+                // NEW: use the child subtree's root value as its representative value
+                if let Some(root_idx) = ch.root {
+                    let v = ch.nodes[root_idx as usize].value;
+                    bump_mode(v, &mut freq, &mut mode_value, &mut mode_count);
+                }
             }
         }
     }
@@ -422,7 +457,11 @@ fn merge8(
         return OutPar::Leaf(first_leaf.unwrap());
     }
 
-    // build parent subtree: append each child's subtree first (fixing indices), then parent child list, then parent node
+    // NEW: if for some reason we have no counted values, fall back to 0
+    let parent_value: u16 = if mode_count > 0 { mode_value } else { 0 };
+
+    // build parent subtree: append each child's subtree first (fixing indices),
+    // then parent child list, then parent node
     let mut st = Subtree::default();
     let mut parent_child_ptrs: Vec<u32> = Vec::with_capacity(mask.count_ones() as usize);
 
@@ -474,13 +513,13 @@ fn merge8(
     let first_child = st.children.len() as u32;
     st.children.extend(parent_child_ptrs.into_iter());
 
-    // finally append the parent internal node
+    // finally append the parent internal node, with value = mode of children
     let parent_idx = st.nodes.len() as u32;
     st.nodes.push(Node {
         tag: 2,
         child_mask: mask,
         first_child,
-        value: 0,
+        value: parent_value, // <-- NEW: store most common child value here
     });
     st.internals += 1;
     st.root = Some(parent_idx);
