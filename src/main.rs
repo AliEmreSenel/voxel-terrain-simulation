@@ -18,14 +18,13 @@ use winit::{
     window::{CursorGrabMode, WindowBuilder},
 };
 
-use svo::{BuildProgress, GpuSvo, PerlinWorld};
-
 use crate::svo::build_svo_par;
+use svo::{BuildProgress, GpuSvo, PerlinWorld};
 
 #[derive(Parser, Debug)]
 #[command(
     name = "svo_gpu",
-    about = "Sparse Voxel Octree builder + GPU raycaster (wgpu)"
+    about = "Sparse Voxel Octree builder + GPU raycaster (wgpu, compute)"
 )]
 struct Cli {
     /// Logical world size N (padded to next pow2 internally)
@@ -80,6 +79,7 @@ struct LightingUbo {
     sun_dir: [f32; 4],           // xyz = direction (normalized)
     sun_col_intensity: [f32; 4], // rgb = color, a = intensity
 }
+
 #[repr(C, align(16))]
 #[derive(Clone, Copy, Debug)]
 struct PostUbo {
@@ -90,14 +90,63 @@ struct PostUbo {
     // x=fog_max_distance, y=vignette_strength [0..1], z/w reserved
     params1: [f32; 4],
 }
-unsafe impl bytemuck::Zeroable for PostUbo {}
-unsafe impl bytemuck::Pod for PostUbo {}
+
+#[repr(C, align(16))]
+#[derive(Clone, Copy, Debug)]
+struct ScreenUbo {
+    resolution: [u32; 2],
+    _pad: [u32; 2],
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 struct Palette {
-    color: [f32; 4], // xyz = direction (normalized)
+    color: [f32; 4],
 }
-fn make_fullscreen_pipeline(
+
+unsafe impl bytemuck::Zeroable for CameraUbo {}
+unsafe impl bytemuck::Pod for CameraUbo {}
+unsafe impl bytemuck::Zeroable for WorldUbo {}
+unsafe impl bytemuck::Pod for WorldUbo {}
+unsafe impl bytemuck::Zeroable for LightingUbo {}
+unsafe impl bytemuck::Pod for LightingUbo {}
+unsafe impl bytemuck::Zeroable for PostUbo {}
+unsafe impl bytemuck::Pod for PostUbo {}
+unsafe impl bytemuck::Zeroable for ScreenUbo {}
+unsafe impl bytemuck::Pod for ScreenUbo {}
+unsafe impl bytemuck::Zeroable for Palette {}
+unsafe impl bytemuck::Pod for Palette {}
+
+// Storage texture format for ray result
+const RAY_TEX_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+
+fn create_ray_tex(
+    device: &wgpu::Device,
+    width: u32,
+    height: u32,
+) -> (wgpu::Texture, wgpu::TextureView) {
+    let tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("ray_tex"),
+        size: wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: RAY_TEX_FORMAT,
+        usage: wgpu::TextureUsages::STORAGE_BINDING
+            | wgpu::TextureUsages::TEXTURE_BINDING
+            | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+
+    let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+    (tex, view)
+}
+
+fn make_present_pipeline(
     device: &wgpu::Device,
     format: wgpu::TextureFormat,
 ) -> (
@@ -106,100 +155,42 @@ fn make_fullscreen_pipeline(
     wgpu::BindGroupLayout,
 ) {
     let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-        label: Some("octree_shader"),
-        source: wgpu::ShaderSource::Wgsl(include_str!("../shader/octree.wgsl").into()),
+        label: Some("present_shader"),
+        source: wgpu::ShaderSource::Wgsl(include_str!("../shader/present.wgsl").into()),
     });
 
     let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-        label: Some("bgl"),
+        label: Some("present_bgl"),
         entries: &[
-            // camera
+            // ray texture
             wgpu::BindGroupLayoutEntry {
                 binding: 0,
                 visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
+                ty: wgpu::BindingType::Texture {
+                    multisampled: false,
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
                 },
                 count: None,
             },
-            // world
+            // sampler
             wgpu::BindGroupLayoutEntry {
                 binding: 1,
                 visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
-                },
-                count: None,
-            },
-            // nodes storage
-            wgpu::BindGroupLayoutEntry {
-                binding: 2,
-                visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Storage { read_only: true },
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
-                },
-                count: None,
-            },
-            // children storage
-            wgpu::BindGroupLayoutEntry {
-                binding: 3,
-                visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Storage { read_only: true },
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
-                },
-                count: None,
-            },
-            // Material Palette
-            wgpu::BindGroupLayoutEntry {
-                binding: 4,
-                visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Storage { read_only: true },
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
-                },
-                count: None,
-            },
-            // NEW: lighting
-            wgpu::BindGroupLayoutEntry {
-                binding: 5,
-                visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
-                },
-                count: None,
-            },
-            wgpu::BindGroupLayoutEntry {
-                binding: 6,
-                visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
-                },
+                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                 count: None,
             },
         ],
     });
 
     let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-        label: Some("pipeline_layout"),
+        label: Some("present_pipeline_layout"),
         bind_group_layouts: &[&bgl],
         push_constant_ranges: &[],
     });
 
     let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-        label: Some("fullscreen_pipeline"),
+        label: Some("present_pipeline"),
         layout: Some(&pipeline_layout),
         vertex: wgpu::VertexState {
             module: &shader,
@@ -208,7 +199,7 @@ fn make_fullscreen_pipeline(
         },
         fragment: Some(wgpu::FragmentState {
             module: &shader,
-            entry_point: "fs_ray_octree",
+            entry_point: "fs_present",
             targets: &[Some(wgpu::ColorTargetState {
                 format,
                 blend: Some(wgpu::BlendState::REPLACE),
@@ -225,6 +216,26 @@ fn make_fullscreen_pipeline(
     });
 
     (shader, pipeline, bgl)
+}
+
+fn make_compute_pipeline(
+    device: &wgpu::Device,
+    bgl: &wgpu::BindGroupLayout,
+    module: &wgpu::ShaderModule,
+    entry_point: &str,
+) -> wgpu::ComputePipeline {
+    let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("compute_pipeline_layout"),
+        bind_group_layouts: &[bgl],
+        push_constant_ranges: &[],
+    });
+
+    device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        label: Some(entry_point),
+        layout: Some(&layout),
+        module,
+        entry_point,
+    })
 }
 
 fn upload_cam(
@@ -250,14 +261,13 @@ fn upload_cam(
     let ubo = CameraUbo {
         inv_view_proj: inv_vp.to_cols_array_2d(),
         cam_pos: [cam_pos.x, cam_pos.y, cam_pos.z],
-        render_mode: render_mode,
+        render_mode,
     };
     queue.write_buffer(cam_buf, 0, bytemuck::cast_slice(&[ubo]));
 }
 
 fn set_mouse_capture(window: &winit::window::Window, capture: bool) -> bool {
     if capture {
-        // Try Locked; if not supported (e.g., on some Wayland setups), fall back to Confined.
         let ok = window
             .set_cursor_grab(CursorGrabMode::Locked)
             .or_else(|_| window.set_cursor_grab(CursorGrabMode::Confined))
@@ -274,7 +284,7 @@ fn set_mouse_capture(window: &winit::window::Window, capture: bool) -> bool {
 fn main() {
     let cli = Cli::parse();
 
-    /* ---------- build SVO (CPU) ---------- */
+    // ---------- build SVO (CPU) ----------
     let spinner = if cli.quiet {
         None
     } else {
@@ -320,6 +330,7 @@ fn main() {
             svo.children.len()
         );
     }
+
     if let Some(b) = &spinner {
         b.finish_with_message(format!(
             "SVO ready in {:.2?} | nodes={} child_ptrs={}",
@@ -333,20 +344,18 @@ fn main() {
         eprintln!("World is completely empty. Nothing to render.");
     }
 
-    // GPU pack
     let gpu_svo: GpuSvo = (&svo).into();
 
-    /* ---------- GPU init ---------- */
+    // ---------- GPU init ----------
     let event_loop = EventLoop::new().unwrap();
     let window_obj = WindowBuilder::new()
-        .with_title("SVO GPU Raycaster (wgpu)")
+        .with_title("SVO GPU Raycaster (wgpu, compute)")
         .with_inner_size(LogicalSize::new(cli.width, cli.height))
         .build(&event_loop)
         .unwrap();
     let window = Arc::new(window_obj);
 
     let instance = wgpu::Instance::default();
-    // Keep Arc<Window> alive as long as the surface
     let surface = instance.create_surface(window.as_ref()).unwrap();
 
     let adapter = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
@@ -356,7 +365,6 @@ fn main() {
     }))
     .expect("No suitable GPU adapters found");
 
-    // >>>>>>> IMPORTANT: request the adapter's full limits (not the 256 MiB defaults)
     let adapter_limits = adapter.limits();
     let mut required_limits = wgpu::Limits::downlevel_defaults().using_resolution(adapter_limits);
     required_limits.max_buffer_size = 1024 * 1024 * 1024 * 2 - 1;
@@ -378,7 +386,6 @@ fn main() {
     .expect("request_device failed");
     let queue = Arc::new(queue_raw);
 
-    // Check our buffer sizes vs effective limits before creating them
     let nodes_bytes = (gpu_svo.nodes.len() * std::mem::size_of::<svo::GpuNode>()) as u64;
     let children_bytes = (gpu_svo.children.len() * std::mem::size_of::<u32>()) as u64;
 
@@ -395,7 +402,7 @@ fn main() {
             gpu_svo.children.len(),
             eff_limit as f64 / (1024.0*1024.0)
         );
-        eprintln!("Try a smaller world (e.g. lower --size / more uniformity) or implement buffer paging (split nodes/children into multiple buffers and select pages in WGSL).");
+        eprintln!("Try a smaller world or implement buffer paging.");
         std::process::exit(1);
     }
 
@@ -419,15 +426,17 @@ fn main() {
     };
     surface.configure(&device, &config);
 
-    let (_shader, pipeline, bgl) = make_fullscreen_pipeline(&device, format);
+    // Storage texture for ray result
+    let (mut ray_tex, mut ray_view) = create_ray_tex(&device, config.width, config.height);
 
-    // GPU buffers
+    // UBOs and SSBOs
     let cam_buf = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("cam_ubo"),
         size: std::mem::size_of::<CameraUbo>() as u64,
         usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     });
+
     let world_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("world_ubo"),
         contents: bytemuck::cast_slice(&[WorldUbo {
@@ -438,8 +447,10 @@ fn main() {
         }]),
         usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
     });
-    let sun_dir = Vec3::new(0.8, 0.4, 0.8).normalize(); // tweak to taste
-    let sun_color = [1.0, 0.97, 0.90, 1.0]; // warm + intensity in .w
+
+    let sun_dir = Vec3::new(0.8, 0.4, 0.8).normalize();
+    let sun_color = [1.0, 0.97, 0.90, 1.0];
+
     let lighting_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("lighting_ubo"),
         contents: bytemuck::cast_slice(&[LightingUbo {
@@ -448,11 +459,13 @@ fn main() {
         }]),
         usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
     });
+
     let nodes_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("nodes"),
         contents: bytemuck::cast_slice(&gpu_svo.nodes),
         usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
     });
+
     let children_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("children"),
         contents: bytemuck::cast_slice(&gpu_svo.children),
@@ -476,6 +489,7 @@ fn main() {
             color: [0.0, 0.3, 1.0, 0.5],
         },
     ];
+
     let palette_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("palette"),
         contents: bytemuck::cast_slice(&palette),
@@ -483,19 +497,133 @@ fn main() {
     });
 
     let post_defaults = PostUbo {
-        fog_color: [0.80, 0.90, 1.00, 1.0],    // slightly bluish haze
-        params0: [0.0004, 1000.0, 1.5, 1.0],   // density, start, exposure, gamma
-        params1: [200000.0, 0.20, 0.002, 1.0], // max dist, vignette, -, -
+        fog_color: [0.80, 0.90, 1.00, 1.0],
+        params0: [0.0004, 1000.0, 1.5, 1.0],
+        params1: [200_000.0, 0.20, 0.002, 1.0],
     };
+
     let post_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("post_ubo"),
         contents: bytemuck::cast_slice(&[post_defaults]),
         usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
     });
 
-    let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some("bind"),
-        layout: &bgl,
+    let screen_buf = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("screen_ubo"),
+        size: std::mem::size_of::<ScreenUbo>() as u64,
+        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+
+    queue.write_buffer(
+        &screen_buf,
+        0,
+        bytemuck::cast_slice(&[ScreenUbo {
+            resolution: [config.width, config.height],
+            _pad: [0, 0],
+        }]),
+    );
+
+    // Compute bind group layout (camera/world/nodes/children/palette/light/post/screen/output)
+    let compute_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("compute_bgl"),
+        entries: &[
+            wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 1,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 2,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only: true },
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 3,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only: true },
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 4,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only: true },
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 5,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 6,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 7,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 8,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::StorageTexture {
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    access: wgpu::StorageTextureAccess::WriteOnly,
+                    format: RAY_TEX_FORMAT,
+                },
+                count: None,
+            },
+        ],
+    });
+
+    let mut compute_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("compute_bind"),
+        layout: &compute_bgl,
         entries: &[
             wgpu::BindGroupEntry {
                 binding: 0,
@@ -525,6 +653,53 @@ fn main() {
                 binding: 6,
                 resource: post_buf.as_entire_binding(),
             },
+            wgpu::BindGroupEntry {
+                binding: 7,
+                resource: screen_buf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 8,
+                resource: wgpu::BindingResource::TextureView(&ray_view),
+            },
+        ],
+    });
+
+    // Compute pipelines: one per render mode
+
+    let compute_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("octree_compute_shader"),
+        source: wgpu::ShaderSource::Wgsl(include_str!("../shader/octree.wgsl").into()),
+    });
+    let compute_pipeline_mode0 =
+        make_compute_pipeline(&device, &compute_bgl, &compute_shader, "cs_mode0");
+    let compute_pipeline_mode1 =
+        make_compute_pipeline(&device, &compute_bgl, &compute_shader, "cs_mode1");
+    let compute_pipeline_mode2 =
+        make_compute_pipeline(&device, &compute_bgl, &compute_shader, "cs_mode2");
+
+    // Present pipeline
+    let (_present_shader, present_pipeline, present_bgl) = make_present_pipeline(&device, format);
+
+    let ray_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+        label: Some("ray_sampler"),
+        mag_filter: wgpu::FilterMode::Linear,
+        min_filter: wgpu::FilterMode::Linear,
+        mipmap_filter: wgpu::FilterMode::Nearest,
+        ..Default::default()
+    });
+
+    let mut present_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("present_bind"),
+        layout: &present_bgl,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(&ray_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::Sampler(&ray_sampler),
+            },
         ],
     });
 
@@ -536,8 +711,8 @@ fn main() {
     );
     let mut yaw: f32 = 0.0;
     let mut pitch: f32 = 0.3;
+    let mut render_mode: u32 = 0;
 
-    // initial upload
     upload_cam(
         queue.as_ref(),
         &cam_buf,
@@ -546,7 +721,7 @@ fn main() {
         pitch,
         gpu_svo.padded_size as f32,
         config.width as f32 / config.height as f32,
-        0,
+        render_mode,
     );
 
     // Input
@@ -556,27 +731,22 @@ fn main() {
     // timing
     let mut last_frame = Instant::now();
 
-    // clones to move into the event loop
     let window_c = window.clone();
     let queue_c = queue.clone();
 
     // Mouse capture state
     let mut mouse_captured = true;
     let _ = set_mouse_capture(window_c.as_ref(), true);
-    // Optional: small dead zone/sensitivity
     let mouse_sensitivity: f32 = 0.0025;
-    let mut render_mode = 0;
 
     event_loop
         .run(move |event, elwt| {
             match event {
-                // Raw mouse delta when captured
                 Event::DeviceEvent {
                     event: DeviceEvent::MouseMotion { delta },
                     ..
                 } => {
                     if mouse_captured {
-                        // delta: (dx, dy) in logical pixels
                         yaw -= (delta.0 as f32) * mouse_sensitivity;
                         pitch -= (delta.1 as f32) * mouse_sensitivity;
                         pitch = pitch.clamp(-1.5, 1.5);
@@ -593,7 +763,6 @@ fn main() {
                         window_c.request_redraw();
                     }
                 }
-
                 Event::WindowEvent { event, .. } => match event {
                     WindowEvent::CloseRequested => elwt.exit(),
                     WindowEvent::Resized(size) => {
@@ -601,6 +770,80 @@ fn main() {
                             config.width = size.width;
                             config.height = size.height;
                             surface.configure(&device, &config);
+
+                            // recreate ray texture and dependent bind groups
+                            let (new_tex, new_view) =
+                                create_ray_tex(&device, config.width, config.height);
+                            ray_tex = new_tex;
+                            ray_view = new_view;
+
+                            compute_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                                label: Some("compute_bind"),
+                                layout: &compute_bgl,
+                                entries: &[
+                                    wgpu::BindGroupEntry {
+                                        binding: 0,
+                                        resource: cam_buf.as_entire_binding(),
+                                    },
+                                    wgpu::BindGroupEntry {
+                                        binding: 1,
+                                        resource: world_buf.as_entire_binding(),
+                                    },
+                                    wgpu::BindGroupEntry {
+                                        binding: 2,
+                                        resource: nodes_buf.as_entire_binding(),
+                                    },
+                                    wgpu::BindGroupEntry {
+                                        binding: 3,
+                                        resource: children_buf.as_entire_binding(),
+                                    },
+                                    wgpu::BindGroupEntry {
+                                        binding: 4,
+                                        resource: palette_buf.as_entire_binding(),
+                                    },
+                                    wgpu::BindGroupEntry {
+                                        binding: 5,
+                                        resource: lighting_buf.as_entire_binding(),
+                                    },
+                                    wgpu::BindGroupEntry {
+                                        binding: 6,
+                                        resource: post_buf.as_entire_binding(),
+                                    },
+                                    wgpu::BindGroupEntry {
+                                        binding: 7,
+                                        resource: screen_buf.as_entire_binding(),
+                                    },
+                                    wgpu::BindGroupEntry {
+                                        binding: 8,
+                                        resource: wgpu::BindingResource::TextureView(&ray_view),
+                                    },
+                                ],
+                            });
+
+                            present_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                                label: Some("present_bind"),
+                                layout: &present_bgl,
+                                entries: &[
+                                    wgpu::BindGroupEntry {
+                                        binding: 0,
+                                        resource: wgpu::BindingResource::TextureView(&ray_view),
+                                    },
+                                    wgpu::BindGroupEntry {
+                                        binding: 1,
+                                        resource: wgpu::BindingResource::Sampler(&ray_sampler),
+                                    },
+                                ],
+                            });
+
+                            queue_c.write_buffer(
+                                &screen_buf,
+                                0,
+                                bytemuck::cast_slice(&[ScreenUbo {
+                                    resolution: [config.width, config.height],
+                                    _pad: [0, 0],
+                                }]),
+                            );
+
                             upload_cam(
                                 queue_c.as_ref(),
                                 &cam_buf,
@@ -615,7 +858,6 @@ fn main() {
                         }
                     }
                     WindowEvent::Focused(f) => {
-                        // Reapply capture on refocus if it was on
                         if f && mouse_captured {
                             let _ = set_mouse_capture(window_c.as_ref(), true);
                         }
@@ -633,41 +875,33 @@ fn main() {
                         if let PhysicalKey::Code(code) = physical_key {
                             if pressed {
                                 match code {
-                                    // Toggle mouse capture with F1 or P
                                     KeyCode::F1 | KeyCode::KeyP => {
                                         mouse_captured = !mouse_captured;
                                         let _ =
                                             set_mouse_capture(window_c.as_ref(), mouse_captured);
                                     }
-                                    // q closes the window
                                     KeyCode::KeyQ => {
                                         elwt.exit();
                                     }
                                     _ => {
-                                        // normal key handling
                                         keys.insert(code);
                                         key_just_pressed.insert(code);
                                     }
                                 }
                             } else {
-                                // key released
                                 keys.remove(&code);
                             }
 
-                            // Escape still closes as well
                             if let KeyCode::Escape = code {
                                 elwt.exit();
                             }
                         }
                     }
-                    // draw on RedrawRequested
                     WindowEvent::RedrawRequested => {
-                        // update timing
                         let now = Instant::now();
                         let dt = (now - last_frame).as_secs_f32().max(0.0001);
                         last_frame = now;
 
-                        // move camera
                         let dir = Vec3::new(
                             pitch.cos() * yaw.sin(),
                             pitch.sin(),
@@ -715,7 +949,6 @@ fn main() {
                             render_mode,
                         );
 
-                        // Render
                         let frame = match surface.get_current_texture() {
                             Ok(f) => f,
                             Err(_) => {
@@ -732,10 +965,34 @@ fn main() {
                             device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
                                 label: Some("encoder"),
                             });
+
+                        // 1) Compute ray image
+                        {
+                            let mut cpass =
+                                encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                                    label: Some("ray_compute"),
+                                    timestamp_writes: None,
+                                });
+
+                            let pipeline = match render_mode {
+                                0 => &compute_pipeline_mode0,
+                                1 => &compute_pipeline_mode1,
+                                _ => &compute_pipeline_mode2,
+                            };
+
+                            cpass.set_pipeline(pipeline);
+                            cpass.set_bind_group(0, &compute_bind, &[]);
+
+                            let w = (config.width + 7) / 8;
+                            let h = (config.height + 7) / 8;
+                            cpass.dispatch_workgroups(w, h, 1);
+                        }
+
+                        // 2) Present to swapchain
                         {
                             let mut rpass =
                                 encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                                    label: Some("render"),
+                                    label: Some("present"),
                                     color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                                         view: &view,
                                         resolve_target: None,
@@ -753,34 +1010,26 @@ fn main() {
                                     occlusion_query_set: None,
                                     timestamp_writes: None,
                                 });
-                            rpass.set_pipeline(&pipeline);
-                            rpass.set_bind_group(0, &bind, &[]);
-                            rpass.draw(0..3, 0..1); // fullscreen triangle
+
+                            rpass.set_pipeline(&present_pipeline);
+                            rpass.set_bind_group(0, &present_bind, &[]);
+                            rpass.draw(0..3, 0..1);
                         }
+
                         queue_c.submit(Some(encoder.finish()));
                         frame.present();
                         key_just_pressed.clear();
                     }
                     _ => {}
                 },
-                // pump a new frame
                 Event::AboutToWait => {
                     window_c.request_redraw();
                 }
                 _ => {}
             }
-            // Wait is fine; we explicitly request redraws
+
             elwt.set_control_flow(ControlFlow::Wait);
         })
         .unwrap();
 }
 
-// bytemuck for UBO/SSBO casting
-unsafe impl bytemuck::Zeroable for CameraUbo {}
-unsafe impl bytemuck::Pod for CameraUbo {}
-unsafe impl bytemuck::Zeroable for WorldUbo {}
-unsafe impl bytemuck::Pod for WorldUbo {}
-unsafe impl bytemuck::Zeroable for Palette {}
-unsafe impl bytemuck::Pod for Palette {}
-unsafe impl bytemuck::Zeroable for LightingUbo {}
-unsafe impl bytemuck::Pod for LightingUbo {}
