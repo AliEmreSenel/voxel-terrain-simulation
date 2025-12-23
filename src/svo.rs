@@ -1,3 +1,4 @@
+use crate::ca::ca16::{self, CellType};
 use noise::{NoiseFn, Perlin};
 use std::time::Instant;
 
@@ -272,20 +273,22 @@ impl VoxelSource for PerlinWorld {
 
         if solid {
             // grass / dirt / stone
+            // subtype is yours to define; using 0 for now.
+            let qty = ca16::QTY_MAX; // or any meaningful density you want
             if h <= yf + 1.0 {
-                Some(3)
+                Some(ca16::pack(CellType::Grass, 0, qty))
             } else if yf >= h - 4.0 {
-                Some(2)
+                Some(ca16::pack(CellType::Dirt, 0, qty))
             } else {
-                Some(1)
+                Some(ca16::pack(CellType::Stone, 0, qty))
             }
         } else {
             // global water plane
             let water_level = self.requested_size as f64 * 0.2;
             if yf <= water_level {
-                Some(4) // water
+                Some(ca16::pack(CellType::Water, 0, ca16::QTY_MAX))
             } else {
-                None // air
+                None // air => empty
             }
         }
     }
@@ -346,7 +349,7 @@ impl VoxelSource for PerlinWorld {
             return Some(Ok(None)); // definitely above terrain: empty
         }
         if allow_solid && min_h > size as f64 * 0.5 && y_top <= min_h - 4.0 {
-            return Some(Ok(Some(1u16))); // definitely below terrain everywhere: solid
+            return Some(Ok(Some(ca16::pack(CellType::Stone, 0, ca16::QTY_MAX))));
         }
         Some(Err(())) // mixed
     }
@@ -390,30 +393,15 @@ fn merge8(
 
     let mut empties_acc = 0u64;
 
-    // --- NEW: track most common child value ---------------------------------
-    let mut freq: Vec<(u16, u32)> = Vec::new();
-    let mut mode_value: u16 = 0;
-    let mut mode_count: u32 = 0;
+    // Count by type only (0..7)
+    let mut type_count: [u32; 8] = [0; 8];
 
-    let mut bump_mode =
-        |v: u16, freq: &mut Vec<(u16, u32)>, mode_value: &mut u16, mode_count: &mut u32| {
-            for (val, count) in freq.iter_mut() {
-                if *val == v {
-                    *count += 1;
-                    if *count > *mode_count {
-                        *mode_count = *count;
-                        *mode_value = v;
-                    }
-                    return;
-                }
-            }
-            // first time we see this value
-            freq.push((v, 1));
-            if *mode_count < 1 {
-                *mode_count = 1;
-                *mode_value = v;
-            }
-        };
+    #[inline]
+    fn bump_type(v: u16, type_count: &mut [u32; 8]) {
+        let ty = (ca16::ty_raw(v) & 0x7) as usize;
+        type_count[ty] += 1;
+    }
+
     // ------------------------------------------------------------------------
 
     for (oct, k) in kids.iter().enumerate() {
@@ -425,8 +413,7 @@ fn merge8(
                 all_empty = false;
                 mask |= 1 << oct;
 
-                // NEW: count this child value
-                bump_mode(*v, &mut freq, &mut mode_value, &mut mode_count);
+                bump_type(*v, &mut type_count);
 
                 match first_leaf {
                     None => first_leaf = Some(*v),
@@ -439,10 +426,9 @@ fn merge8(
                 all_leaf_same = false;
                 mask |= 1 << oct;
 
-                // NEW: use the child subtree's root value as its representative value
                 if let Some(root_idx) = ch.root {
                     let v = ch.nodes[root_idx as usize].value;
-                    bump_mode(v, &mut freq, &mut mode_value, &mut mode_count);
+                    bump_type(v, &mut type_count);
                 }
             }
         }
@@ -457,11 +443,40 @@ fn merge8(
         return OutPar::Leaf(first_leaf.unwrap());
     }
 
-    // NEW: if for some reason we have no counted values, fall back to 0
-    let parent_value: u16 = if mode_count > 0 { mode_value } else { 0 };
+    // Choose representative parent type:
+    // - If there's any Grass -> Grass
+    // - Else majority type
+    let grass_ty: u16 = 3;
 
-    // build parent subtree: append each child's subtree first (fixing indices),
-    // then parent child list, then parent node
+    let parent_ty: u16 = if type_count[grass_ty as usize] > 0 {
+        grass_ty
+    } else {
+        // majority
+        let mut best_t: u16 = 0;
+        let mut best_c: u32 = 0;
+        for t in 0..8 {
+            let c = type_count[t];
+            if c > best_c {
+                best_c = c;
+                best_t = t as u16;
+            }
+        }
+        best_t
+    };
+
+    // Map ty raw back into CellType
+    let parent_cty = match parent_ty {
+        1 => ca16::CellType::Stone,
+        2 => ca16::CellType::Dirt,
+        3 => ca16::CellType::Grass,
+        4 => ca16::CellType::Water,
+        _ => ca16::CellType::Air,
+    };
+
+    // Internal node representative value: subtype 0, qty max (change if you want)
+    let parent_value: u16 = ca16::pack(parent_cty, 0, ca16::QTY_MAX);
+
+    // --- rest of your assembly code unchanged ---
     let mut st = Subtree::default();
     let mut parent_child_ptrs: Vec<u32> = Vec::with_capacity(mask.count_ones() as usize);
 
@@ -489,7 +504,7 @@ fn merge8(
                 // adjust child's nodes' first_child to new children base
                 for n in ch.nodes.iter_mut() {
                     if n.tag == 2 {
-                        n.first_child = n.first_child + base_child;
+                        n.first_child += base_child;
                     }
                 }
                 // move nodes
@@ -511,15 +526,15 @@ fn merge8(
 
     // now append the parent’s child list segment
     let first_child = st.children.len() as u32;
-    st.children.extend(parent_child_ptrs.into_iter());
+    st.children.extend(parent_child_ptrs);
 
-    // finally append the parent internal node, with value = mode of children
+    // finally append the parent internal node, with value = representative of children
     let parent_idx = st.nodes.len() as u32;
     st.nodes.push(Node {
         tag: 2,
         child_mask: mask,
         first_child,
-        value: parent_value, // <-- NEW: store most common child value here
+        value: parent_value,
     });
     st.internals += 1;
     st.root = Some(parent_idx);

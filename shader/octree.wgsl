@@ -154,7 +154,7 @@ fn aces_approx(x: vec3<f32>) -> vec3<f32> {
 
 fn fog_factor(dist: f32) -> f32 {
   let density  = UPost.params0.x;
-  let start    = UPost.params0.y * 0.5p;
+  let start    = UPost.params0.y;
   let max_dist = UPost.params1.x;
   let t = clamp(dist - start, 0.0, max_dist);
   return clamp(1.0 - exp(-density * t), 0.0, 1.0);
@@ -255,7 +255,7 @@ struct HitInfo {
   t        : f32,
   box_min  : vec3<f32>,
   box_size : f32,
-  pal_idx  : u32,
+  cell     : u32,   // low 16 bits of node.data (encoded cell)
   depth    : u32,
 };
 
@@ -265,7 +265,7 @@ fn trace_voxel_hit(ray: Ray, seg: vec2<f32>) -> HitInfo {
   info.t        = 1e6;
   info.box_min  = vec3<f32>(0.0);
   info.box_size = 0.0;
-  info.pal_idx  = 0u;
+  info.cell     = 0u;
   info.depth    = 0u;
 
   if (!aabb_segment_hit(seg)) {
@@ -307,7 +307,7 @@ fn trace_voxel_hit(ray: Ray, seg: vec2<f32>) -> HitInfo {
       info.t        = t_hit;
       info.box_min  = e.bmin;
       info.box_size = e.size;
-      info.pal_idx  = data & 0xFFFFu;
+      info.cell = data & 0xFFFFu;
       continue;
     }
 
@@ -400,7 +400,8 @@ fn compute_heat(nodesVisited: u32) -> f32 {
 }
 
 fn shade_voxel(ray: Ray, hit: HitInfo) -> vec3<f32> {
-  var albedo = Palette[hit.pal_idx].xyz;
+  let pal_idx = pal_index_from_cell(hit.cell);
+  var albedo  = Palette[pal_idx].xyz;
 
   // Cheaper jitter: use box_min directly, no floor()
   let g = vec3<u32>(

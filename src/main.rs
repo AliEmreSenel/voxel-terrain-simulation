@@ -1,3 +1,4 @@
+mod ca;
 mod svo;
 
 use clap::Parser;
@@ -665,10 +666,15 @@ fn main() {
     });
 
     // Compute pipelines: one per render mode
+    let wgsl_src = format!(
+        "{}\n\n{}\n",
+        include_str!("../shader/ca.wgsl"),
+        include_str!("../shader/octree.wgsl"),
+    );
 
     let compute_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("octree_compute_shader"),
-        source: wgpu::ShaderSource::Wgsl(include_str!("../shader/octree.wgsl").into()),
+        source: wgpu::ShaderSource::Wgsl(wgsl_src.into()),
     });
     let compute_pipeline_mode0 =
         make_compute_pipeline(&device, &compute_bgl, &compute_shader, "cs_mode0");
@@ -1032,4 +1038,3 @@ fn main() {
         })
         .unwrap();
 }
-
