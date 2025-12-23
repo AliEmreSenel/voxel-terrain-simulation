@@ -37,7 +37,7 @@ struct Lighting {
 struct Post {
   fog_color : vec4<f32>, // rgb + pad
   params0   : vec4<f32>, // x=density, y=start, z=exposure, w=gamma
-  params1   : vec4<f32>, // x=max_dist, y=vignette_strength, z=lod_scale, w=lod_min_size
+  params1   : vec4<f32>, // x=max_dist, y=vignette_strength, z=fog_strength, w=fog_power
 };
 @group(0) @binding(6) var<uniform> UPost : Post;
 
@@ -154,10 +154,25 @@ fn aces_approx(x: vec3<f32>) -> vec3<f32> {
 
 fn fog_factor(dist: f32) -> f32 {
   let density  = UPost.params0.x;
-  let start    = UPost.params0.y;
+  let start    = UPost.params0.y * 0.5p;
   let max_dist = UPost.params1.x;
   let t = clamp(dist - start, 0.0, max_dist);
   return clamp(1.0 - exp(-density * t), 0.0, 1.0);
+}
+
+fn apply_post_no_fog(col_in: vec3<f32>, uv: vec2<f32>) -> vec3<f32> {
+  let exposure = UPost.params0.z;
+  let mapped   = aces_approx(col_in * exposure);
+
+  let gamma = max(UPost.params0.w, 1e-6);
+  var outc  = pow(mapped, vec3<f32>(1.0 / gamma));
+
+  let v = uv * (vec2<f32>(1.0) - uv);
+  let vignette = UPost.params1.y;
+  let vig = mix(1.0 - vignette, 1.0, (v.x * v.y) * 16.0);
+  outc *= vig;
+
+  return outc;
 }
 
 fn apply_post(col_in: vec3<f32>, dist: f32, uv: vec2<f32>) -> vec3<f32> {
@@ -450,8 +465,14 @@ fn shade_primary(uv: vec2<f32>) -> HitResult {
     return res;
   }
 
+  // Fog only accumulates inside world bounds (stops increasing when camera moves away)
+  let entry_t    = max(world_seg.x, 0.0);
+  let exit_t     = world_seg.y;
+  let max_inside = max(0.0, exit_t - entry_t);
+  let dist       = clamp(hit.t - entry_t, 0.0, max_inside);
+
   res.color = shade_voxel(ray, hit);
-  res.dist  = hit.t;
+  res.dist  = dist;
   res.hit   = true;
   return res;
 }
@@ -481,9 +502,8 @@ fn cs_mode0(@builtin(global_invocation_id) gid: vec3<u32>) {
   let uv   = pixel_uv(gid);
   let base = shade_primary(uv);
 
-  var col  = base.color;
-  let dist = select(1e6, base.dist, base.hit);
-  col = apply_post(col, dist, uv);
+  // no fog on background
+  let col = select(apply_post_no_fog(base.color, uv), apply_post(base.color, base.dist, uv), base.hit);
 
   textureStore(out_tex, vec2<i32>(i32(gid.x), i32(gid.y)), vec4<f32>(col, 1.0));
 }
