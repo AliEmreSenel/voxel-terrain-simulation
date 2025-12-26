@@ -213,10 +213,40 @@ fn make_primary_ray(uv: vec2<f32>) -> Ray {
   return Ray(ro, rd, inv);
 }
 
+
 fn compute_sky(rd: vec3<f32>) -> vec3<f32> {
+  // Base sky gradient (your original)
   let s = clamp(dot(rd, vec3<f32>(0.0, 1.0, 0.0)) * 0.5 + 0.5, 0.0, 1.0);
-  return mix(vec3<f32>(0.06, 0.08, 0.12), vec3<f32>(0.30, 0.45, 0.70), s);
+  var col = mix(vec3<f32>(0.06, 0.08, 0.12), vec3<f32>(0.30, 0.45, 0.70), s);
+
+  // --- Sun (disk + halo) ---
+  // Use the same direction you use for lighting:
+  // If your sun appears on the wrong side, change L to normalize(-ULight.sun_dir.xyz).
+  let L = normalize(ULight.sun_dir.xyz);
+
+  // How aligned the view ray is with the sun direction
+  let sunCos = clamp(dot(rd, L), 0.0, 1.0);
+
+  // Disk size in cosine space (bigger = fatter sun)
+  // acos(0.99997) ≈ 0.44°, acos(0.99985) ≈ 0.99°
+  let cosInner = 0.99997;
+  let cosOuter = 0.99985;
+
+  // Soft-edged disk
+  let disk = smoothstep(cosOuter, cosInner, sunCos);
+
+  // Wide halo/glow
+  let halo = pow(sunCos, 64.0);
+
+  // Sun radiance (matches your lighting setup)
+  let sun_rgb = ULight.sun_col_intensity.xyz * ULight.sun_col_intensity.w;
+
+  // Additive contribution (tweak multipliers to taste)
+  col += sun_rgb * (disk * 2.0 + halo * 0.15);
+
+  return col;
 }
+
 
 // Branchless voxel normal
 fn voxel_normal(
