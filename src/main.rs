@@ -2,7 +2,7 @@ mod ca;
 mod svo;
 
 use clap::Parser;
-use glam::{Mat4, Vec3};
+use glam::{Mat4, Vec3, Vec4};
 use indicatif::{ProgressBar, ProgressStyle};
 use pollster::block_on;
 use std::{
@@ -267,6 +267,29 @@ fn upload_cam(
     queue.write_buffer(cam_buf, 0, bytemuck::cast_slice(&[ubo]));
 }
 
+fn sun_dir_from_angles(azimuth: f32, elevation: f32) -> Vec3 {
+    // Coordinate convention matching your camera dir:
+    // azimuth=0   -> +Z
+    // azimuth=+90 -> +X
+    // elevation=0 -> horizon, elevation=+90 -> +Y
+    let (sa, ca) = azimuth.sin_cos();
+    let (se, ce) = elevation.sin_cos();
+    Vec3::new(sa * ce, se, ca * ce).normalize()
+}
+fn upload_lighting(
+    queue: &wgpu::Queue,
+    light_buf: &wgpu::Buffer,
+    sun_dir: Vec3,
+    sun_color: [f32; 4],
+) {
+    let dir = sun_dir.normalize();
+    let ubo = LightingUbo {
+        sun_dir: [dir.x, dir.y, dir.z, 0.0],
+        sun_col_intensity: sun_color,
+    };
+    queue.write_buffer(light_buf, 0, bytemuck::cast_slice(&[ubo]));
+}
+
 fn set_mouse_capture(window: &winit::window::Window, capture: bool) -> bool {
     if capture {
         let ok = window
@@ -449,8 +472,13 @@ fn main() {
         usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
     });
 
-    let sun_dir = Vec3::new(0.8, 0.4, 0.8).normalize();
-    let sun_color = [1.0, 0.97, 0.90, 1.0];
+    let mut sun_azimuth: f32 = 0.85; // radians
+    let mut sun_elevation: f32 = 0.35; // radians
+    let default_sun_azimuth = sun_azimuth;
+    let default_sun_elevation = sun_elevation;
+
+    let sun_color = [1.0, 0.97, 0.90, 1.0]; // rgb + intensity in .w (pick what looks good)
+    let sun_dir = sun_dir_from_angles(sun_azimuth, sun_elevation);
 
     let lighting_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("lighting_ubo"),
@@ -940,6 +968,44 @@ fn main() {
                         if keys.contains(&Space) {
                             cam_pos += up * speed;
                         }
+
+                        let mut sun_dirty = false;
+                        let sun_speed = 0.8 * dt; // radians/sec-ish feel
+
+                        // Z/X: rotate around Y (azimuth)
+                        if keys.contains(&KeyZ) {
+                            sun_azimuth -= sun_speed;
+                            sun_dirty = true;
+                        }
+                        if keys.contains(&KeyX) {
+                            sun_azimuth += sun_speed;
+                            sun_dirty = true;
+                        }
+
+                        // C: tilt elevation up; hold Ctrl for down (choose any modifier you like)
+                        if keys.contains(&KeyC) {
+                            if keys.contains(&ControlLeft) {
+                                sun_elevation -= sun_speed;
+                            } else {
+                                sun_elevation += sun_speed;
+                            }
+                            // clamp to avoid flipping through zenith; allow negative if you want “night”
+                            sun_elevation = sun_elevation.clamp(-1.3, 1.3);
+                            sun_dirty = true;
+                        }
+
+                        // Optional: reset with R
+                        if key_just_pressed.contains(&KeyR) {
+                            sun_azimuth = default_sun_azimuth;
+                            sun_elevation = default_sun_elevation;
+                            sun_dirty = true;
+                        }
+
+                        if sun_dirty {
+                            let d = sun_dir_from_angles(sun_azimuth, sun_elevation);
+                            upload_lighting(queue_c.as_ref(), &lighting_buf, d, sun_color);
+                        }
+
                         if key_just_pressed.contains(&KeyM) {
                             render_mode = (render_mode + 1) % 3;
                         }
