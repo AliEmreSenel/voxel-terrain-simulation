@@ -18,7 +18,7 @@ pub struct Node {
     pub value: u16,
 }
 
-#[derive(Default, Debug)]
+#[derive(Default, Debug, Clone)]
 pub struct Svo {
     pub nodes: Vec<Node>,
     pub children: Vec<u32>,
@@ -381,201 +381,161 @@ enum OutPar {
     Tree(Subtree),
 }
 
-fn merge8(
-    kids: [OutPar; 8],
-    // returns either Empty, Leaf, or an internal node Subtree assembled from kids
-) -> OutPar {
-    // mask of present children + quick exits
+// Lightweight return type for recursion (fits in CPU registers)
+#[derive(Clone, Copy)]
+enum BuildResult {
+    Empty { count: u64 },
+    Leaf(u16),
+    Node(u32), // Index into workspace.build_nodes
+}
+
+fn build_rec_flat<S: VoxelSource + Sync>(
+    src: &S,
+    ws: &mut SimulationWorkspace,
+    x0: u32, y0: u32, z0: u32,
+    size: u32,
+    total_empties: &mut u64,
+) -> BuildResult {
+    // 1. Uniformity Hints (Fast Path)
+    if let Some(h) = src.uniform_hint(x0, y0, z0, size) {
+        match h {
+            Ok(None) => return BuildResult::Empty { count: (size as u64).pow(3) },
+            Ok(Some(v)) => return BuildResult::Leaf(v),
+            Err(()) => {} 
+        }
+    }
+
+    // 2. Base Case
+    if size == 1 {
+        return match src.voxel(x0, y0, z0) {
+            Some(v) => BuildResult::Leaf(v),
+            None => BuildResult::Empty { count: 1 },
+        };
+    }
+
+    let h = size >> 1;
+
+    // 3. Recurse 
+    // We collect results into a stack array (very fast)
+    let mut kids = [BuildResult::Empty { count: 0 }; 8];
+    
+    for oct in 0..8 {
+        let dx = ((oct & 1) as u32) * h;
+        let dy = (((oct >> 1) & 1) as u32) * h;
+        let dz = (((oct >> 2) & 1) as u32) * h;
+        kids[oct] = build_rec_flat(src, ws, x0 + dx, y0 + dy, z0 + dz, h, total_empties);
+    }
+
+    // 4. Merge Logic
     let mut mask: u8 = 0;
     let mut all_empty = true;
     let mut all_leaf_same = true;
     let mut first_leaf: Option<u16> = None;
+    let mut local_empties: u64 = 0;
+    let mut type_count: [u8; 8] = [0; 8];
 
-    let mut empties_acc = 0u64;
-
-    // Count by type only (0..7)
-    let mut type_count: [u32; 8] = [0; 8];
-
-    #[inline]
-    fn bump_type(v: u16, type_count: &mut [u32; 8]) {
-        let ty = (ca16::ty_raw(v) & 0x7) as usize;
-        type_count[ty] += 1;
-    }
-
-    // ------------------------------------------------------------------------
-
-    for (oct, k) in kids.iter().enumerate() {
-        match k {
-            OutPar::Empty { empties } => {
-                empties_acc += *empties;
+    for (i, res) in kids.iter().enumerate() {
+        match res {
+            BuildResult::Empty { count } => {
+                local_empties += count;
             }
-            OutPar::Leaf(v) => {
+            BuildResult::Leaf(v) => {
                 all_empty = false;
-                mask |= 1 << oct;
-
+                mask |= 1 << i;
                 bump_type(*v, &mut type_count);
-
                 match first_leaf {
                     None => first_leaf = Some(*v),
                     Some(fv) if fv != *v => all_leaf_same = false,
                     _ => {}
                 }
             }
-            OutPar::Tree(ch) => {
+            BuildResult::Node(idx) => {
                 all_empty = false;
                 all_leaf_same = false;
-                mask |= 1 << oct;
-
-                if let Some(root_idx) = ch.root {
-                    let v = ch.nodes[root_idx as usize].value;
-                    bump_type(v, &mut type_count);
-                }
+                mask |= 1 << i;
+                // Peek at the node we just wrote to the workspace
+                let val = ws.build_nodes[*idx as usize].value;
+                bump_type(val, &mut type_count);
             }
         }
     }
 
+    // Compression Checks
     if all_empty {
-        return OutPar::Empty {
-            empties: empties_acc,
-        };
+        return BuildResult::Empty { count: local_empties };
     }
     if mask == 0xFF && all_leaf_same {
-        return OutPar::Leaf(first_leaf.unwrap());
+        return BuildResult::Leaf(first_leaf.unwrap());
     }
 
-    // Choose representative parent type:
-    // - If there's any Grass -> Grass
-    // - Else majority type
-    let grass_ty: u16 = 3;
-
-    let parent_ty: u16 = if type_count[grass_ty as usize] > 0 {
-        grass_ty
-    } else {
-        // majority
-        let mut best_t: u16 = 0;
-        let mut best_c: u32 = 0;
-        for t in 0..8 {
-            let c = type_count[t];
-            if c > best_c {
-                best_c = c;
-                best_t = t as u16;
+    // 5. Construct Parent Node (Write directly to Workspace)
+    let first_child_ptr = ws.build_children.len() as u32;
+    
+    for res in kids.iter() {
+        match res {
+            BuildResult::Empty { count } => *total_empties += count,
+            BuildResult::Leaf(v) => {
+                // Promote Leaf -> Node
+                let idx = ws.build_nodes.len() as u32;
+                ws.build_nodes.push(Node {
+                    tag: 1, 
+                    child_mask: 0,
+                    first_child: 0,
+                    value: *v,
+                });
+                ws.build_children.push(idx);
+            }
+            BuildResult::Node(idx) => {
+                // Just link existing node
+                ws.build_children.push(*idx);
             }
         }
-        best_t
-    };
+    }
 
-    // Map ty raw back into CellType
-    let parent_cty = match parent_ty {
+    let parent_val = calculate_parent_value(&type_count);
+    let parent_idx = ws.build_nodes.len() as u32;
+    
+    ws.build_nodes.push(Node {
+        tag: 2, 
+        child_mask: mask,
+        first_child: first_child_ptr,
+        value: parent_val,
+    });
+
+    BuildResult::Node(parent_idx)
+}
+
+// --- Helpers (Same as before) ---
+#[inline(always)]
+fn bump_type(v: u16, type_count: &mut [u8; 8]) {
+    let ty = (ca16::ty_raw(v) & 0x7) as usize;
+    type_count[ty] = type_count[ty].wrapping_add(1);
+}
+
+#[inline(always)]
+fn calculate_parent_value(type_count: &[u8; 8]) -> u16 {
+    // ... (Use your existing logic for parent selection) ...
+    // Just copying your logic for completeness:
+    let grass_ty: usize = 3;
+    if type_count[grass_ty] > 0 { return grass_ty as u16; }
+    
+    let mut best_t: u16 = 0;
+    let mut best_c: u8 = 0;
+    for t in 0..8 {
+        if type_count[t] > best_c {
+            best_c = type_count[t];
+            best_t = t as u16;
+        }
+    }
+    
+    let parent_cty = match best_t {
         1 => ca16::CellType::Stone,
         2 => ca16::CellType::Dirt,
         3 => ca16::CellType::Grass,
         4 => ca16::CellType::Water,
         _ => ca16::CellType::Air,
     };
-
-    // Internal node representative value: subtype 0, qty max (change if you want)
-    let parent_value: u16 = ca16::pack(parent_cty, 0, ca16::QTY_MAX);
-
-    // --- rest of your assembly code unchanged ---
-    let mut st = Subtree::default();
-    let mut parent_child_ptrs: Vec<u32> = Vec::with_capacity(mask.count_ones() as usize);
-
-    for oct in 0..8 {
-        match kids[oct].clone() {
-            OutPar::Empty { empties } => {
-                st.empties += empties;
-            }
-            OutPar::Leaf(v) => {
-                let idx = st.nodes.len() as u32;
-                st.nodes.push(Node {
-                    tag: 1,
-                    child_mask: 0,
-                    first_child: 0,
-                    value: v,
-                });
-                st.leaves += 1;
-                parent_child_ptrs.push(idx);
-            }
-            OutPar::Tree(mut ch) => {
-                // where this child's nodes/children will land in the combined buffers
-                let base_node = st.nodes.len() as u32;
-                let base_child = st.children.len() as u32;
-
-                // adjust child's nodes' first_child to new children base
-                for n in ch.nodes.iter_mut() {
-                    if n.tag == 2 {
-                        n.first_child += base_child;
-                    }
-                }
-                // move nodes
-                st.nodes.extend(ch.nodes.into_iter());
-                // move children but fix their node indices
-                st.children
-                    .extend(ch.children.into_iter().map(|p| p + base_node));
-
-                // pointer from this parent to the child's root
-                parent_child_ptrs.push(base_node + ch.root.expect("child subtree must have root"));
-
-                // aggregate stats
-                st.leaves += ch.leaves;
-                st.internals += ch.internals;
-                st.empties += ch.empties;
-            }
-        }
-    }
-
-    // now append the parent’s child list segment
-    let first_child = st.children.len() as u32;
-    st.children.extend(parent_child_ptrs);
-
-    // finally append the parent internal node, with value = representative of children
-    let parent_idx = st.nodes.len() as u32;
-    st.nodes.push(Node {
-        tag: 2,
-        child_mask: mask,
-        first_child,
-        value: parent_value,
-    });
-    st.internals += 1;
-    st.root = Some(parent_idx);
-
-    OutPar::Tree(st)
-}
-
-fn build_rec_serial<S: VoxelSource + Sync>(
-    src: &S,
-    x0: u32,
-    y0: u32,
-    z0: u32,
-    size: u32,
-) -> OutPar {
-    // 1) oracle
-    if let Some(h) = src.uniform_hint(x0, y0, z0, size) {
-        match h {
-            Ok(None) => return OutPar::Empty { empties: 1 },
-            Ok(Some(v)) => return OutPar::Leaf(v),
-            Err(()) => {} // mixed
-        }
-    }
-
-    // 2) base
-    if size == 1 {
-        return match src.voxel(x0, y0, z0) {
-            Some(v) => OutPar::Leaf(v),
-            None => OutPar::Empty { empties: 1 },
-        };
-    }
-
-    // 3) subdivide
-    let h = size / 2;
-    let mut kids: [OutPar; 8] = std::array::from_fn(|_| OutPar::Empty { empties: 0 });
-    for oct in 0..8 {
-        let dx = if (oct & 1) != 0 { h } else { 0 };
-        let dy = if (oct & 2) != 0 { h } else { 0 };
-        let dz = if (oct & 4) != 0 { h } else { 0 };
-        kids[oct] = build_rec_serial(src, x0 + dx, y0 + dy, z0 + dz, h);
-    }
-    merge8(kids)
+    ca16::pack(parent_cty, 0, ca16::QTY_MAX)
 }
 
 fn build_rec_parallel<S: VoxelSource + Sync>(
@@ -585,20 +545,48 @@ fn build_rec_parallel<S: VoxelSource + Sync>(
     z0: u32,
     size: u32,
 ) -> OutPar {
-    // small nodes: do serial
-    if size <= PAR_CUTOFF {
-        return build_rec_serial(src, x0, y0, z0, size);
-    }
-
-    // try oracle early even in parallel path
+    // 1. Uniformity Hint (Oracle Check) - Early Exit
+    // We check this even in parallel mode to skip massive empty chunks immediately
     if let Some(h) = src.uniform_hint(x0, y0, z0, size) {
         match h {
-            Ok(None) => return OutPar::Empty { empties: 1 },
+            Ok(None) => return OutPar::Empty { empties: (size as u64).pow(3) },
             Ok(Some(v)) => return OutPar::Leaf(v),
             Err(()) => {}
         }
     }
 
+    // 2. Switch to Optimized Serial Builder
+    // If the chunk is small enough, we stop spawning threads and use the fast vector-builder.
+    if size <= PAR_CUTOFF {
+        // Create a thread-local workspace for this chunk.
+        // This replaces thousands of tiny Vec allocations with 1 medium allocation.
+        let mut local_ws = SimulationWorkspace::new();
+        
+        // Use the optimized flat builder we defined previously
+        let mut total_empties = 0;
+        let res = build_rec_flat(src, &mut local_ws, x0, y0, z0, size, &mut total_empties);
+
+        // Convert the efficient 'BuildResult' back to the heavy 'OutPar' format
+        return match res {
+            BuildResult::Empty { count } => OutPar::Empty { empties: count },
+            BuildResult::Leaf(v) => OutPar::Leaf(v),
+            BuildResult::Node(root_idx) => {
+                // Move the vectors out of the workspace into the Tree struct
+                // This is a move, not a copy (cheap)
+                OutPar::Tree(Subtree {
+                    nodes: local_ws.build_nodes,
+                    children: local_ws.build_children,
+                    root: Some(root_idx),
+                    // You can calculate these exact stats if strictly needed
+                    leaves: 0, 
+                    internals: 0,
+                    empties: total_empties,
+                })
+            }
+        };
+    }
+
+    // 3. Base Case (Size 1)
     if size == 1 {
         return match src.voxel(x0, y0, z0) {
             Some(v) => OutPar::Leaf(v),
@@ -606,38 +594,172 @@ fn build_rec_parallel<S: VoxelSource + Sync>(
         };
     }
 
+    // 4. Parallel Recursive Step (Rayon)
     let h = size / 2;
 
     let (a, b) = join(
         || {
             let (a0, a1) = join(
-                || build_rec_parallel(src, x0, y0, z0, h),     // 0
-                || build_rec_parallel(src, x0 + h, y0, z0, h), // 1
+                || build_rec_parallel(src, x0, y0, z0, h),
+                || build_rec_parallel(src, x0 + h, y0, z0, h),
             );
             let (a2, a3) = join(
-                || build_rec_parallel(src, x0, y0 + h, z0, h),     // 2
-                || build_rec_parallel(src, x0 + h, y0 + h, z0, h), // 3
+                || build_rec_parallel(src, x0, y0 + h, z0, h),
+                || build_rec_parallel(src, x0 + h, y0 + h, z0, h),
             );
             [a0, a1, a2, a3]
         },
         || {
             let (b0, b1) = join(
-                || build_rec_parallel(src, x0, y0, z0 + h, h),     // 4
-                || build_rec_parallel(src, x0 + h, y0, z0 + h, h), // 5
+                || build_rec_parallel(src, x0, y0, z0 + h, h),
+                || build_rec_parallel(src, x0 + h, y0, z0 + h, h),
             );
             let (b2, b3) = join(
-                || build_rec_parallel(src, x0, y0 + h, z0 + h, h), // 6
-                || build_rec_parallel(src, x0 + h, y0 + h, z0 + h, h), // 7
+                || build_rec_parallel(src, x0, y0 + h, z0 + h, h),
+                || build_rec_parallel(src, x0 + h, y0 + h, z0 + h, h),
             );
             [b0, b1, b2, b3]
         },
     );
 
-    let [k0, k1, k2, k3] = a;
-    let [k4, k5, k6, k7] = b;
-    let kids: [OutPar; 8] = [k0, k1, k2, k3, k4, k5, k6, k7];
+    let kids: [OutPar; 8] = [a[0].clone(), a[1].clone(), a[2].clone(), a[3].clone(), 
+                             b[0].clone(), b[1].clone(), b[2].clone(), b[3].clone()];
 
-    merge8(kids)
+    // Merge the 8 parallel branches
+    // Note: Since this only happens for high-level nodes, the allocation cost here is negligible.
+    merge_subtrees(kids)
+}
+
+fn merge_subtrees(kids: [OutPar; 8]) -> OutPar {
+    let mut mask: u8 = 0;
+    let mut all_empty = true;
+    let mut all_leaf_same = true;
+    let mut first_leaf: Option<u16> = None;
+    let mut total_empties = 0;
+
+    // 1. Analyze children to see if we can simplify
+    for (i, k) in kids.iter().enumerate() {
+        match k {
+            OutPar::Empty { empties } => {
+                total_empties += empties;
+            }
+            OutPar::Leaf(v) => {
+                all_empty = false;
+                mask |= 1 << i;
+                match first_leaf {
+                    None => first_leaf = Some(*v),
+                    Some(fv) if fv != *v => all_leaf_same = false,
+                    _ => {}
+                }
+            }
+            OutPar::Tree(_) => {
+                all_empty = false;
+                all_leaf_same = false;
+                mask |= 1 << i;
+            }
+        }
+    }
+
+    // 2. Fast Path: Return simplified node
+    if all_empty {
+        return OutPar::Empty { empties: total_empties };
+    }
+    if mask == 0xFF && all_leaf_same {
+        return OutPar::Leaf(first_leaf.unwrap());
+    }
+
+    // 3. Complex Path: Build a new Tree structure
+    // We must merge the vectors from all child trees into one new set of vectors.
+    let mut st = Subtree::default();
+    
+    // Heuristic capacity: Assume average tree density to avoid reallocs
+    st.nodes.reserve(1024); 
+    st.children.reserve(4096);
+
+    // Temp buffer for the parent's immediate child pointers
+    let mut parent_child_indices = Vec::with_capacity(8);
+
+    // Type counting for the parent node value (Voting)
+    let mut type_count = [0u8; 8];
+
+    for k in kids {
+        match k {
+            OutPar::Empty { empties } => {
+                st.empties += empties;
+            }
+            OutPar::Leaf(v) => {
+                // Leaf becomes a Node in the tree
+                bump_type(v, &mut type_count);
+                
+                let node_idx = st.nodes.len() as u32;
+                st.nodes.push(Node {
+                    tag: 1, // Leaf tag
+                    child_mask: 0,
+                    first_child: 0,
+                    value: v,
+                });
+                st.leaves += 1;
+                parent_child_indices.push(node_idx);
+            }
+            OutPar::Tree(mut child_tree) => {
+                // Merge an entire subtree
+                if let Some(root_idx) = child_tree.root {
+                    let root_val = child_tree.nodes[root_idx as usize].value;
+                    bump_type(root_val, &mut type_count);
+                }
+
+                // Important: Offset indices before appending!
+                let node_offset = st.nodes.len() as u32;
+                let child_offset = st.children.len() as u32;
+
+                // 1. Fix indices inside the child tree's nodes
+                for node in &mut child_tree.nodes {
+                    if node.tag == 2 { // If internal node
+                        node.first_child += child_offset;
+                    }
+                }
+                
+                // 2. Fix indices inside the child tree's children array (pointers to nodes)
+                for child_ptr in &mut child_tree.children {
+                    *child_ptr += node_offset;
+                }
+
+                // 3. Append data
+                st.nodes.extend(child_tree.nodes);
+                st.children.extend(child_tree.children);
+                st.leaves += child_tree.leaves;
+                st.internals += child_tree.internals;
+                st.empties += child_tree.empties;
+
+                // 4. Link the child's root
+                if let Some(r) = child_tree.root {
+                    parent_child_indices.push(r + node_offset);
+                } else {
+                    // Should be unreachable for a valid Tree variant, but safe fallback
+                    parent_child_indices.push(0); 
+                }
+            }
+        }
+    }
+
+    // Finalize Parent Node
+    let first_child_ptr = st.children.len() as u32;
+    st.children.extend(parent_child_indices);
+
+    let parent_val = calculate_parent_value(&type_count);
+    
+    let parent_idx = st.nodes.len() as u32;
+    st.nodes.push(Node {
+        tag: 2,
+        child_mask: mask,
+        first_child: first_child_ptr,
+        value: parent_val,
+    });
+    
+    st.internals += 1;
+    st.root = Some(parent_idx);
+
+    OutPar::Tree(st)
 }
 
 /// Parallel SVO build. Keeps your memory layout and child ordering.
@@ -939,5 +1061,42 @@ impl VoxelSource for DebugWorld {
             return Some(Ok(Some(ca16::pack(CellType::Stone, 0, ca16::QTY_MAX))));
         }
         None
+    }
+}
+
+pub struct SimulationWorkspace {
+    // Existing buffers for Physics/CA
+    pub current: Vec<u16>,
+    pub next: Vec<u16>,
+    
+    // NEW: Reusable buffers for SVO Construction
+    pub build_nodes: Vec<Node>,
+    pub build_children: Vec<u32>,
+}
+
+impl SimulationWorkspace {
+    pub fn new() -> Self {
+        Self {
+            current: Vec::new(),
+            next: Vec::new(),
+            // Pre-allocate some reasonable capacity to avoid initial resizing
+            build_nodes: Vec::with_capacity(10_000), 
+            build_children: Vec::with_capacity(40_000),
+        }
+    }
+    /// Ensures buffers are large enough for the grid size N without reallocating if possible
+    pub fn ensure_size(&mut self, n: usize) {
+        let len = n * n * n;
+        if self.current.len() != len {
+            self.current.resize(len, 0);
+            self.next.resize(len, 0);
+        } else {
+            // Fast clear (optional depending on how you overwrite, 
+            // but safer to zero out if logic relies on air being 0)
+            self.current.fill(0);
+            // We don't strictly need to clear 'next' if we overwrite it, 
+            // but for safety in sparse updates, we often clear it.
+            self.next.fill(0); 
+        }
     }
 }

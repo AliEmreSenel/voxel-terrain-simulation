@@ -20,7 +20,7 @@ use winit::{
 };
 
 use crate::ca::{AirRule, StoneRule, DirtRule, GrassRule, WaterRule, Ruleset};
-use crate::svo::{build_svo_par, DebugWorld};
+use crate::svo::{build_svo_par, DebugWorld, SimulationWorkspace};
 use svo::{BuildProgress, GpuSvo, PerlinWorld};
 
 #[derive(clap::ValueEnum, Clone, Debug)]
@@ -418,6 +418,8 @@ fn main() {
         grass: Box::new(GrassRule),
         water: Box::new(WaterRule),
     };
+
+    let mut sim_workspace = SimulationWorkspace::new();
 
     // NOTE: now mutable (we will re-upload it after stepping)
     let mut gpu_svo: GpuSvo = (&svo).into();
@@ -1185,7 +1187,7 @@ fn main() {
 
                     while Instant::now() >= next_tick && ran < max_catchup {
                         let tick_start = Instant::now();
-                        let next_svo = svo.step_terrain(&ruleset);
+                        let next_svo = svo.step_terrain(&ruleset, &mut sim_workspace);
 
                         // ... GPU Upload logic ...
                         let next_gpu_svo: GpuSvo = (&next_svo).into();

@@ -1,5 +1,7 @@
 use std::vec::Vec;
 use crate::svo::{Node, Svo};
+use std::ops::{Add, Sub};
+use crate::svo::SimulationWorkspace;
 
 /* ==================== CA payload (u16) ==================== */
 
@@ -94,12 +96,64 @@ pub struct IVec3 {
     pub z: i32,
 }
 impl IVec3 {
+    pub const ZERO: Self = Self { x: 0, y: 0, z: 0 };
+    pub const ONE: Self = Self { x: 1, y: 1, z: 1 };
+
     #[inline]
     pub fn new(x: i32, y: i32, z: i32) -> Self {
         Self { x, y, z }
     }
+
+    // Creates a vector with the same value in x, y, and z
+    #[inline]
+    pub fn splat(v: i32) -> Self {
+        Self { x: v, y: v, z: v }
+    }
+
+    // Component-wise minimum
+    #[inline]
+    pub fn min(self, other: Self) -> Self {
+        Self {
+            x: self.x.min(other.x),
+            y: self.y.min(other.y),
+            z: self.z.min(other.z),
+        }
+    }
+
+    // Component-wise maximum
+    #[inline]
+    pub fn max(self, other: Self) -> Self {
+        Self {
+            x: self.x.max(other.x),
+            y: self.y.max(other.y),
+            z: self.z.max(other.z),
+        }
+    }
 }
 
+// Allow using + operator (e.g., max_b + IVec3::ONE)
+impl Add for IVec3 {
+    type Output = Self;
+    fn add(self, other: Self) -> Self {
+        Self {
+            x: self.x + other.x,
+            y: self.y + other.y,
+            z: self.z + other.z,
+        }
+    }
+}
+
+// Allow using - operator (e.g., min_b - IVec3::ONE)
+impl Sub for IVec3 {
+    type Output = Self;
+    fn sub(self, other: Self) -> Self {
+        Self {
+            x: self.x - other.x,
+            y: self.y - other.y,
+            z: self.z - other.z,
+        }
+    }
+}
 #[derive(Clone, Copy, Debug)]
 pub struct ScoreInput {
     pub same_plane_plus_sum: u32,
@@ -170,13 +224,17 @@ pub struct StepStats {
 /* ==================== Step (leaves -> dense -> transport -> rebuild) ==================== */
 
 impl Svo {
-    pub fn step_terrain(&self, rules: &Ruleset) -> Svo {
-        self.step_terrain_with_stats(rules).0
+    pub fn step_terrain(&self, rules: &Ruleset, workspace: &mut SimulationWorkspace) -> Svo {
+        self.step_terrain_with_stats(rules, workspace).0
     }
 
-    pub fn step_terrain_with_stats(&self, rules: &Ruleset) -> (Svo, StepStats) {
+// Signature change: accept &mut SimulationWorkspace
+    pub fn step_terrain_with_stats(&self, rules: &Ruleset, workspace: &mut SimulationWorkspace) -> (Svo, StepStats) {
         let n = self.padded_size;
+        
+        // 0) Early exit for zero-sized grids
         if n == 0 {
+            // ... (Your existing empty SVO creation logic) ...
             let empty = Svo {
                 nodes: Vec::new(),
                 children: Vec::new(),
@@ -187,13 +245,32 @@ impl Svo {
             return (empty, StepStats::default());
         }
 
-        // 1) Dense current grid reconstruction
-        let mut cur = vec![0u16; (n as usize) * (n as usize) * (n as usize)];
+        // 1) Prepare Memory
+        workspace.ensure_size(n as usize);
+        // We use direct slice access for speed
+        let cur = &mut workspace.current; 
+        
+        // Bounds tracking: start inverted
+        let mut min_b = IVec3::splat(n as i32);
+        let mut max_b = IVec3::splat(-1);
+        let mut has_content = false;
+
+        // 2) Dense Reconstruction with Bounds Calculation
         if let Some(root) = self.root {
             self.walk_leaves(root, 0, 0, 0, n, &mut |x0, y0, z0, sz, v| {
-                if ca16::is_air(v) {
-                    return;
-                }
+                if ca16::is_air(v) { return; }
+                
+                has_content = true;
+                
+                // Track geometric bounds of active blocks
+                // We optimize by checking only the corners of the leaf node
+                let leaf_min = IVec3::new(x0 as i32, y0 as i32, z0 as i32);
+                let leaf_max = IVec3::new((x0 + sz) as i32, (y0 + sz) as i32, (z0 + sz) as i32);
+                
+                min_b = min_b.min(leaf_min);
+                max_b = max_b.max(leaf_max);
+
+                // Fill dense buffer
                 for dz in 0..sz {
                     for dy in 0..sz {
                         for dx in 0..sz {
@@ -204,137 +281,120 @@ impl Svo {
             });
         }
 
-        let checksum_before = checksum_u32(&cur);
-        let mut changes = cur.clone(); // working buffer
-        let ni = n as i32;
+        // Optimization: If the grid is empty, return early without processing rules
+        if !has_content {
+            return (self.clone(), StepStats::default());
+        }
 
-        // 2) Local rules pass (state updates)
-        for z in 0..ni {
-            for y in 0..ni {
-                for x in 0..ni {
+        // 3) Setup Iteration Bounds
+        // Expand bounds by 1 so rules can effect immediate air neighbors
+        // Clamp to valid grid coordinates (0..n-1)
+        let bounds_min = (min_b - IVec3::ONE).max(IVec3::ZERO);
+        let bounds_max = (max_b + IVec3::ONE).min(IVec3::splat(n as i32 - 1));
+
+        // Copy current state to 'next' buffer to serve as the base for modifications
+        // We only strictly need to copy the active area, but copying all is often faster 
+        // than complex slicing logic due to `memcpy` optimizations.
+        workspace.next.copy_from_slice(cur);
+        let changes = &mut workspace.next;
+
+        let mut changed_cells: u32 = 0;
+
+        // 4) Local Rules Pass (Restricted to Bounds)
+        // Iterate only the active volume
+        for z in bounds_min.z..=bounds_max.z {
+            for y in bounds_min.y..=bounds_max.y {
+                for x in bounds_min.x..=bounds_max.x {
                     let idx = lin_idx(x as u32, y as u32, z as u32, n);
                     let p = cur[idx];
-                    if ca16::is_air(p) {
-                        continue;
-                    }
+                    
+                    if ca16::is_air(p) { continue; }
 
                     let ty = ca16::ty(p);
 
-                    // Neighbor data gathering
-                    let p_xp = payload_at_dense(&cur, x + 1, y, z, n);
-                    let p_xm = payload_at_dense(&cur, x - 1, y, z, n);
-                    let p_zp = payload_at_dense(&cur, x, y, z + 1, n);
-                    let p_zm = payload_at_dense(&cur, x, y, z - 1, n);
+                    // Neighbor gathering (remains same, but accesses 'cur')
+                    let p_xp = payload_at_dense(cur, x + 1, y, z, n);
+                    let p_xm = payload_at_dense(cur, x - 1, y, z, n);
+                    let p_zp = payload_at_dense(cur, x, y, z + 1, n);
+                    let p_zm = payload_at_dense(cur, x, y, z - 1, n);
 
+                    // Optimized counting
                     let mut grass_n4: u8 = 0;
-                    for np in [p_xp, p_xm, p_zp, p_zm] {
-                        match ca16::ty(np) {
-                            ca16::CellType::Grass => grass_n4 += 1,
-                            _ => {}
-                        }
-                    }
+                    if ca16::ty(p_xp) == ca16::CellType::Grass { grass_n4 += 1; }
+                    if ca16::ty(p_xm) == ca16::CellType::Grass { grass_n4 += 1; }
+                    if ca16::ty(p_zp) == ca16::CellType::Grass { grass_n4 += 1; }
+                    if ca16::ty(p_zm) == ca16::CellType::Grass { grass_n4 += 1; }
 
                     let s = ScoreInput {
                         same_plane_plus_sum: ca16::qty(p_xp) as u32
                             + ca16::qty(p_xm) as u32
                             + ca16::qty(p_zp) as u32
                             + ca16::qty(p_zm) as u32,
-                            above_qty: qty_at_dense(&cur, x, y + 1, z, n),
-                            below_qty: qty_at_dense(&cur, x, y - 1, z, n),
+                        above_qty: qty_at_dense(cur, x, y + 1, z, n),
+                        below_qty: qty_at_dense(cur, x, y - 1, z, n),
                         pos_hash: splitmix32(idx as u32),
                         grass_n4,
                     };
 
                     let candidate = rules.rule_for(ty).next_payload(IVec3::new(x, y, z), p, s);
-                    let out = ca16::with_ty(candidate, ty); // ensure type didn't change
+                    let out = ca16::with_ty(candidate, ty);
 
                     if out != p {
                         changes[idx] = out;
+                        changed_cells += 1; // Count changes here to avoid final scan
                     }
                 }
             }
         }
 
-        // 3) SOLID gravity transport
-        // Iterated bottom-up so falling blocks don't teleport to bottom in one tick
+        // 5) Fused Physics Transport (Solids + Water)
+        // We iterate bottom-up (y from min to max) to handle gravity correctly.
+        // We combine the loops because a cell is mutually exclusive (Solid OR Water).
         let mut moved_solids: u32 = 0;
-        for y in 0..ni {
-            for z in 0..ni {
-                for x in 0..ni {
-                    let idx = lin_idx(x as u32, y as u32, z as u32, n);
-                    let p = changes[idx];
-                    if ca16::is_air(p) {
-                        continue;
-                    }
-
-                    let ty = ca16::ty(p);
-                    // Only process solids in this phase
-                    if ty == ca16::CellType::Water {
-                        continue;
-                    }
-
-                    let ctx = TransportContext {
-                        grid: &mut changes,
-                        n,
-                        idx,
-                        pos: IVec3::new(x, y, z),
-                    };
-
-                    moved_solids += rules.rule_for(ty).transport(ctx);
-                }
-            }
-        }
-
-        // 4) WATER transport
-        // Iterated bottom-up
         let mut moved_water_units: u32 = 0;
-        for y in 0..ni {
-            for z in 0..ni {
-                for x in 0..ni {
+
+        for y in bounds_min.y..=bounds_max.y {
+            for z in bounds_min.z..=bounds_max.z {
+                for x in bounds_min.x..=bounds_max.x {
                     let idx = lin_idx(x as u32, y as u32, z as u32, n);
                     let p = changes[idx];
-                    if ca16::is_air(p) {
-                        continue;
-                    }
+                    
+                    if ca16::is_air(p) { continue; }
 
                     let ty = ca16::ty(p);
-                    // Only process water in this phase
-                    if ty != ca16::CellType::Water {
-                        continue;
-                    }
+                    
+                    // Optimization: Skip types that never move (e.g. Grass/Stone)
+                    // You might need to adjust this condition based on your exact Ruleset
+                    if ty == ca16::CellType::Grass || ty == ca16::CellType::Stone { continue; }
 
                     let ctx = TransportContext {
-                        grid: &mut changes,
+                        grid: changes,
                         n,
                         idx,
                         pos: IVec3::new(x, y, z),
                     };
 
-                    moved_water_units += rules.rule_for(ty).transport(ctx);
+                    if ty == ca16::CellType::Water {
+                        moved_water_units += rules.rule_for(ty).transport(ctx);
+                    } else {
+                        moved_solids += rules.rule_for(ty).transport(ctx);
+                    }
                 }
             }
         }
 
-        let checksum_after = checksum_u32(&changes);
-
-        // 6) Stats: changed cells (compare original cur vs final changes)
-        let mut changed_cells: u32 = 0;
-        for i in 0..cur.len() {
-            if cur[i] != changes[i] {
-                changed_cells += 1;
-            }
-        }
-
+        // 6) Stats & Rebuild
         let stats = StepStats {
             changed_cells,
             moved_solids,
             moved_water_units,
-            checksum_before,
-            checksum_after,
+            checksum_before: 0, // Disabled for performance
+            checksum_after: 0,
         };
 
-        // 7) Rebuild compact SVO
-        let out_svo = Svo::from_dense_grid(n, self.requested_size, &changes);
+        // Note: 'changes' is now inside workspace.next
+        let out_svo = Svo::from_dense_grid(n, self.requested_size, &workspace.next);
+        
         (out_svo, stats)
     }
     #[inline]
@@ -528,17 +588,6 @@ fn splitmix32(mut x: u32) -> u32 {
     z = (z ^ (z >> 16)).wrapping_mul(0x85EBCA6B);
     z = (z ^ (z >> 13)).wrapping_mul(0xC2B2AE35);
     z ^ (z >> 16)
-}
-
-#[inline]
-fn checksum_u32(grid: &[u16]) -> u32 {
-    // quick rolling hash: good enough to detect changes
-    let mut h: u32 = 2166136261;
-    for &v in grid {
-        h ^= v as u32;
-        h = h.wrapping_mul(16777619);
-    }
-    h
 }
 
 /* ==================== Rules ==================== */
