@@ -19,9 +19,9 @@ use winit::{
     window::{CursorGrabMode, WindowBuilder},
 };
 
+use crate::ca::{AirRule, DirtRule, GrassRule, Ruleset, StoneRule, WaterRule};
 use crate::svo::{build_svo_par, DebugWorld};
 use svo::{BuildProgress, GpuSvo, PerlinWorld};
-use crate::ca::{Ruleset, AirRule, StoneRule, DirtRule, GrassRule, WaterRule};
 
 #[derive(clap::ValueEnum, Clone, Debug)]
 enum WorldKind {
@@ -336,11 +336,9 @@ fn set_mouse_capture(window: &winit::window::Window, capture: bool) -> bool {
     }
 }
 
-
 fn main() {
     let cli = Cli::parse();
-    let sim_enabled =
-        cli.step_local_rules || cli.step_solid_gravity || cli.step_water_transport;
+    let sim_enabled = cli.step_local_rules || cli.step_solid_gravity || cli.step_water_transport;
 
     // ---------- build SVO (CPU) ----------
     let spinner = if cli.quiet {
@@ -583,8 +581,11 @@ fn main() {
             color: [0.6, 0.3, 0.0, 1.0],
         },
         Palette {
-            color: [0.3, 1.0, 0.3, 1.0] },
-        Palette { color: [0.0, 0.3, 1.0, 0.5] },
+            color: [0.3, 1.0, 0.3, 1.0],
+        },
+        Palette {
+            color: [0.0, 0.3, 1.0, 0.5],
+        },
     ];
 
     let palette_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -846,7 +847,7 @@ fn main() {
     let mut last_tick_time: Duration = Duration::ZERO;
 
     // ---- auto TPS tuning (minimal) ----
-    let mut auto_tps: bool = true;     // always auto-adjust
+    let mut auto_tps: bool = true; // always auto-adjust
     let tps_min: u32 = 1;
     let tps_max: u32 = 240;
 
