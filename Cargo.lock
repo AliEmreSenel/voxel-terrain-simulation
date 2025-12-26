@@ -1504,6 +1504,7 @@ dependencies = [
  "noise",
  "pollster",
  "rayon",
+ "smallvec",
  "wgpu",
  "winit",
 ]
