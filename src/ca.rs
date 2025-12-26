@@ -410,7 +410,6 @@ impl Svo {
 /* ==================== SOLID gravity transport (1 cell/tick) ==================== */
 
 fn solids_gravity_step(n: u32, solids0: &[u16], moved_solids: &mut u32) -> Vec<u16> {
-    let len = solids0.len();
     let mut out = solids0.to_vec();
 
     let ni = n as i32;

@@ -2,7 +2,7 @@ mod ca;
 mod svo;
 
 use clap::Parser;
-use glam::{Mat4, Vec3, Vec4};
+use glam::{Mat4, Vec3};
 use indicatif::{ProgressBar, ProgressStyle};
 use pollster::block_on;
 use std::{
@@ -19,7 +19,7 @@ use winit::{
     window::{CursorGrabMode, WindowBuilder},
 };
 
-use crate::svo::{Svo, build_svo_par, DebugWorld};
+use crate::svo::{build_svo_par, DebugWorld};
 use svo::{BuildProgress, GpuSvo, PerlinWorld};
 use crate::ca::{Ruleset, AirRule, StoneRule, DirtRule, GrassRule, WaterRule};
 
@@ -336,19 +336,11 @@ fn set_mouse_capture(window: &winit::window::Window, capture: bool) -> bool {
     }
 }
 
-fn print_tick_stats(target_tps: u32, ticks_in_window: u32, window_dt: std::time::Duration) {
-    let target_tps_f = target_tps.max(1) as f64;
-    let ms_per_tick = 1000.0 / target_tps_f;
-    let measured_tps = ticks_in_window as f64 / window_dt.as_secs_f64().max(1e-9);
-
-    eprintln!(
-        "render tick: target={} tps ({:.2} ms/tick) | measured={:.1} tps",
-        target_tps, ms_per_tick, measured_tps
-    );
-}
 
 fn main() {
     let cli = Cli::parse();
+    let sim_enabled =
+        cli.step_local_rules || cli.step_solid_gravity || cli.step_water_transport;
 
     // ---------- build SVO (CPU) ----------
     let spinner = if cli.quiet {
@@ -527,7 +519,7 @@ fn main() {
     surface.configure(&device, &config);
 
     // Storage texture for ray result
-    let (mut ray_tex, mut ray_view) = create_ray_tex(&device, config.width, config.height);
+    let (mut _ray_tex, mut ray_view) = create_ray_tex(&device, config.width, config.height);
 
     // UBOs and SSBOs
     let cam_buf = device.create_buffer(&wgpu::BufferDescriptor {
@@ -858,6 +850,8 @@ fn main() {
     let tps_min: u32 = 1;
     let tps_max: u32 = 240;
 
+    let render_dt_when_frozen = Duration::from_secs_f64(1.0 / 120.0); // 60.0 is fine too
+
     // spend at most this fraction of real time simulating (0..1)
     let sim_time_budget: f64 = 0.50;
 
@@ -874,9 +868,6 @@ fn main() {
     let mut mouse_captured = true;
     let _ = set_mouse_capture(window_c.as_ref(), true);
     let mouse_sensitivity: f32 = 0.0025;
-
-    // ===== prints how many successful updates happened =====
-    let mut step_count: u64 = 0;
 
     event_loop
         .run(move |event, elwt| {
@@ -912,7 +903,7 @@ fn main() {
                             // recreate ray texture and dependent bind groups
                             let (new_tex, new_view) =
                                 create_ray_tex(&device, config.width, config.height);
-                            ray_tex = new_tex;
+                            _ray_tex = new_tex;
                             ray_view = new_view;
 
                             compute_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -1228,7 +1219,13 @@ fn main() {
                         elwt.set_control_flow(ControlFlow::Wait);
                         return;
                     }
-
+                    if !sim_enabled {
+                        window_c.request_redraw(); // keep movement working
+                        elwt.set_control_flow(ControlFlow::WaitUntil(
+                            Instant::now() + render_dt_when_frozen,
+                        ));
+                        return; // no sim ticks, no world updates, no sim print
+                    }
                     let max_catchup = 4u32;
                     let mut did_any_tick = false;
                     let mut ran = 0u32;
@@ -1256,8 +1253,6 @@ fn main() {
                             // Commit step
                             svo = next_svo;
                             gpu_svo = next_gpu_svo;
-
-                            step_count += 1;
 
                             queue_c.write_buffer(
                                 &world_buf,
@@ -1373,16 +1368,17 @@ fn main() {
                             }
                         }
                         // ----------------------------------
-
-                        eprintln!(
-                            "sim tick: target={} tps ({:.2} ms/tick) | measured={:.1} tps | ticks={} | avg={:.2} ms/tick | last={:.2} ms",
-                            target_tps,
-                            1000.0 / target_tps as f64,
-                            measured_tps,
-                            sim_ticks_this_window,
-                            avg_ms,
-                            last_tick_time.as_secs_f64() * 1000.0
-                        );
+                        if sim_enabled {
+                            eprintln!(
+                                "sim tick: target={} tps ({:.2} ms/tick) | measured={:.1} tps | ticks={} | avg={:.2} ms/tick | last={:.2} ms",
+                                target_tps,
+                                1000.0 / target_tps as f64,
+                                measured_tps,
+                                sim_ticks_this_window,
+                                avg_ms,
+                                last_tick_time.as_secs_f64() * 1000.0
+                            );
+                        }
 
                         sim_ticks_this_window = 0;
                         sim_tick_time_this_window = Duration::ZERO;
