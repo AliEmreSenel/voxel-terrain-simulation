@@ -1,3 +1,4 @@
+use std::vec::Vec;
 use crate::svo::{Node, Svo};
 
 /* ==================== CA payload (u16) ==================== */
@@ -104,19 +105,34 @@ pub struct ScoreInput {
     pub same_plane_plus_sum: u32,
     pub above_qty: u16,
     pub below_qty: u16,
-    pub self_qty: u16,
-    pub self_subtype: u16,
     pub pos_hash: u32,
 
     // enables grass<->dirt interaction without changing types
     pub grass_n4: u8,
-    pub dirt_n4: u8,
 }
 
-/// Rule returns the next payload for THIS voxel.
-/// Returned type is ignored; we force the voxel to keep its original type (“behavior-only rules”).
+/// Context passed to the transport rule.
+/// Gives mutable access to the grid so the cell can move itself or neighbors.
+pub struct TransportContext<'a> {
+    pub grid: &'a mut [u16],
+    pub n: u32,
+    pub idx: usize,
+    pub pos: IVec3,
+}
+
+/// Rule returns the next payload for THIS voxel (next_payload)
+/// OR handles movement of the voxel (transport).
 pub trait Rule {
+    /// Calculate local state change (e.g. compression, growth).
+    /// Returns the new payload value for `self`.
     fn next_payload(&self, pos: IVec3, self_payload: u16, s: ScoreInput) -> u16;
+
+    /// Attempt to move this voxel (gravity, flow).
+    /// This method can modify the grid directly (e.g. swap self with neighbor).
+    /// Returns the quantity/count of units moved (for stats).
+    fn transport(&self, _ctx: TransportContext) -> u32 {
+        0
+    }
 }
 
 pub struct Ruleset {
@@ -124,7 +140,7 @@ pub struct Ruleset {
     pub stone: Box<dyn Rule + Send + Sync>,
     pub dirt: Box<dyn Rule + Send + Sync>,
     pub grass: Box<dyn Rule + Send + Sync>,
-    pub water: Box<dyn Rule + Send + Sync>, // local-only; movement handled below
+    pub water: Box<dyn Rule + Send + Sync>,
 }
 
 impl Ruleset {
@@ -154,27 +170,11 @@ pub struct StepStats {
 /* ==================== Step (leaves -> dense -> transport -> rebuild) ==================== */
 
 impl Svo {
-    /// Dense CA step + SOLID gravity + REAL water transport.
-    ///
-    /// Semantics:
-    /// - Only TYPE==Air means empty.
-    /// - qty==0 is allowed for non-air (still stored).
-    /// - AirRule is identity (returns self_payload unchanged).
-    pub fn step_terrain(&self, rules: &Ruleset,
-        step_local_rules: bool,
-        step_solid_gravity: bool,
-        step_water_transport: bool,) -> Svo {
-        self.step_terrain_with_stats(rules, step_local_rules, step_solid_gravity, step_water_transport).0
+    pub fn step_terrain(&self, rules: &Ruleset) -> Svo {
+        self.step_terrain_with_stats(rules).0
     }
 
-    /// Same as `step_terrain`, but returns stats so you can print and confirm changes.
-    pub fn step_terrain_with_stats(
-        &self,
-        rules: &Ruleset,
-        step_local_rules: bool,
-        step_solid_gravity: bool,
-        step_water_transport: bool,
-    ) -> (Svo, StepStats) {
+    pub fn step_terrain_with_stats(&self, rules: &Ruleset) -> (Svo, StepStats) {
         let n = self.padded_size;
         if n == 0 {
             let empty = Svo {
@@ -187,7 +187,7 @@ impl Svo {
             return (empty, StepStats::default());
         }
 
-        // 1) Dense current grid
+        // 1) Dense current grid reconstruction
         let mut cur = vec![0u16; (n as usize) * (n as usize) * (n as usize)];
         if let Some(root) = self.root {
             self.walk_leaves(root, 0, 0, 0, n, &mut |x0, y0, z0, sz, v| {
@@ -205,135 +205,122 @@ impl Svo {
         }
 
         let checksum_before = checksum_u32(&cur);
-
-        // 2) Local rules pass (optional):
-        //    - solids (stone/dirt/grass) -> solids0
-        //    - water -> water_q0 (+ subtype just kept at origin; optional)
-        let len = cur.len();
-        let mut solids0 = vec![0u16; len]; // non-water, non-air
-        let mut water_q0 = vec![0u16; len];
-        let mut water_st0 = vec![0u16; len];
-
+        let mut changes = cur.clone(); // working buffer
         let ni = n as i32;
 
-        if step_local_rules {
-            for z in 0..ni {
-                for y in 0..ni {
-                    for x in 0..ni {
-                        let idx = lin_idx(x as u32, y as u32, z as u32, n);
-                        let p = cur[idx];
-                        if ca16::is_air(p) {
-                            continue;
+        // 2) Local rules pass (state updates)
+        for z in 0..ni {
+            for y in 0..ni {
+                for x in 0..ni {
+                    let idx = lin_idx(x as u32, y as u32, z as u32, n);
+                    let p = cur[idx];
+                    if ca16::is_air(p) {
+                        continue;
+                    }
+
+                    let ty = ca16::ty(p);
+
+                    // Neighbor data gathering
+                    let p_xp = payload_at_dense(&cur, x + 1, y, z, n);
+                    let p_xm = payload_at_dense(&cur, x - 1, y, z, n);
+                    let p_zp = payload_at_dense(&cur, x, y, z + 1, n);
+                    let p_zm = payload_at_dense(&cur, x, y, z - 1, n);
+
+                    let mut grass_n4: u8 = 0;
+                    for np in [p_xp, p_xm, p_zp, p_zm] {
+                        match ca16::ty(np) {
+                            ca16::CellType::Grass => grass_n4 += 1,
+                            _ => {}
                         }
+                    }
 
-                        let ty = ca16::ty(p);
-
-                        if ty == ca16::CellType::Water {
-                            water_q0[idx] = ca16::qty(p);
-                            water_st0[idx] = ca16::subtype(p);
-                            continue;
-                        }
-
-                        // neighbor payloads for grass/dirt counting
-                        let p_xp = payload_at_dense(&cur, x + 1, y, z, n);
-                        let p_xm = payload_at_dense(&cur, x - 1, y, z, n);
-                        let p_zp = payload_at_dense(&cur, x, y, z + 1, n);
-                        let p_zm = payload_at_dense(&cur, x, y, z - 1, n);
-
-                        let mut grass_n4: u8 = 0;
-                        let mut dirt_n4: u8 = 0;
-                        for np in [p_xp, p_xm, p_zp, p_zm] {
-                            match ca16::ty(np) {
-                                ca16::CellType::Grass => grass_n4 += 1,
-                                ca16::CellType::Dirt => dirt_n4 += 1,
-                                _ => {}
-                            }
-                        }
-
-                        let s = ScoreInput {
-                            same_plane_plus_sum: ca16::qty(p_xp) as u32
-                                + ca16::qty(p_xm) as u32
-                                + ca16::qty(p_zp) as u32
-                                + ca16::qty(p_zm) as u32,
+                    let s = ScoreInput {
+                        same_plane_plus_sum: ca16::qty(p_xp) as u32
+                            + ca16::qty(p_xm) as u32
+                            + ca16::qty(p_zp) as u32
+                            + ca16::qty(p_zm) as u32,
                             above_qty: qty_at_dense(&cur, x, y + 1, z, n),
                             below_qty: qty_at_dense(&cur, x, y - 1, z, n),
-                            self_qty: ca16::qty(p),
-                            self_subtype: ca16::subtype(p),
-                            pos_hash: splitmix32(idx as u32),
-                            grass_n4,
-                            dirt_n4,
-                        };
+                        pos_hash: splitmix32(idx as u32),
+                        grass_n4,
+                    };
 
-                        let candidate =
-                            rules.rule_for(ty).next_payload(IVec3::new(x, y, z), p, s);
-                        let out = ca16::with_ty(candidate, ty);
+                    let candidate = rules.rule_for(ty).next_payload(IVec3::new(x, y, z), p, s);
+                    let out = ca16::with_ty(candidate, ty); // ensure type didn't change
 
-                        if !ca16::is_air(out) {
-                            solids0[idx] = out;
-                        }
-                    }
-                }
-            }
-        } else {
-            // Identity local pass: just split solids vs water without modifying payloads.
-            for z in 0..ni {
-                for y in 0..ni {
-                    for x in 0..ni {
-                        let idx = lin_idx(x as u32, y as u32, z as u32, n);
-                        let p = cur[idx];
-                        if ca16::is_air(p) {
-                            continue;
-                        }
-                        let ty = ca16::ty(p);
-                        if ty == ca16::CellType::Water {
-                            water_q0[idx] = ca16::qty(p);
-                            water_st0[idx] = ca16::subtype(p);
-                        } else {
-                            solids0[idx] = p;
-                        }
+                    if out != p {
+                        changes[idx] = out;
                     }
                 }
             }
         }
 
-        // 3) SOLID gravity transport (optional)
+        // 3) SOLID gravity transport
+        // Iterated bottom-up so falling blocks don't teleport to bottom in one tick
         let mut moved_solids: u32 = 0;
-        let solids1 = if step_solid_gravity {
-            solids_gravity_step(n, &solids0, &mut moved_solids)
-        } else {
-            solids0
-        };
+        for y in 0..ni {
+            for z in 0..ni {
+                for x in 0..ni {
+                    let idx = lin_idx(x as u32, y as u32, z as u32, n);
+                    let p = changes[idx];
+                    if ca16::is_air(p) {
+                        continue;
+                    }
 
-        // 4) WATER transport (optional)
-        let mut moved_water_units: u32 = 0;
-        let water_q1 = if step_water_transport {
-            let mut w = water_q0.clone();
-            moved_water_units = water_transport_step_inplace(n, &solids1, &mut w);
-            w
-        } else {
-            water_q0
-        };
+                    let ty = ca16::ty(p);
+                    // Only process solids in this phase
+                    if ty == ca16::CellType::Water {
+                        continue;
+                    }
 
-        // 5) Compose final dense grid: solids first, then water where empty.
-        let mut next = solids1;
-        for i in 0..len {
-            if !ca16::is_air(next[i]) {
-                continue; // solid blocks water
+                    let ctx = TransportContext {
+                        grid: &mut changes,
+                        n,
+                        idx,
+                        pos: IVec3::new(x, y, z),
+                    };
+
+                    moved_solids += rules.rule_for(ty).transport(ctx);
+                }
             }
-            let q = water_q1[i];
-            if q == 0 {
-                continue;
-            }
-            let st = water_st0[i]; // simple: keep subtype if it originated here
-            next[i] = ca16::pack(ca16::CellType::Water, st, q);
         }
 
-        let checksum_after = checksum_u32(&next);
+        // 4) WATER transport
+        // Iterated bottom-up
+        let mut moved_water_units: u32 = 0;
+        for y in 0..ni {
+            for z in 0..ni {
+                for x in 0..ni {
+                    let idx = lin_idx(x as u32, y as u32, z as u32, n);
+                    let p = changes[idx];
+                    if ca16::is_air(p) {
+                        continue;
+                    }
 
-        // 6) Stats: changed cells
+                    let ty = ca16::ty(p);
+                    // Only process water in this phase
+                    if ty != ca16::CellType::Water {
+                        continue;
+                    }
+
+                    let ctx = TransportContext {
+                        grid: &mut changes,
+                        n,
+                        idx,
+                        pos: IVec3::new(x, y, z),
+                    };
+
+                    moved_water_units += rules.rule_for(ty).transport(ctx);
+                }
+            }
+        }
+
+        let checksum_after = checksum_u32(&changes);
+
+        // 6) Stats: changed cells (compare original cur vs final changes)
         let mut changed_cells: u32 = 0;
-        for i in 0..len {
-            if cur[i] != next[i] {
+        for i in 0..cur.len() {
+            if cur[i] != changes[i] {
                 changed_cells += 1;
             }
         }
@@ -347,10 +334,9 @@ impl Svo {
         };
 
         // 7) Rebuild compact SVO
-        let out_svo = Svo::from_dense_grid(n, self.requested_size, &next);
+        let out_svo = Svo::from_dense_grid(n, self.requested_size, &changes);
         (out_svo, stats)
     }
-
     #[inline]
     fn walk_leaves(
         &self,
@@ -387,8 +373,6 @@ impl Svo {
     }
 
     /// Build compact SVO from dense grid.
-    /// - Air -> no nodes
-    /// - merges uniform non-air regions into one leaf (compression)
     pub fn from_dense_grid(padded_size: u32, requested_size: u32, grid: &[u16]) -> Svo {
         let mut svo = Svo {
             nodes: Vec::new(),
@@ -405,172 +389,6 @@ impl Svo {
         svo.root = root;
         svo
     }
-}
-
-/* ==================== SOLID gravity transport (1 cell/tick) ==================== */
-
-fn solids_gravity_step(n: u32, solids0: &[u16], moved_solids: &mut u32) -> Vec<u16> {
-    let mut out = solids0.to_vec();
-
-    let ni = n as i32;
-
-    // Process bottom->top so moved blocks don't fall multiple steps in one tick.
-    for y in 0..ni {
-        for z in 0..ni {
-            for x in 0..ni {
-                let idx = lin_idx(x as u32, y as u32, z as u32, n);
-                let p = out[idx];
-                if ca16::is_air(p) {
-                    continue;
-                }
-
-                let ty = ca16::ty(p);
-                let movable = matches!(
-                    ty,
-                    ca16::CellType::Dirt | ca16::CellType::Grass | ca16::CellType::Stone
-                );
-                if !movable {
-                    continue;
-                }
-
-                // try down
-                if y > 0 {
-                    let bidx = lin_idx(x as u32, (y - 1) as u32, z as u32, n);
-                    if ca16::is_air(out[bidx]) {
-                        out[bidx] = p;
-                        out[idx] = 0;
-                        *moved_solids += 1;
-                        continue;
-                    }
-                } else {
-                    continue;
-                }
-
-                // try down-diagonals (slide)
-                let hash = splitmix32(idx as u32);
-                let rot = (hash & 3) as usize;
-                let dirs = [(1, 0), (-1, 0), (0, 1), (0, -1)];
-
-                for k in 0..4 {
-                    let (dx, dz) = dirs[(k + rot) & 3];
-                    let nx = x + dx;
-                    let nz = z + dz;
-                    if nx < 0 || nx >= ni || nz < 0 || nz >= ni {
-                        continue;
-                    }
-
-                    let didx = lin_idx(nx as u32, (y - 1) as u32, nz as u32, n);
-                    if ca16::is_air(out[didx]) {
-                        out[didx] = p;
-                        out[idx] = 0;
-                        *moved_solids += 1;
-                        break;
-                    }
-                }
-            }
-        }
-    }
-
-    out
-}
-
-/* ==================== WATER transport (mass-conserving, 1 cell fall/tick) ==================== */
-
-fn water_transport_step_inplace(n: u32, solids: &[u16], water_q: &mut [u16]) -> u32 {
-    let ni = n as i32;
-    let mut moved_units: u32 = 0;
-
-    // bottom->top => water moved into a cell can't also move further this tick
-    for y in 0..ni {
-        for z in 0..ni {
-            for x in 0..ni {
-                let idx = lin_idx(x as u32, y as u32, z as u32, n);
-                let mut q = water_q[idx] as i32;
-                if q <= 0 {
-                    continue;
-                }
-
-                // Water cannot exist inside solids; if it does (due to previous state), purge it.
-                if !ca16::is_air(solids[idx]) {
-                    water_q[idx] = 0;
-                    continue;
-                }
-
-                // ---- Fall exactly one block per tick (y-1) ----
-                if y > 0 {
-                    let bidx = lin_idx(x as u32, (y - 1) as u32, z as u32, n);
-                    if ca16::is_air(solids[bidx]) {
-                        let bq = water_q[bidx] as i32;
-                        let cap = ca16::QTY_MAX as i32 - bq;
-                        if cap > 0 {
-                            let moved = q.min(cap);
-                            if moved > 0 {
-                                water_q[idx] = (q - moved) as u16;
-                                water_q[bidx] = (bq + moved) as u16;
-                                moved_units += moved as u32;
-                                q -= moved;
-                                // keep local q consistent for sideways phase
-                            }
-                        }
-                    }
-                }
-
-                if q <= 0 {
-                    continue;
-                }
-
-                // ---- Then level sideways aggressively (still 1-cell moves) ----
-                let hash = splitmix32(idx as u32);
-                let rot = ((hash >> 1) & 3) as usize;
-                let dirs = [(1, 0), (-1, 0), (0, 1), (0, -1)];
-
-                // Re-read (may have changed after falling)
-                q = water_q[idx] as i32;
-
-                for k in 0..4 {
-                    if q <= 0 {
-                        break;
-                    }
-                    let (dx, dz) = dirs[(k + rot) & 3];
-                    let nx = x + dx;
-                    let nz = z + dz;
-                    if nx < 0 || nx >= ni || nz < 0 || nz >= ni {
-                        continue;
-                    }
-
-                    let nidx = lin_idx(nx as u32, y as u32, nz as u32, n);
-                    if !ca16::is_air(solids[nidx]) {
-                        continue;
-                    }
-
-                    let nq = water_q[nidx] as i32;
-                    let cap = ca16::QTY_MAX as i32 - nq;
-                    if cap <= 0 {
-                        continue;
-                    }
-
-                    // Move towards equalization quickly:
-                    // move enough so neighbor approaches our level (halfway).
-                    if q <= nq + 1 {
-                        continue;
-                    }
-
-                    let target = (q + nq) / 2;
-                    let mut moved = (q - target).max(1);
-                    moved = moved.min(cap).min(q);
-
-                    if moved > 0 {
-                        water_q[idx] = (q - moved) as u16;
-                        water_q[nidx] = (nq + moved) as u16;
-                        moved_units += moved as u32;
-                        q -= moved;
-                    }
-                }
-            }
-        }
-    }
-
-    moved_units
 }
 
 /* ==================== Dense rebuild ==================== */
@@ -725,7 +543,45 @@ fn checksum_u32(grid: &[u16]) -> u32 {
 
 /* ==================== Rules ==================== */
 
-/// Identity: returns the original block unchanged.
+// Common logic for solid block gravity (Stone, Dirt, Grass)
+fn common_solid_transport(ctx: TransportContext) -> u32 {
+    let p = ctx.grid[ctx.idx];
+    
+    // 1. Try falling straight down
+    if ctx.pos.y > 0 {
+        let bidx = lin_idx(ctx.pos.x as u32, (ctx.pos.y - 1) as u32, ctx.pos.z as u32, ctx.n);
+        if ca16::is_air(ctx.grid[bidx]) {
+            ctx.grid[bidx] = p;
+            ctx.grid[ctx.idx] = ca16::pack(ca16::CellType::Air, 0, 0); // Explicitly clear to Air
+            return 1;
+        }
+    } else {
+        return 0; // Hit bottom of world
+    }
+
+    // 2. Try sliding diagonally
+    let hash = splitmix32(ctx.idx as u32);
+    let rot = (hash & 3) as usize;
+    let dirs = [(1, 0), (-1, 0), (0, 1), (0, -1)];
+    let ni = ctx.n as i32;
+
+    for k in 0..4 {
+        let (dx, dz) = dirs[(k + rot) & 3];
+        let nx = ctx.pos.x + dx;
+        let nz = ctx.pos.z + dz;
+        if nx < 0 || nx >= ni || nz < 0 || nz >= ni {
+            continue;
+        }
+
+        let didx = lin_idx(nx as u32, (ctx.pos.y - 1) as u32, nz as u32, ctx.n);
+        if ca16::is_air(ctx.grid[didx]) {
+            ctx.grid[didx] = p;
+            ctx.grid[ctx.idx] = ca16::pack(ca16::CellType::Air, 0, 0); // Explicitly clear to Air
+            return 1;
+        }
+    }
+    0
+}/// Identity: returns the original block unchanged.
 pub struct AirRule;
 impl Rule for AirRule {
     #[inline]
@@ -734,13 +590,11 @@ impl Rule for AirRule {
     }
 }
 
-/// Stone: make changes *bigger* so you can see qty-driven hue changes if enabled.
+/// Stone
 pub struct StoneRule;
 impl Rule for StoneRule {
     fn next_payload(&self, _pos: IVec3, self_payload: u16, s: ScoreInput) -> u16 {
         let mut q = ca16::qty(self_payload) as i32;
-
-        // stronger crumble/compact
         if s.below_qty == 0 {
             q -= 12;
         } else if s.same_plane_plus_sum >= 4 * 300 {
@@ -748,13 +602,16 @@ impl Rule for StoneRule {
         } else {
             q += 1;
         }
-
         q = q.clamp(0, ca16::QTY_MAX as i32);
         ca16::with_qty(self_payload, q as u16)
     }
+
+    fn transport(&self, ctx: TransportContext) -> u32 {
+        common_solid_transport(ctx)
+    }
 }
 
-/// Dirt: compacts faster; toggles subtype bit0 as “grass nearby” marker.
+/// Dirt
 pub struct DirtRule;
 impl Rule for DirtRule {
     fn next_payload(&self, _pos: IVec3, self_payload: u16, s: ScoreInput) -> u16 {
@@ -779,9 +636,13 @@ impl Rule for DirtRule {
         let out = ca16::with_qty(self_payload, q as u16);
         ca16::with_subtype(out, st)
     }
+
+    fn transport(&self, ctx: TransportContext) -> u32 {
+        common_solid_transport(ctx)
+    }
 }
 
-/// Grass: grows faster when supported and near other grass; decays faster when floating.
+/// Grass
 pub struct GrassRule;
 impl Rule for GrassRule {
     fn next_payload(&self, _pos: IVec3, self_payload: u16, s: ScoreInput) -> u16 {
@@ -801,14 +662,156 @@ impl Rule for GrassRule {
         q = q.clamp(0, ca16::QTY_MAX as i32);
         ca16::with_qty(self_payload, q as u16)
     }
+
+    fn transport(&self, ctx: TransportContext) -> u32 {
+        common_solid_transport(ctx)
+    }
 }
 
-/// WaterRule here is LOCAL-only. REAL movement is in transport.
-/// Keep identity (or add pressure/subtype logic later).
 pub struct WaterRule;
 impl Rule for WaterRule {
     #[inline]
     fn next_payload(&self, _pos: IVec3, self_payload: u16, _s: ScoreInput) -> u16 {
         self_payload
+    }
+
+    fn transport(&self, ctx: TransportContext) -> u32 {
+        let mut moved_units = 0;
+        let p = ctx.grid[ctx.idx];
+        let mut q = ca16::qty(p) as i32;
+        let subtype = ca16::subtype(p);
+
+        if q <= 0 { return 0; }
+
+        // ==========================================================
+        // PHASE 1: Vertical Gravity (Unchanged - Fall First)
+        // ==========================================================
+        if ctx.pos.y > 0 {
+            let bidx = lin_idx(ctx.pos.x as u32, (ctx.pos.y - 1) as u32, ctx.pos.z as u32, ctx.n);
+            let target_p = ctx.grid[bidx];
+            let target_ty = ca16::ty(target_p);
+
+            let can_merge = target_ty == ca16::CellType::Air || target_ty == ca16::CellType::Water;
+
+            if can_merge {
+                let bq = if target_ty == ca16::CellType::Air { 0 } else { ca16::qty(target_p) as i32 };
+                let cap = ca16::QTY_MAX as i32 - bq;
+
+                if cap > 0 {
+                    let moved = q.min(cap);
+                    if moved > 0 {
+                        // 1. Update Self
+                        q -= moved;
+                        if q > 0 {
+                            ctx.grid[ctx.idx] = ca16::pack(ca16::CellType::Water, subtype, q as u16);
+                        } else {
+                            ctx.grid[ctx.idx] = ca16::pack(ca16::CellType::Air, 0, 0);
+                        }
+
+                        // 2. Update Target
+                        let target_st = if target_ty == ca16::CellType::Air { subtype } else { ca16::subtype(target_p) };
+                        ctx.grid[bidx] = ca16::pack(ca16::CellType::Water, target_st, (bq + moved) as u16);
+
+                        // If we fell, we don't spread sideways this tick
+                        return moved as u32; 
+                    }
+                }
+            }
+        }
+
+        // ==========================================================
+        // PHASE 2: Global Lateral Spread
+        // ==========================================================
+        if q <= 0 { return moved_units; }
+
+        let dirs = [(1, 0), (-1, 0), (0, 1), (0, -1)];
+        let ni = ctx.n as i32;
+
+        // 1. Survey: Calculate total mass and identify valid receivers.
+        // We use a fixed array instead of heapless/alloc for performance.
+        // storage: [ (index, current_qty, is_air) ]
+        let mut receivers = [(0usize, 0i32, false); 4];
+        let mut receiver_count = 0;
+        
+        let mut total_mass = q;
+        let mut participant_count = 1; // Start with self
+
+        for &(dx, dz) in &dirs {
+            let nx = ctx.pos.x + dx;
+            let nz = ctx.pos.z + dz;
+            
+            if nx < 0 || nx >= ni || nz < 0 || nz >= ni { continue; }
+
+            let nidx = lin_idx(nx as u32, ctx.pos.y as u32, nz as u32, ctx.n);
+            let np = ctx.grid[nidx];
+            let n_ty = ca16::ty(np);
+
+            if n_ty == ca16::CellType::Air {
+                receivers[receiver_count] = (nidx, 0, true);
+                receiver_count += 1;
+                participant_count += 1;
+            } else if n_ty == ca16::CellType::Water {
+                let nq = ca16::qty(np) as i32;
+                // We only include neighbors in the average if they are NOT full.
+                if nq < ca16::QTY_MAX as i32 {
+                    receivers[receiver_count] = (nidx, nq, false);
+                    receiver_count += 1;
+                    total_mass += nq;
+                    participant_count += 1;
+                }
+            }
+        }
+
+        if receiver_count == 0 { return moved_units; }
+
+        // 2. Calculate ideal average level
+        let average = total_mass / participant_count;
+
+        // If we are already below the average, we can't push water to equalize "up".
+        // (Gravity drives this; we don't pull water from neighbors).
+        if q <= average { return moved_units; }
+
+        // 3. Distribute
+        // We rotate the start index based on position hash to prevent directional bias
+        // over multiple ticks (e.g., always filling North first).
+        let hash = splitmix32(ctx.idx as u32);
+        let start_offset = (hash as usize) % receiver_count;
+
+        for i in 0..receiver_count {
+            if q <= 0 { break; }
+            
+            let (nidx, nq, is_air) = receivers[(start_offset + i) % receiver_count];
+
+            // If neighbor is already above average, skip
+            if nq >= average { continue; }
+
+            // Target: Bring neighbor up to average
+            let wanted = average - nq;
+            let cap = ca16::QTY_MAX as i32 - nq;
+            
+            // Move logic:
+            // 1. Must not exceed what we have (q)
+            // 2. Must not exceed neighbor capacity (cap)
+            // 3. Try to satisfy 'wanted'
+            let move_amt = wanted.min(cap).min(q);
+
+            if move_amt > 0 {
+                q -= move_amt;
+                moved_units += move_amt as u32;
+
+                // Update Neighbor
+                let target_st = if is_air { subtype } else { ca16::subtype(ctx.grid[nidx]) };
+                ctx.grid[nidx] = ca16::pack(ca16::CellType::Water, target_st, (nq + move_amt) as u16);
+            }
+        }
+
+        // 4. Update Self with remaining water
+        if q > 0 {
+            ctx.grid[ctx.idx] = ca16::pack(ca16::CellType::Water, subtype, q as u16);
+        } else {
+            ctx.grid[ctx.idx] = ca16::pack(ca16::CellType::Air, 0, 0);
+        }
+
+        moved_units
     }
 }

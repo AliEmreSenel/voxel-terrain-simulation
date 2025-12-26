@@ -19,7 +19,7 @@ use winit::{
     window::{CursorGrabMode, WindowBuilder},
 };
 
-use crate::ca::{AirRule, DirtRule, GrassRule, Ruleset, StoneRule, WaterRule};
+use crate::ca::{AirRule, StoneRule, DirtRule, GrassRule, WaterRule, Ruleset};
 use crate::svo::{build_svo_par, DebugWorld};
 use svo::{BuildProgress, GpuSvo, PerlinWorld};
 
@@ -64,16 +64,6 @@ struct Cli {
     debug_min_radius: u32,
     #[arg(long, default_value_t = 24)]
     debug_max_radius: u32,
-
-    /// Step options (toggle simulation effects)
-    #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
-    step_local_rules: bool,
-
-    #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
-    step_solid_gravity: bool,
-
-    #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
-    step_water_transport: bool,
 
     /// Progress output while building
     #[arg(long, default_value_t = false)]
@@ -338,7 +328,8 @@ fn set_mouse_capture(window: &winit::window::Window, capture: bool) -> bool {
 
 fn main() {
     let cli = Cli::parse();
-    let sim_enabled = cli.step_local_rules || cli.step_solid_gravity || cli.step_water_transport;
+    
+    let sim_enabled = true; 
 
     // ---------- build SVO (CPU) ----------
     let spinner = if cli.quiet {
@@ -556,7 +547,6 @@ fn main() {
         usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
     });
 
-    // NOTE: now mutable (we replace the buffer on 'U' because size may change)
     let mut nodes_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("nodes"),
         contents: bytemuck::cast_slice(&gpu_svo.nodes),
@@ -577,15 +567,9 @@ fn main() {
         Palette {
             color: [0.3, 0.3, 0.3, 1.0],
         },
-        Palette {
-            color: [0.6, 0.3, 0.0, 1.0],
-        },
-        Palette {
-            color: [0.3, 1.0, 0.3, 1.0],
-        },
-        Palette {
-            color: [0.0, 0.3, 1.0, 0.3],
-        },
+        Palette { color: [0.6, 0.3, 0.0, 1.0] },
+        Palette { color: [0.3, 1.0, 0.3, 1.0] },
+        Palette { color: [0.0, 0.3, 1.0, 0.3] },
     ];
 
     let palette_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -844,10 +828,9 @@ fn main() {
     let mut stat_last: Instant = Instant::now();
     let mut sim_ticks_this_window: u32 = 0;
     let mut sim_tick_time_this_window: Duration = Duration::ZERO;
-    let mut last_tick_time: Duration = Duration::ZERO;
 
     // ---- auto TPS tuning (minimal) ----
-    let mut auto_tps: bool = true; // always auto-adjust
+    let auto_tps: bool = true; // always auto-adjust
     let tps_min: u32 = 1;
     let tps_max: u32 = 240;
 
@@ -877,10 +860,13 @@ fn main() {
                     event: DeviceEvent::MouseMotion { delta },
                     ..
                 } => {
-                    if mouse_captured && !paused {
+                    if mouse_captured {
                         yaw -= (delta.0 as f32) * mouse_sensitivity;
                         pitch -= (delta.1 as f32) * mouse_sensitivity;
                         pitch = pitch.clamp(-1.5, 1.5);
+                        
+                        // We must upload the new camera position immediately 
+                        // so the very next redraw reflects the rotation.
                         upload_cam(
                             queue_c.as_ref(),
                             &cam_buf,
@@ -902,9 +888,8 @@ fn main() {
                             surface.configure(&device, &config);
 
                             // recreate ray texture and dependent bind groups
-                            let (new_tex, new_view) =
+                            let (_, new_view) =
                                 create_ray_tex(&device, config.width, config.height);
-                            _ray_tex = new_tex;
                             ray_view = new_view;
 
                             compute_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -995,18 +980,14 @@ fn main() {
                                     KeyCode::KeyP => {
                                         paused = !paused;
                                         eprintln!("paused = {}", paused);
-
-                                        // reset timing so we don't "catch up" a backlog
+                                        // Reset timing to prevent catch-up
                                         let now = Instant::now();
                                         last_frame = now;
                                         next_tick = now + tick_dt;
-
-                                        if !paused {
-                                            window_c.request_redraw();
-                                        }
+                                        
+                                        // Request redraw so the screen updates state
+                                        window_c.request_redraw();
                                     }
-
-                                    // decrease target SIM TPS
                                     KeyCode::BracketLeft => {
                                         target_tps = target_tps.saturating_sub(1).max(1);
                                         tick_dt = Duration::from_secs_f64(1.0 / target_tps as f64);
@@ -1039,17 +1020,11 @@ fn main() {
                             } else {
                                 keys.remove(&code);
                             }
-
-                            if let KeyCode::Escape = code {
-                                elwt.exit();
-                            }
+                            if let KeyCode::Escape = code { elwt.exit(); }
                         }
                     }
                     WindowEvent::RedrawRequested => {
-                        if paused {
-                            key_just_pressed.clear();
-                            return;
-                        }
+                        // We want to redraw even if physics is paused!
 
                         let now = Instant::now();
                         let dt = (now - last_frame).as_secs_f32().max(0.0001);
@@ -1059,8 +1034,7 @@ fn main() {
                             pitch.cos() * yaw.sin(),
                             pitch.sin(),
                             pitch.cos() * yaw.cos(),
-                        )
-                        .normalize();
+                        ).normalize();
                         let right = dir.cross(Vec3::Y).normalize();
                         let up = Vec3::Y;
                         let mut speed = 100.0 * dt;
@@ -1096,12 +1070,7 @@ fn main() {
                             sun_azimuth -= sun_speed;
                             sun_dirty = true;
                         }
-                        if keys.contains(&KeyX) {
-                            sun_azimuth += sun_speed;
-                            sun_dirty = true;
-                        }
-
-                        // C: tilt elevation up; hold Ctrl for down (choose any modifier you like)
+                        if keys.contains(&KeyX) { sun_azimuth += sun_speed; sun_dirty = true; }
                         if keys.contains(&KeyC) {
                             if keys.contains(&ControlLeft) {
                                 sun_elevation -= sun_speed;
@@ -1144,42 +1113,26 @@ fn main() {
                             Ok(f) => f,
                             Err(_) => {
                                 surface.configure(&device, &config);
-                                surface
-                                    .get_current_texture()
-                                    .expect("Failed to acquire next swap chain texture")
+                                surface.get_current_texture().expect("Failed to acquire next swap chain texture")
                             }
                         };
-                        let view = frame
-                            .texture
-                            .create_view(&wgpu::TextureViewDescriptor::default());
-                        let mut encoder =
-                            device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                                label: Some("encoder"),
-                            });
+                        let view = frame.texture.create_view(&wgpu::TextureViewDescriptor::default());
+                        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("encoder") });
 
-                        // 1) Compute ray image
                         {
-                            let mut cpass =
-                                encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                                    label: Some("ray_compute"),
-                                    timestamp_writes: None,
-                                });
-
+                            let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("ray_compute"), timestamp_writes: None });
                             let pipeline = match render_mode {
                                 0 => &compute_pipeline_mode0,
                                 1 => &compute_pipeline_mode1,
                                 _ => &compute_pipeline_mode2,
                             };
-
                             cpass.set_pipeline(pipeline);
                             cpass.set_bind_group(0, &compute_bind, &[]);
-
                             let w = (config.width + 7) / 8;
                             let h = (config.height + 7) / 8;
                             cpass.dispatch_workgroups(w, h, 1);
                         }
 
-                        // 2) Present to swapchain
                         {
                             let mut rpass =
                                 encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -1214,41 +1167,30 @@ fn main() {
                     _ => {}
                 },
 
-                // fixed-tick scheduler (drives redraw)
                 Event::AboutToWait => {
-                    if paused {
-                        elwt.set_control_flow(ControlFlow::Wait);
-                        return;
-                    }
-                    if !sim_enabled {
-                        window_c.request_redraw(); // keep movement working
+                    // If Paused: We behave like the old "sim_enabled = false".
+                    // We request redraw to keep camera moving, but we do NOT run ticks.
+                    if paused || !sim_enabled {
+                        window_c.request_redraw(); 
                         elwt.set_control_flow(ControlFlow::WaitUntil(
                             Instant::now() + render_dt_when_frozen,
                         ));
-                        return; // no sim ticks, no world updates, no sim print
+                        return;
                     }
+
+                    // --- SIMULATION TICK LOGIC (Only runs if !paused) ---
                     let max_catchup = 4u32;
                     let mut did_any_tick = false;
                     let mut ran = 0u32;
 
-                    // Run sim ticks that are due (bounded catch-up)
                     while Instant::now() >= next_tick && ran < max_catchup {
                         let tick_start = Instant::now();
+                        let next_svo = svo.step_terrain(&ruleset);
 
-                        // ---- SIM TICK: step the world once ----
-                       let next_svo = svo.step_terrain(
-                            &ruleset,
-                            cli.step_local_rules,
-                            cli.step_solid_gravity,
-                            cli.step_water_transport,
-                        );
-
+                        // ... GPU Upload logic ...
                         let next_gpu_svo: GpuSvo = (&next_svo).into();
-
-                        let next_nodes_bytes =
-                            (next_gpu_svo.nodes.len() * std::mem::size_of::<svo::GpuNode>()) as u64;
-                        let next_children_bytes =
-                            (next_gpu_svo.children.len() * std::mem::size_of::<u32>()) as u64;
+                        let next_nodes_bytes = (next_gpu_svo.nodes.len() * std::mem::size_of::<svo::GpuNode>()) as u64;
+                        let next_children_bytes = (next_gpu_svo.children.len() * std::mem::size_of::<u32>()) as u64;
 
                         if next_nodes_bytes <= eff_limit && next_children_bytes <= eff_limit {
                             // Commit step
@@ -1271,10 +1213,12 @@ fn main() {
                                 contents: bytemuck::cast_slice(&gpu_svo.nodes),
                                 usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
                             });
-
+                            
+                            // FIX for Empty Buffers here too
+                            let child_slice = bytemuck::cast_slice(&gpu_svo.children);
                             children_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                                 label: Some("children"),
-                                contents: bytemuck::cast_slice(&gpu_svo.children),
+                                contents: if child_slice.is_empty() { &[0u8; 4] } else { child_slice },
                                 usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
                             });
 
@@ -1296,19 +1240,11 @@ fn main() {
 
                             did_any_tick = true;
                         } else {
-                            eprintln!(
-                                "tick skipped (SVO too large for GPU buffer limit): nodes {:.2} MiB, children {:.2} MiB (limit {:.2} MiB)",
-                                next_nodes_bytes as f64 / (1024.0*1024.0),
-                                next_children_bytes as f64 / (1024.0*1024.0),
-                                eff_limit as f64 / (1024.0*1024.0)
-                            );
+                            eprintln!("Tick skipped: SVO too large");
                         }
-                        // -------------------------------------
 
-                        last_tick_time = tick_start.elapsed();
                         sim_ticks_this_window += 1;
-                        sim_tick_time_this_window += last_tick_time;
-
+                        sim_tick_time_this_window += tick_start.elapsed();
                         next_tick += tick_dt;
                         ran += 1;
                     }
@@ -1329,38 +1265,15 @@ fn main() {
                     if stat_dt >= Duration::from_secs(1) {
                         let secs = stat_dt.as_secs_f64().max(1e-9);
                         let measured_tps = (sim_ticks_this_window as f64) / secs;
-
-                        let avg_ms = if sim_ticks_this_window > 0 {
-                            (sim_tick_time_this_window.as_secs_f64() * 1000.0) / (sim_ticks_this_window as f64)
-                        } else {
-                            0.0
-                        };
-
-                        // ---- auto TPS retune (minimal) ----
+                        
                         if auto_tps {
                             let sim_secs = sim_tick_time_this_window.as_secs_f64();
-                            let wall_secs = secs;
-                            let target_sim_secs = sim_time_budget * wall_secs;
+                            let target_sim_secs = sim_time_budget * secs;
+                            let ratio = if target_sim_secs > 1e-9 { sim_secs / target_sim_secs } else { 1.0 };
+                            let mut new_tps_f = (target_tps as f64) / (1.0 + adjust_rate * (ratio - 1.0));
+                            if !new_tps_f.is_finite() { new_tps_f = target_tps as f64; }
+                            let new_tps = (new_tps_f.round() as i64).clamp(tps_min as i64, tps_max as i64) as u32;
 
-                            // ratio > 1 => too much sim time => reduce TPS
-                            // ratio < 1 => headroom => increase TPS
-                            let ratio = if target_sim_secs > 1e-9 {
-                                sim_secs / target_sim_secs
-                            } else {
-                                1.0
-                            };
-
-                            let mut new_tps_f =
-                                (target_tps as f64) / (1.0 + adjust_rate * (ratio - 1.0));
-
-                            if !new_tps_f.is_finite() {
-                                new_tps_f = target_tps as f64;
-                            }
-
-                            let mut new_tps = new_tps_f.round() as i64;
-                            new_tps = new_tps.clamp(tps_min as i64, tps_max as i64);
-
-                            let new_tps = new_tps as u32;
                             if new_tps != target_tps {
                                 target_tps = new_tps;
                                 tick_dt = Duration::from_secs_f64(1.0 / target_tps as f64);
@@ -1368,18 +1281,11 @@ fn main() {
                                 next_tick = Instant::now() + tick_dt;
                             }
                         }
-                        // ----------------------------------
-                        if sim_enabled {
-                            eprintln!(
-                                "sim tick: target={} tps ({:.2} ms/tick) | measured={:.1} tps | ticks={} | avg={:.2} ms/tick | last={:.2} ms",
-                                target_tps,
-                                1000.0 / target_tps as f64,
-                                measured_tps,
-                                sim_ticks_this_window,
-                                avg_ms,
-                                last_tick_time.as_secs_f64() * 1000.0
-                            );
-                        }
+
+                        eprintln!(
+                            "sim tick: target={} tps | measured={:.1} tps | ticks={}",
+                            target_tps, measured_tps, sim_ticks_this_window
+                        );
 
                         sim_ticks_this_window = 0;
                         sim_tick_time_this_window = Duration::ZERO;
@@ -1388,7 +1294,6 @@ fn main() {
 
                     elwt.set_control_flow(ControlFlow::WaitUntil(next_tick));
                 }
-
                 _ => {}
             }
         })
