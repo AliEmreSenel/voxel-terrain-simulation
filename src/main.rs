@@ -1,6 +1,7 @@
 mod ca;
 mod svo;
 
+use crate::svo::{build_svo_par, DebugWorld, SimulationWorkspace};
 use clap::Parser;
 use glam::{Mat4, Vec3};
 use indicatif::{ProgressBar, ProgressStyle};
@@ -10,6 +11,7 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
+use svo::{BuildProgress, GpuSvo, PerlinWorld};
 use wgpu::{util::DeviceExt, Backends, InstanceDescriptor, InstanceFlags, StoreOp};
 use winit::{
     dpi::LogicalSize,
@@ -18,10 +20,6 @@ use winit::{
     keyboard::{KeyCode, PhysicalKey},
     window::{CursorGrabMode, WindowBuilder},
 };
-
-use crate::ca::{AirRule, DirtRule, GrassRule, Ruleset, StoneRule, WaterRule};
-use crate::svo::{build_svo_par, DebugWorld, SimulationWorkspace};
-use svo::{BuildProgress, GpuSvo, PerlinWorld};
 
 #[derive(clap::ValueEnum, Clone, Debug)]
 enum WorldKind {
@@ -414,13 +412,6 @@ fn main() {
 
     // ===== CA ruleset used by pressing 'U' =====
     // Adjust this import/path to wherever you put the CPU-side CA rules.
-    let ruleset = Ruleset {
-        air: Box::new(AirRule),
-        stone: Box::new(StoneRule),
-        dirt: Box::new(DirtRule),
-        grass: Box::new(GrassRule),
-        water: Box::new(WaterRule),
-    };
 
     let mut sim_workspace = SimulationWorkspace::new();
 
@@ -1234,7 +1225,7 @@ fn main() {
 
                     while Instant::now() >= next_tick && ran < max_catchup {
                         let tick_start = Instant::now();
-                        let next_svo = svo.step_terrain(&ruleset, &mut sim_workspace);
+                        let next_svo = svo.step_terrain(&mut sim_workspace);
 
                         // ... GPU Upload logic ...
                         let next_gpu_svo: GpuSvo = (&next_svo).into();
