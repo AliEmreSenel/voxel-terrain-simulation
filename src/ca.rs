@@ -1,12 +1,13 @@
-use std::vec::Vec;
+use crate::svo::SimulationWorkspace;
 use crate::svo::{Node, Svo};
 use std::ops::{Add, Sub};
-use crate::svo::SimulationWorkspace;
+use std::vec::Vec;
 
 /* ==================== CA payload (u16) ==================== */
 
 pub mod ca16 {
     // Layout: [ type:3 | subtype:4 | quantity:9 ]
+    // tttssssqqqqqqqqq
     pub const TYPE_BITS: u16 = 3;
     pub const SUBTYPE_BITS: u16 = 4;
     pub const QTY_BITS: u16 = 16 - TYPE_BITS - SUBTYPE_BITS; // 9
@@ -228,10 +229,14 @@ impl Svo {
         self.step_terrain_with_stats(rules, workspace).0
     }
 
-// Signature change: accept &mut SimulationWorkspace
-    pub fn step_terrain_with_stats(&self, rules: &Ruleset, workspace: &mut SimulationWorkspace) -> (Svo, StepStats) {
+    // Signature change: accept &mut SimulationWorkspace
+    pub fn step_terrain_with_stats(
+        &self,
+        rules: &Ruleset,
+        workspace: &mut SimulationWorkspace,
+    ) -> (Svo, StepStats) {
         let n = self.padded_size;
-        
+
         // 0) Early exit for zero-sized grids
         if n == 0 {
             // ... (Your existing empty SVO creation logic) ...
@@ -248,8 +253,8 @@ impl Svo {
         // 1) Prepare Memory
         workspace.ensure_size(n as usize);
         // We use direct slice access for speed
-        let cur = &mut workspace.current; 
-        
+        let cur = &mut workspace.current;
+
         // Bounds tracking: start inverted
         let mut min_b = IVec3::splat(n as i32);
         let mut max_b = IVec3::splat(-1);
@@ -258,15 +263,17 @@ impl Svo {
         // 2) Dense Reconstruction with Bounds Calculation
         if let Some(root) = self.root {
             self.walk_leaves(root, 0, 0, 0, n, &mut |x0, y0, z0, sz, v| {
-                if ca16::is_air(v) { return; }
-                
+                if ca16::is_air(v) {
+                    return;
+                }
+
                 has_content = true;
-                
+
                 // Track geometric bounds of active blocks
                 // We optimize by checking only the corners of the leaf node
                 let leaf_min = IVec3::new(x0 as i32, y0 as i32, z0 as i32);
                 let leaf_max = IVec3::new((x0 + sz) as i32, (y0 + sz) as i32, (z0 + sz) as i32);
-                
+
                 min_b = min_b.min(leaf_min);
                 max_b = max_b.max(leaf_max);
 
@@ -293,7 +300,7 @@ impl Svo {
         let bounds_max = (max_b + IVec3::ONE).min(IVec3::splat(n as i32 - 1));
 
         // Copy current state to 'next' buffer to serve as the base for modifications
-        // We only strictly need to copy the active area, but copying all is often faster 
+        // We only strictly need to copy the active area, but copying all is often faster
         // than complex slicing logic due to `memcpy` optimizations.
         workspace.next.copy_from_slice(cur);
         let changes = &mut workspace.next;
@@ -307,8 +314,10 @@ impl Svo {
                 for x in bounds_min.x..=bounds_max.x {
                     let idx = lin_idx(x as u32, y as u32, z as u32, n);
                     let p = cur[idx];
-                    
-                    if ca16::is_air(p) { continue; }
+
+                    if ca16::is_air(p) {
+                        continue;
+                    }
 
                     let ty = ca16::ty(p);
 
@@ -320,10 +329,18 @@ impl Svo {
 
                     // Optimized counting
                     let mut grass_n4: u8 = 0;
-                    if ca16::ty(p_xp) == ca16::CellType::Grass { grass_n4 += 1; }
-                    if ca16::ty(p_xm) == ca16::CellType::Grass { grass_n4 += 1; }
-                    if ca16::ty(p_zp) == ca16::CellType::Grass { grass_n4 += 1; }
-                    if ca16::ty(p_zm) == ca16::CellType::Grass { grass_n4 += 1; }
+                    if ca16::ty(p_xp) == ca16::CellType::Grass {
+                        grass_n4 += 1;
+                    }
+                    if ca16::ty(p_xm) == ca16::CellType::Grass {
+                        grass_n4 += 1;
+                    }
+                    if ca16::ty(p_zp) == ca16::CellType::Grass {
+                        grass_n4 += 1;
+                    }
+                    if ca16::ty(p_zm) == ca16::CellType::Grass {
+                        grass_n4 += 1;
+                    }
 
                     let s = ScoreInput {
                         same_plane_plus_sum: ca16::qty(p_xp) as u32
@@ -358,14 +375,18 @@ impl Svo {
                 for x in bounds_min.x..=bounds_max.x {
                     let idx = lin_idx(x as u32, y as u32, z as u32, n);
                     let p = changes[idx];
-                    
-                    if ca16::is_air(p) { continue; }
+
+                    if ca16::is_air(p) {
+                        continue;
+                    }
 
                     let ty = ca16::ty(p);
-                    
+
                     // Optimization: Skip types that never move (e.g. Grass/Stone)
                     // You might need to adjust this condition based on your exact Ruleset
-                    if ty == ca16::CellType::Grass || ty == ca16::CellType::Stone { continue; }
+                    if ty == ca16::CellType::Grass || ty == ca16::CellType::Stone {
+                        continue;
+                    }
 
                     let ctx = TransportContext {
                         grid: changes,
@@ -394,7 +415,7 @@ impl Svo {
 
         // Note: 'changes' is now inside workspace.next
         let out_svo = Svo::from_dense_grid(n, self.requested_size, &workspace.next);
-        
+
         (out_svo, stats)
     }
     #[inline]
@@ -520,14 +541,7 @@ fn build_node_dense(
     Some(idx)
 }
 
-fn region_uniform_value(
-    grid: &[u16],
-    x0: u32,
-    y0: u32,
-    z0: u32,
-    size: u32,
-    n: u32,
-) -> Option<u16> {
+fn region_uniform_value(grid: &[u16], x0: u32, y0: u32, z0: u32, size: u32, n: u32) -> Option<u16> {
     let v0 = grid[lin_idx(x0, y0, z0, n)];
     if ca16::is_air(v0) {
         // All-air region => no node
@@ -595,10 +609,15 @@ fn splitmix32(mut x: u32) -> u32 {
 // Common logic for solid block gravity (Stone, Dirt, Grass)
 fn common_solid_transport(ctx: TransportContext) -> u32 {
     let p = ctx.grid[ctx.idx];
-    
+
     // 1. Try falling straight down
     if ctx.pos.y > 0 {
-        let bidx = lin_idx(ctx.pos.x as u32, (ctx.pos.y - 1) as u32, ctx.pos.z as u32, ctx.n);
+        let bidx = lin_idx(
+            ctx.pos.x as u32,
+            (ctx.pos.y - 1) as u32,
+            ctx.pos.z as u32,
+            ctx.n,
+        );
         if ca16::is_air(ctx.grid[bidx]) {
             ctx.grid[bidx] = p;
             ctx.grid[ctx.idx] = ca16::pack(ca16::CellType::Air, 0, 0); // Explicitly clear to Air
@@ -630,7 +649,8 @@ fn common_solid_transport(ctx: TransportContext) -> u32 {
         }
     }
     0
-}/// Identity: returns the original block unchanged.
+}
+/// Identity: returns the original block unchanged.
 pub struct AirRule;
 impl Rule for AirRule {
     #[inline]
@@ -730,20 +750,31 @@ impl Rule for WaterRule {
         let mut q = ca16::qty(p) as i32;
         let subtype = ca16::subtype(p);
 
-        if q <= 0 { return 0; }
+        if q <= 0 {
+            return 0;
+        }
 
         // ==========================================================
         // PHASE 1: Vertical Gravity (Unchanged - Fall First)
         // ==========================================================
         if ctx.pos.y > 0 {
-            let bidx = lin_idx(ctx.pos.x as u32, (ctx.pos.y - 1) as u32, ctx.pos.z as u32, ctx.n);
+            let bidx = lin_idx(
+                ctx.pos.x as u32,
+                (ctx.pos.y - 1) as u32,
+                ctx.pos.z as u32,
+                ctx.n,
+            );
             let target_p = ctx.grid[bidx];
             let target_ty = ca16::ty(target_p);
 
             let can_merge = target_ty == ca16::CellType::Air || target_ty == ca16::CellType::Water;
 
             if can_merge {
-                let bq = if target_ty == ca16::CellType::Air { 0 } else { ca16::qty(target_p) as i32 };
+                let bq = if target_ty == ca16::CellType::Air {
+                    0
+                } else {
+                    ca16::qty(target_p) as i32
+                };
                 let cap = ca16::QTY_MAX as i32 - bq;
 
                 if cap > 0 {
@@ -752,17 +783,23 @@ impl Rule for WaterRule {
                         // 1. Update Self
                         q -= moved;
                         if q > 0 {
-                            ctx.grid[ctx.idx] = ca16::pack(ca16::CellType::Water, subtype, q as u16);
+                            ctx.grid[ctx.idx] =
+                                ca16::pack(ca16::CellType::Water, subtype, q as u16);
                         } else {
                             ctx.grid[ctx.idx] = ca16::pack(ca16::CellType::Air, 0, 0);
                         }
 
                         // 2. Update Target
-                        let target_st = if target_ty == ca16::CellType::Air { subtype } else { ca16::subtype(target_p) };
-                        ctx.grid[bidx] = ca16::pack(ca16::CellType::Water, target_st, (bq + moved) as u16);
+                        let target_st = if target_ty == ca16::CellType::Air {
+                            subtype
+                        } else {
+                            ca16::subtype(target_p)
+                        };
+                        ctx.grid[bidx] =
+                            ca16::pack(ca16::CellType::Water, target_st, (bq + moved) as u16);
 
                         // If we fell, we don't spread sideways this tick
-                        return moved as u32; 
+                        return moved as u32;
                     }
                 }
             }
@@ -771,7 +808,9 @@ impl Rule for WaterRule {
         // ==========================================================
         // PHASE 2: Global Lateral Spread
         // ==========================================================
-        if q <= 0 { return moved_units; }
+        if q <= 0 {
+            return moved_units;
+        }
 
         let dirs = [(1, 0), (-1, 0), (0, 1), (0, -1)];
         let ni = ctx.n as i32;
@@ -781,15 +820,17 @@ impl Rule for WaterRule {
         // storage: [ (index, current_qty, is_air) ]
         let mut receivers = [(0usize, 0i32, false); 4];
         let mut receiver_count = 0;
-        
+
         let mut total_mass = q;
         let mut participant_count = 1; // Start with self
 
         for &(dx, dz) in &dirs {
             let nx = ctx.pos.x + dx;
             let nz = ctx.pos.z + dz;
-            
-            if nx < 0 || nx >= ni || nz < 0 || nz >= ni { continue; }
+
+            if nx < 0 || nx >= ni || nz < 0 || nz >= ni {
+                continue;
+            }
 
             let nidx = lin_idx(nx as u32, ctx.pos.y as u32, nz as u32, ctx.n);
             let np = ctx.grid[nidx];
@@ -811,14 +852,18 @@ impl Rule for WaterRule {
             }
         }
 
-        if receiver_count == 0 { return moved_units; }
+        if receiver_count == 0 {
+            return moved_units;
+        }
 
         // 2. Calculate ideal average level
         let average = total_mass / participant_count;
 
         // If we are already below the average, we can't push water to equalize "up".
         // (Gravity drives this; we don't pull water from neighbors).
-        if q <= average { return moved_units; }
+        if q <= average {
+            return moved_units;
+        }
 
         // 3. Distribute
         // We rotate the start index based on position hash to prevent directional bias
@@ -827,17 +872,21 @@ impl Rule for WaterRule {
         let start_offset = (hash as usize) % receiver_count;
 
         for i in 0..receiver_count {
-            if q <= 0 { break; }
-            
+            if q <= 0 {
+                break;
+            }
+
             let (nidx, nq, is_air) = receivers[(start_offset + i) % receiver_count];
 
             // If neighbor is already above average, skip
-            if nq >= average { continue; }
+            if nq >= average {
+                continue;
+            }
 
             // Target: Bring neighbor up to average
             let wanted = average - nq;
             let cap = ca16::QTY_MAX as i32 - nq;
-            
+
             // Move logic:
             // 1. Must not exceed what we have (q)
             // 2. Must not exceed neighbor capacity (cap)
@@ -849,8 +898,13 @@ impl Rule for WaterRule {
                 moved_units += move_amt as u32;
 
                 // Update Neighbor
-                let target_st = if is_air { subtype } else { ca16::subtype(ctx.grid[nidx]) };
-                ctx.grid[nidx] = ca16::pack(ca16::CellType::Water, target_st, (nq + move_amt) as u16);
+                let target_st = if is_air {
+                    subtype
+                } else {
+                    ca16::subtype(ctx.grid[nidx])
+                };
+                ctx.grid[nidx] =
+                    ca16::pack(ca16::CellType::Water, target_st, (nq + move_amt) as u16);
             }
         }
 
@@ -864,3 +918,4 @@ impl Rule for WaterRule {
         moved_units
     }
 }
+

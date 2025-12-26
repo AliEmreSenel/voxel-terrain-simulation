@@ -392,16 +392,22 @@ enum BuildResult {
 fn build_rec_flat<S: VoxelSource + Sync>(
     src: &S,
     ws: &mut SimulationWorkspace,
-    x0: u32, y0: u32, z0: u32,
+    x0: u32,
+    y0: u32,
+    z0: u32,
     size: u32,
     total_empties: &mut u64,
 ) -> BuildResult {
     // 1. Uniformity Hints (Fast Path)
     if let Some(h) = src.uniform_hint(x0, y0, z0, size) {
         match h {
-            Ok(None) => return BuildResult::Empty { count: (size as u64).pow(3) },
+            Ok(None) => {
+                return BuildResult::Empty {
+                    count: (size as u64).pow(3),
+                }
+            }
             Ok(Some(v)) => return BuildResult::Leaf(v),
-            Err(()) => {} 
+            Err(()) => {}
         }
     }
 
@@ -415,10 +421,10 @@ fn build_rec_flat<S: VoxelSource + Sync>(
 
     let h = size >> 1;
 
-    // 3. Recurse 
+    // 3. Recurse
     // We collect results into a stack array (very fast)
     let mut kids = [BuildResult::Empty { count: 0 }; 8];
-    
+
     for oct in 0..8 {
         let dx = ((oct & 1) as u32) * h;
         let dy = (((oct >> 1) & 1) as u32) * h;
@@ -462,7 +468,9 @@ fn build_rec_flat<S: VoxelSource + Sync>(
 
     // Compression Checks
     if all_empty {
-        return BuildResult::Empty { count: local_empties };
+        return BuildResult::Empty {
+            count: local_empties,
+        };
     }
     if mask == 0xFF && all_leaf_same {
         return BuildResult::Leaf(first_leaf.unwrap());
@@ -470,7 +478,7 @@ fn build_rec_flat<S: VoxelSource + Sync>(
 
     // 5. Construct Parent Node (Write directly to Workspace)
     let first_child_ptr = ws.build_children.len() as u32;
-    
+
     for res in kids.iter() {
         match res {
             BuildResult::Empty { count } => *total_empties += count,
@@ -478,7 +486,7 @@ fn build_rec_flat<S: VoxelSource + Sync>(
                 // Promote Leaf -> Node
                 let idx = ws.build_nodes.len() as u32;
                 ws.build_nodes.push(Node {
-                    tag: 1, 
+                    tag: 1,
                     child_mask: 0,
                     first_child: 0,
                     value: *v,
@@ -494,9 +502,9 @@ fn build_rec_flat<S: VoxelSource + Sync>(
 
     let parent_val = calculate_parent_value(&type_count);
     let parent_idx = ws.build_nodes.len() as u32;
-    
+
     ws.build_nodes.push(Node {
-        tag: 2, 
+        tag: 2,
         child_mask: mask,
         first_child: first_child_ptr,
         value: parent_val,
@@ -514,11 +522,12 @@ fn bump_type(v: u16, type_count: &mut [u8; 8]) {
 
 #[inline(always)]
 fn calculate_parent_value(type_count: &[u8; 8]) -> u16 {
-    // ... (Use your existing logic for parent selection) ...
-    // Just copying your logic for completeness:
     let grass_ty: usize = 3;
-    if type_count[grass_ty] > 0 { return grass_ty as u16; }
-    
+    //    if type_count[grass_ty] > 0 { return grass_ty as u16; }
+    if type_count[grass_ty] > 0 {
+        return ca16::pack(ca16::CellType::Grass, 0, ca16::QTY_MAX);
+    }
+
     let mut best_t: u16 = 0;
     let mut best_c: u8 = 0;
     for t in 0..8 {
@@ -527,7 +536,7 @@ fn calculate_parent_value(type_count: &[u8; 8]) -> u16 {
             best_t = t as u16;
         }
     }
-    
+
     let parent_cty = match best_t {
         1 => ca16::CellType::Stone,
         2 => ca16::CellType::Dirt,
@@ -549,7 +558,11 @@ fn build_rec_parallel<S: VoxelSource + Sync>(
     // We check this even in parallel mode to skip massive empty chunks immediately
     if let Some(h) = src.uniform_hint(x0, y0, z0, size) {
         match h {
-            Ok(None) => return OutPar::Empty { empties: (size as u64).pow(3) },
+            Ok(None) => {
+                return OutPar::Empty {
+                    empties: (size as u64).pow(3),
+                }
+            }
             Ok(Some(v)) => return OutPar::Leaf(v),
             Err(()) => {}
         }
@@ -561,7 +574,7 @@ fn build_rec_parallel<S: VoxelSource + Sync>(
         // Create a thread-local workspace for this chunk.
         // This replaces thousands of tiny Vec allocations with 1 medium allocation.
         let mut local_ws = SimulationWorkspace::new();
-        
+
         // Use the optimized flat builder we defined previously
         let mut total_empties = 0;
         let res = build_rec_flat(src, &mut local_ws, x0, y0, z0, size, &mut total_empties);
@@ -578,7 +591,7 @@ fn build_rec_parallel<S: VoxelSource + Sync>(
                     children: local_ws.build_children,
                     root: Some(root_idx),
                     // You can calculate these exact stats if strictly needed
-                    leaves: 0, 
+                    leaves: 0,
                     internals: 0,
                     empties: total_empties,
                 })
@@ -622,8 +635,16 @@ fn build_rec_parallel<S: VoxelSource + Sync>(
         },
     );
 
-    let kids: [OutPar; 8] = [a[0].clone(), a[1].clone(), a[2].clone(), a[3].clone(), 
-                             b[0].clone(), b[1].clone(), b[2].clone(), b[3].clone()];
+    let kids: [OutPar; 8] = [
+        a[0].clone(),
+        a[1].clone(),
+        a[2].clone(),
+        a[3].clone(),
+        b[0].clone(),
+        b[1].clone(),
+        b[2].clone(),
+        b[3].clone(),
+    ];
 
     // Merge the 8 parallel branches
     // Note: Since this only happens for high-level nodes, the allocation cost here is negligible.
@@ -662,7 +683,9 @@ fn merge_subtrees(kids: [OutPar; 8]) -> OutPar {
 
     // 2. Fast Path: Return simplified node
     if all_empty {
-        return OutPar::Empty { empties: total_empties };
+        return OutPar::Empty {
+            empties: total_empties,
+        };
     }
     if mask == 0xFF && all_leaf_same {
         return OutPar::Leaf(first_leaf.unwrap());
@@ -671,9 +694,9 @@ fn merge_subtrees(kids: [OutPar; 8]) -> OutPar {
     // 3. Complex Path: Build a new Tree structure
     // We must merge the vectors from all child trees into one new set of vectors.
     let mut st = Subtree::default();
-    
+
     // Heuristic capacity: Assume average tree density to avoid reallocs
-    st.nodes.reserve(1024); 
+    st.nodes.reserve(1024);
     st.children.reserve(4096);
 
     // Temp buffer for the parent's immediate child pointers
@@ -690,7 +713,7 @@ fn merge_subtrees(kids: [OutPar; 8]) -> OutPar {
             OutPar::Leaf(v) => {
                 // Leaf becomes a Node in the tree
                 bump_type(v, &mut type_count);
-                
+
                 let node_idx = st.nodes.len() as u32;
                 st.nodes.push(Node {
                     tag: 1, // Leaf tag
@@ -714,11 +737,12 @@ fn merge_subtrees(kids: [OutPar; 8]) -> OutPar {
 
                 // 1. Fix indices inside the child tree's nodes
                 for node in &mut child_tree.nodes {
-                    if node.tag == 2 { // If internal node
+                    if node.tag == 2 {
+                        // If internal node
                         node.first_child += child_offset;
                     }
                 }
-                
+
                 // 2. Fix indices inside the child tree's children array (pointers to nodes)
                 for child_ptr in &mut child_tree.children {
                     *child_ptr += node_offset;
@@ -736,7 +760,7 @@ fn merge_subtrees(kids: [OutPar; 8]) -> OutPar {
                     parent_child_indices.push(r + node_offset);
                 } else {
                     // Should be unreachable for a valid Tree variant, but safe fallback
-                    parent_child_indices.push(0); 
+                    parent_child_indices.push(0);
                 }
             }
         }
@@ -747,7 +771,7 @@ fn merge_subtrees(kids: [OutPar; 8]) -> OutPar {
     st.children.extend(parent_child_indices);
 
     let parent_val = calculate_parent_value(&type_count);
-    
+
     let parent_idx = st.nodes.len() as u32;
     st.nodes.push(Node {
         tag: 2,
@@ -755,7 +779,7 @@ fn merge_subtrees(kids: [OutPar; 8]) -> OutPar {
         first_child: first_child_ptr,
         value: parent_val,
     });
-    
+
     st.internals += 1;
     st.root = Some(parent_idx);
 
@@ -1068,7 +1092,7 @@ pub struct SimulationWorkspace {
     // Existing buffers for Physics/CA
     pub current: Vec<u16>,
     pub next: Vec<u16>,
-    
+
     // NEW: Reusable buffers for SVO Construction
     pub build_nodes: Vec<Node>,
     pub build_children: Vec<u32>,
@@ -1080,7 +1104,7 @@ impl SimulationWorkspace {
             current: Vec::new(),
             next: Vec::new(),
             // Pre-allocate some reasonable capacity to avoid initial resizing
-            build_nodes: Vec::with_capacity(10_000), 
+            build_nodes: Vec::with_capacity(10_000),
             build_children: Vec::with_capacity(40_000),
         }
     }
@@ -1091,12 +1115,12 @@ impl SimulationWorkspace {
             self.current.resize(len, 0);
             self.next.resize(len, 0);
         } else {
-            // Fast clear (optional depending on how you overwrite, 
+            // Fast clear (optional depending on how you overwrite,
             // but safer to zero out if logic relies on air being 0)
             self.current.fill(0);
-            // We don't strictly need to clear 'next' if we overwrite it, 
+            // We don't strictly need to clear 'next' if we overwrite it,
             // but for safety in sparse updates, we often clear it.
-            self.next.fill(0); 
+            self.next.fill(0);
         }
     }
 }
