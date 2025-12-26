@@ -19,8 +19,15 @@ use winit::{
     window::{CursorGrabMode, WindowBuilder},
 };
 
-use crate::svo::build_svo_par;
+use crate::svo::{Svo, build_svo_par, DebugWorld};
 use svo::{BuildProgress, GpuSvo, PerlinWorld};
+use crate::ca::{Ruleset, AirRule, StoneRule, DirtRule, GrassRule, WaterRule};
+
+#[derive(clap::ValueEnum, Clone, Debug)]
+enum WorldKind {
+    Perlin,
+    Debug,
+}
 
 #[derive(Parser, Debug)]
 #[command(
@@ -31,6 +38,10 @@ struct Cli {
     /// Logical world size N (padded to next pow2 internally)
     #[arg(value_name = "SIZE", default_value_t = 10_000)]
     size: u32,
+
+    /// Which world generator to use
+    #[arg(long, value_enum, default_value_t = WorldKind::Perlin)]
+    world: WorldKind,
 
     /// Perlin params
     #[arg(long, default_value_t = 1337)]
@@ -43,6 +54,26 @@ struct Cli {
     cave_scale: f64,
     #[arg(long, default_value_t = 0.35)]
     cave_threshold: f64,
+
+    /// Debug world params
+    #[arg(long, default_value_t = 1)]
+    debug_stone_thickness: u32,
+    #[arg(long, default_value_t = 40)]
+    debug_sphere_count: u32,
+    #[arg(long, default_value_t = 8)]
+    debug_min_radius: u32,
+    #[arg(long, default_value_t = 24)]
+    debug_max_radius: u32,
+
+    /// Step options (toggle simulation effects)
+    #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+    step_local_rules: bool,
+
+    #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+    step_solid_gravity: bool,
+
+    #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+    step_water_transport: bool,
 
     /// Progress output while building
     #[arg(long, default_value_t = false)]
@@ -305,6 +336,17 @@ fn set_mouse_capture(window: &winit::window::Window, capture: bool) -> bool {
     }
 }
 
+fn print_tick_stats(target_tps: u32, ticks_in_window: u32, window_dt: std::time::Duration) {
+    let target_tps_f = target_tps.max(1) as f64;
+    let ms_per_tick = 1000.0 / target_tps_f;
+    let measured_tps = ticks_in_window as f64 / window_dt.as_secs_f64().max(1e-9);
+
+    eprintln!(
+        "render tick: target={} tps ({:.2} ms/tick) | measured={:.1} tps",
+        target_tps, ms_per_tick, measured_tps
+    );
+}
+
 fn main() {
     let cli = Cli::parse();
 
@@ -324,16 +366,34 @@ fn main() {
     };
 
     let mut prog = BuildProgress::new(!cli.quiet, cli.progress_ms);
-    let world = PerlinWorld::new(
-        cli.size,
-        cli.seed,
-        cli.terrain_scale,
-        cli.height_fraction,
-        cli.cave_scale,
-        cli.cave_threshold,
-    );
     let t0 = Instant::now();
-    let svo = build_svo_par(&world, cli.size, &mut prog);
+
+    // Pick generator
+    let mut svo = match cli.world {
+        WorldKind::Perlin => {
+            let world = PerlinWorld::new(
+                cli.size,
+                cli.seed,
+                cli.terrain_scale,
+                cli.height_fraction,
+                cli.cave_scale,
+                cli.cave_threshold,
+            );
+            build_svo_par(&world, cli.size, &mut prog)
+        }
+        WorldKind::Debug => {
+            let world = DebugWorld::new(
+                cli.size,
+                cli.seed,
+                cli.debug_stone_thickness,
+                cli.debug_sphere_count,
+                cli.debug_min_radius,
+                cli.debug_max_radius,
+            );
+            build_svo_par(&world, cli.size, &mut prog)
+        }
+    };
+
     let leafs = svo.nodes.iter().filter(|n| n.tag == 1).count();
     let internals = svo.nodes.iter().filter(|n| n.tag == 2).count();
     eprintln!(
@@ -368,7 +428,18 @@ fn main() {
         eprintln!("World is completely empty. Nothing to render.");
     }
 
-    let gpu_svo: GpuSvo = (&svo).into();
+    // ===== CA ruleset used by pressing 'U' =====
+    // Adjust this import/path to wherever you put the CPU-side CA rules.
+    let ruleset = Ruleset {
+        air: Box::new(AirRule),
+        stone: Box::new(StoneRule),
+        dirt: Box::new(DirtRule),
+        grass: Box::new(GrassRule),
+        water: Box::new(WaterRule),
+    };
+
+    // NOTE: now mutable (we will re-upload it after stepping)
+    let mut gpu_svo: GpuSvo = (&svo).into();
 
     // ---------- GPU init ----------
     let event_loop = EventLoop::new().unwrap();
@@ -461,6 +532,7 @@ fn main() {
         mapped_at_creation: false,
     });
 
+    // NOTE: world_buf stays the same buffer; we rewrite its contents when stepping (U).
     let world_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("world_ubo"),
         contents: bytemuck::cast_slice(&[WorldUbo {
@@ -489,13 +561,15 @@ fn main() {
         usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
     });
 
-    let nodes_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+    // NOTE: now mutable (we replace the buffer on 'U' because size may change)
+    let mut nodes_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("nodes"),
         contents: bytemuck::cast_slice(&gpu_svo.nodes),
         usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
     });
 
-    let children_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+    // NOTE: now mutable (we replace the buffer on 'U' because size may change)
+    let mut children_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("children"),
         contents: bytemuck::cast_slice(&gpu_svo.children),
         usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
@@ -512,11 +586,8 @@ fn main() {
             color: [0.6, 0.3, 0.0, 1.0],
         },
         Palette {
-            color: [0.3, 1.0, 0.3, 1.0],
-        },
-        Palette {
-            color: [0.0, 0.3, 1.0, 0.5],
-        },
+            color: [0.3, 1.0, 0.3, 1.0] },
+        Palette { color: [0.0, 0.3, 1.0, 0.5] },
     ];
 
     let palette_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -650,6 +721,7 @@ fn main() {
         ],
     });
 
+    // NOTE: mutable (recreated on resize AND on step 'U')
     let mut compute_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("compute_bind"),
         layout: &compute_bgl,
@@ -762,7 +834,32 @@ fn main() {
     let mut keys: HashSet<KeyCode> = HashSet::new();
     let mut key_just_pressed: HashSet<KeyCode> = HashSet::new();
 
-    // timing
+    // ===== fixed SIM tick scheduler =====
+    let mut paused: bool = false;
+
+    // sim ticks per second (adjustable with [ ])
+    let mut target_tps: u32 = 5;
+    let mut tick_dt: Duration = Duration::from_secs_f64(1.0 / target_tps as f64);
+    let mut next_tick: Instant = Instant::now() + tick_dt;
+
+    // stats (per ~1s window)
+    let mut stat_last: Instant = Instant::now();
+    let mut sim_ticks_this_window: u32 = 0;
+    let mut sim_tick_time_this_window: Duration = Duration::ZERO;
+    let mut last_tick_time: Duration = Duration::ZERO;
+
+    // ---- auto TPS tuning (minimal) ----
+    let mut auto_tps: bool = true;     // always auto-adjust
+    let tps_min: u32 = 1;
+    let tps_max: u32 = 240;
+
+    // spend at most this fraction of real time simulating (0..1)
+    let sim_time_budget: f64 = 0.50;
+
+    // how aggressively to adjust (bigger = faster)
+    let adjust_rate: f64 = 0.35;
+
+    // timing for movement integration (dt between redraws)
     let mut last_frame = Instant::now();
 
     let window_c = window.clone();
@@ -773,6 +870,9 @@ fn main() {
     let _ = set_mouse_capture(window_c.as_ref(), true);
     let mouse_sensitivity: f32 = 0.0025;
 
+    // ===== prints how many successful updates happened =====
+    let mut step_count: u64 = 0;
+
     event_loop
         .run(move |event, elwt| {
             match event {
@@ -780,7 +880,7 @@ fn main() {
                     event: DeviceEvent::MouseMotion { delta },
                     ..
                 } => {
-                    if mouse_captured {
+                    if mouse_captured && !paused {
                         yaw -= (delta.0 as f32) * mouse_sensitivity;
                         pitch -= (delta.1 as f32) * mouse_sensitivity;
                         pitch = pitch.clamp(-1.5, 1.5);
@@ -794,7 +894,6 @@ fn main() {
                             config.width as f32 / config.height as f32,
                             render_mode,
                         );
-                        window_c.request_redraw();
                     }
                 }
                 Event::WindowEvent { event, .. } => match event {
@@ -823,34 +922,13 @@ fn main() {
                                         binding: 1,
                                         resource: world_buf.as_entire_binding(),
                                     },
-                                    wgpu::BindGroupEntry {
-                                        binding: 2,
-                                        resource: nodes_buf.as_entire_binding(),
-                                    },
-                                    wgpu::BindGroupEntry {
-                                        binding: 3,
-                                        resource: children_buf.as_entire_binding(),
-                                    },
-                                    wgpu::BindGroupEntry {
-                                        binding: 4,
-                                        resource: palette_buf.as_entire_binding(),
-                                    },
-                                    wgpu::BindGroupEntry {
-                                        binding: 5,
-                                        resource: lighting_buf.as_entire_binding(),
-                                    },
-                                    wgpu::BindGroupEntry {
-                                        binding: 6,
-                                        resource: post_buf.as_entire_binding(),
-                                    },
-                                    wgpu::BindGroupEntry {
-                                        binding: 7,
-                                        resource: screen_buf.as_entire_binding(),
-                                    },
-                                    wgpu::BindGroupEntry {
-                                        binding: 8,
-                                        resource: wgpu::BindingResource::TextureView(&ray_view),
-                                    },
+                                    wgpu::BindGroupEntry { binding: 2, resource: nodes_buf.as_entire_binding() },
+                                    wgpu::BindGroupEntry { binding: 3, resource: children_buf.as_entire_binding() },
+                                    wgpu::BindGroupEntry { binding: 4, resource: palette_buf.as_entire_binding() },
+                                    wgpu::BindGroupEntry { binding: 5, resource: lighting_buf.as_entire_binding() },
+                                    wgpu::BindGroupEntry { binding: 6, resource: post_buf.as_entire_binding() },
+                                    wgpu::BindGroupEntry { binding: 7, resource: screen_buf.as_entire_binding() },
+                                    wgpu::BindGroupEntry { binding: 8, resource: wgpu::BindingResource::TextureView(&ray_view) },
                                 ],
                             });
 
@@ -909,14 +987,53 @@ fn main() {
                         if let PhysicalKey::Code(code) = physical_key {
                             if pressed {
                                 match code {
-                                    KeyCode::F1 | KeyCode::KeyP => {
+                                    // keep mouse capture toggle on F1
+                                    KeyCode::F1 => {
                                         mouse_captured = !mouse_captured;
                                         let _ =
                                             set_mouse_capture(window_c.as_ref(), mouse_captured);
                                     }
-                                    KeyCode::KeyQ => {
-                                        elwt.exit();
+
+                                    // pause/unpause everything
+                                    KeyCode::KeyP => {
+                                        paused = !paused;
+                                        eprintln!("paused = {}", paused);
+
+                                        // reset timing so we don't "catch up" a backlog
+                                        let now = Instant::now();
+                                        last_frame = now;
+                                        next_tick = now + tick_dt;
+
+                                        if !paused {
+                                            window_c.request_redraw();
+                                        }
                                     }
+
+                                    // decrease target SIM TPS
+                                    KeyCode::BracketLeft => {
+                                        target_tps = target_tps.saturating_sub(1).max(1);
+                                        tick_dt = Duration::from_secs_f64(1.0 / target_tps as f64);
+                                        next_tick = Instant::now() + tick_dt;
+                                        eprintln!(
+                                            "target_tps = {} ({:.2} ms/tick)",
+                                            target_tps,
+                                            1000.0 / target_tps as f64
+                                        );
+                                    }
+
+                                    // increase target SIM TPS
+                                    KeyCode::BracketRight => {
+                                        target_tps = (target_tps + 1).min(240);
+                                        tick_dt = Duration::from_secs_f64(1.0 / target_tps as f64);
+                                        next_tick = Instant::now() + tick_dt;
+                                        eprintln!(
+                                            "target_tps = {} ({:.2} ms/tick)",
+                                            target_tps,
+                                            1000.0 / target_tps as f64
+                                        );
+                                    }
+
+                                    KeyCode::KeyQ => elwt.exit(),
                                     _ => {
                                         keys.insert(code);
                                         key_just_pressed.insert(code);
@@ -932,6 +1049,11 @@ fn main() {
                         }
                     }
                     WindowEvent::RedrawRequested => {
+                        if paused {
+                            key_just_pressed.clear();
+                            return;
+                        }
+
                         let now = Instant::now();
                         let dt = (now - last_frame).as_secs_f32().max(0.0001);
                         last_frame = now;
@@ -1094,13 +1216,179 @@ fn main() {
                     }
                     _ => {}
                 },
+
+                // fixed-tick scheduler (drives redraw)
                 Event::AboutToWait => {
-                    window_c.request_redraw();
+                    if paused {
+                        elwt.set_control_flow(ControlFlow::Wait);
+                        return;
+                    }
+
+                    let max_catchup = 4u32;
+                    let mut did_any_tick = false;
+                    let mut ran = 0u32;
+
+                    // Run sim ticks that are due (bounded catch-up)
+                    while Instant::now() >= next_tick && ran < max_catchup {
+                        let tick_start = Instant::now();
+
+                        // ---- SIM TICK: step the world once ----
+                       let next_svo = svo.step_terrain(
+                            &ruleset,
+                            cli.step_local_rules,
+                            cli.step_solid_gravity,
+                            cli.step_water_transport,
+                        );
+
+                        let next_gpu_svo: GpuSvo = (&next_svo).into();
+
+                        let next_nodes_bytes =
+                            (next_gpu_svo.nodes.len() * std::mem::size_of::<svo::GpuNode>()) as u64;
+                        let next_children_bytes =
+                            (next_gpu_svo.children.len() * std::mem::size_of::<u32>()) as u64;
+
+                        if next_nodes_bytes <= eff_limit && next_children_bytes <= eff_limit {
+                            // Commit step
+                            svo = next_svo;
+                            gpu_svo = next_gpu_svo;
+
+                            step_count += 1;
+
+                            queue_c.write_buffer(
+                                &world_buf,
+                                0,
+                                bytemuck::cast_slice(&[WorldUbo {
+                                    root_size: gpu_svo.padded_size as f32,
+                                    root_index: gpu_svo.root_index,
+                                    node_count: gpu_svo.nodes.len() as u32,
+                                    child_count: gpu_svo.children.len() as u32,
+                                }]),
+                            );
+
+                            nodes_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                                label: Some("nodes"),
+                                contents: bytemuck::cast_slice(&gpu_svo.nodes),
+                                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                            });
+
+                            children_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                                label: Some("children"),
+                                contents: bytemuck::cast_slice(&gpu_svo.children),
+                                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                            });
+
+                            compute_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                                label: Some("compute_bind"),
+                                layout: &compute_bgl,
+                                entries: &[
+                                    wgpu::BindGroupEntry { binding: 0, resource: cam_buf.as_entire_binding() },
+                                    wgpu::BindGroupEntry { binding: 1, resource: world_buf.as_entire_binding() },
+                                    wgpu::BindGroupEntry { binding: 2, resource: nodes_buf.as_entire_binding() },
+                                    wgpu::BindGroupEntry { binding: 3, resource: children_buf.as_entire_binding() },
+                                    wgpu::BindGroupEntry { binding: 4, resource: palette_buf.as_entire_binding() },
+                                    wgpu::BindGroupEntry { binding: 5, resource: lighting_buf.as_entire_binding() },
+                                    wgpu::BindGroupEntry { binding: 6, resource: post_buf.as_entire_binding() },
+                                    wgpu::BindGroupEntry { binding: 7, resource: screen_buf.as_entire_binding() },
+                                    wgpu::BindGroupEntry { binding: 8, resource: wgpu::BindingResource::TextureView(&ray_view) },
+                                ],
+                            });
+
+                            did_any_tick = true;
+                        } else {
+                            eprintln!(
+                                "tick skipped (SVO too large for GPU buffer limit): nodes {:.2} MiB, children {:.2} MiB (limit {:.2} MiB)",
+                                next_nodes_bytes as f64 / (1024.0*1024.0),
+                                next_children_bytes as f64 / (1024.0*1024.0),
+                                eff_limit as f64 / (1024.0*1024.0)
+                            );
+                        }
+                        // -------------------------------------
+
+                        last_tick_time = tick_start.elapsed();
+                        sim_ticks_this_window += 1;
+                        sim_tick_time_this_window += last_tick_time;
+
+                        next_tick += tick_dt;
+                        ran += 1;
+                    }
+
+                    // If we’re falling behind badly, drop backlog instead of spiraling
+                    if ran == max_catchup && Instant::now() >= next_tick {
+                        next_tick = Instant::now() + tick_dt;
+                    }
+
+                    // Render after sim ticks (only if something happened)
+                    if did_any_tick {
+                        window_c.request_redraw();
+                    }
+
+                    // Print once per second
+                    let stat_now = Instant::now();
+                    let stat_dt = stat_now - stat_last;
+                    if stat_dt >= Duration::from_secs(1) {
+                        let secs = stat_dt.as_secs_f64().max(1e-9);
+                        let measured_tps = (sim_ticks_this_window as f64) / secs;
+
+                        let avg_ms = if sim_ticks_this_window > 0 {
+                            (sim_tick_time_this_window.as_secs_f64() * 1000.0) / (sim_ticks_this_window as f64)
+                        } else {
+                            0.0
+                        };
+
+                        // ---- auto TPS retune (minimal) ----
+                        if auto_tps {
+                            let sim_secs = sim_tick_time_this_window.as_secs_f64();
+                            let wall_secs = secs;
+                            let target_sim_secs = sim_time_budget * wall_secs;
+
+                            // ratio > 1 => too much sim time => reduce TPS
+                            // ratio < 1 => headroom => increase TPS
+                            let ratio = if target_sim_secs > 1e-9 {
+                                sim_secs / target_sim_secs
+                            } else {
+                                1.0
+                            };
+
+                            let mut new_tps_f =
+                                (target_tps as f64) / (1.0 + adjust_rate * (ratio - 1.0));
+
+                            if !new_tps_f.is_finite() {
+                                new_tps_f = target_tps as f64;
+                            }
+
+                            let mut new_tps = new_tps_f.round() as i64;
+                            new_tps = new_tps.clamp(tps_min as i64, tps_max as i64);
+
+                            let new_tps = new_tps as u32;
+                            if new_tps != target_tps {
+                                target_tps = new_tps;
+                                tick_dt = Duration::from_secs_f64(1.0 / target_tps as f64);
+                                // avoid backlog spiral after retune
+                                next_tick = Instant::now() + tick_dt;
+                            }
+                        }
+                        // ----------------------------------
+
+                        eprintln!(
+                            "sim tick: target={} tps ({:.2} ms/tick) | measured={:.1} tps | ticks={} | avg={:.2} ms/tick | last={:.2} ms",
+                            target_tps,
+                            1000.0 / target_tps as f64,
+                            measured_tps,
+                            sim_ticks_this_window,
+                            avg_ms,
+                            last_tick_time.as_secs_f64() * 1000.0
+                        );
+
+                        sim_ticks_this_window = 0;
+                        sim_tick_time_this_window = Duration::ZERO;
+                        stat_last = stat_now;
+                    }
+
+                    elwt.set_control_flow(ControlFlow::WaitUntil(next_tick));
                 }
+
                 _ => {}
             }
-
-            elwt.set_control_flow(ControlFlow::Wait);
         })
         .unwrap();
 }

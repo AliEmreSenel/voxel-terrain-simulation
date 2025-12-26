@@ -429,9 +429,39 @@ fn compute_heat(nodesVisited: u32) -> f32 {
   return f32(nodesVisited) / 128.0;
 }
 
+fn rgb_to_hsv(c: vec3<f32>) -> vec3<f32> {
+  let K = vec4<f32>(0.0, -1.0/3.0, 2.0/3.0, -1.0);
+  let p = select(vec4<f32>(c.bg, K.wz), vec4<f32>(c.gb, K.xy), c.b < c.g);
+  let q = select(vec4<f32>(p.xyw, c.r), vec4<f32>(c.r, p.yzx), p.x < c.r);
+
+  let d = q.x - min(q.w, q.y);
+  let e = 1e-10;
+  let h = abs(q.z + (q.w - q.y) / (6.0 * d + e));
+  let s = d / (q.x + e);
+  let v = q.x;
+  return vec3<f32>(h, s, v);
+}
+
+fn hsv_to_rgb(hsv: vec3<f32>) -> vec3<f32> {
+  let h = hsv.x;
+  let s = hsv.y;
+  let v = hsv.z;
+
+  let K = vec4<f32>(1.0, 2.0/3.0, 1.0/3.0, 3.0);
+  let p = abs(fract(vec3<f32>(h) + K.yzw) * 6.0 - vec3<f32>(K.w));
+  return v * mix(vec3<f32>(K.x), clamp(p - vec3<f32>(K.x), vec3<f32>(0.0), vec3<f32>(1.0)), s);
+}
+
 fn shade_voxel(ray: Ray, hit: HitInfo) -> vec3<f32> {
   let pal_idx = pal_index_from_cell(hit.cell);
   var albedo  = Palette[pal_idx].xyz;
+
+  let q  = f32(ca_qty(hit.cell));
+  let qn = q / f32(QTY_MASK); // 0..1
+
+  // brighten/darken within a small range
+  let gain = 0.85 + 0.30 * qn;   // 0.85 .. 1.15
+  albedo = clamp(albedo * gain, vec3<f32>(0.0), vec3<f32>(1.0));
 
   // Cheaper jitter: use box_min directly, no floor()
   let g = vec3<u32>(

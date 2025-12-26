@@ -1,35 +1,35 @@
-Sketch of Next Steps
+## Perlin world (default)
 
-- Tebe Adds Physics Features (Cellular Automata Structure, Coloring, Etc..), Ali optimises.
+```sh
+cargo run --release -- 256 --seed 42 --terrain-scale 1.0 --height-fraction 0.25
+```
 
+## Debug world (spheres)
 
-# List of features
-Every step can be described in a somewhat minimal manner.
+```sh
+cargo run --release -- --world debug --debug-sphere-count 80 --debug-max-radius 40 256 --seed 42 --terrain-scale 1.0 --height-fraction 0.25
+```
 
-*Rendering* (Ray Tracing) -> Ali Probably
-- Materials
-- Translucency
-- Refraction
-- Shadows / Sun
-- Water shader?
+## Only CA local rules (no solid gravity, no water transport)
 
-*Generation* -> Ali Probably
-- Perlin start: Stone + Dirt + Water (same height)
-- Biomes: multiple heatmaps
-- Vegetation: shurbs, trees, grass
-- Biome block variety like snow from water
+```sh
+cargo run --release -- 256 --seed 42 --terrain-scale 1.0 --height-fraction 0.25 \
+  --step-solid-gravity=false --step-water-transport=false
+```
 
-*Physics* -> Tebe Probably
-- Update Structure
-- Gravity
-- Water Mechanics: (Wind / Precipitation) Erosion, CA rules. 
+```sh
+cargo run --release -- --world debug --debug-sphere-count 80 --debug-max-radius 40 256 --seed 42 --terrain-scale 1.0 --height-fraction 0.25 \
+  --step-solid-gravity=false --step-water-transport=false
+```
 
-*Utilities*
-- Debug mode
+## Only water flow (no local rules, no solid gravity)
 
-# Programm call
+```sh
+cargo run --release -- 256 --seed 42 --terrain-scale 1.0 --height-fraction 0.25 \
+  --step-local-rules=false --step-solid-gravity=false
+```
 
-
-```shell
-cargo run --release --   256   --seed 42   --terrain-scale 0.85   --height-fraction 0.25   --cave-scale 0.003   --cave-threshold 0.4   --quiet   --progress-ms 250   --width 800   --height 500
+```sh
+cargo run --release -- --world debug --debug-sphere-count 80 --debug-max-radius 40 256 --seed 42 --terrain-scale 1.0 --height-fraction 0.25 \
+  --step-local-rules=false --step-solid-gravity=false
 ```

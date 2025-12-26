@@ -736,6 +736,22 @@ pub struct GpuSvo {
 
 impl From<&Svo> for GpuSvo {
     fn from(s: &Svo) -> Self {
+        // If empty: create a dummy AIR leaf so GPU always has a valid root.
+        if s.root.is_none() {
+            let air_leaf = GpuNode {
+                // tag=1 (leaf) in top byte, child_mask=0, value=0 (AIR payload)
+                data: (1u32 << 24) | (0u32 << 16) | 0u32,
+                first_child: 0,
+            };
+            return Self {
+                nodes: vec![air_leaf],
+                children: Vec::new(),
+                root_index: 0,
+                padded_size: s.padded_size,
+                requested_size: s.requested_size,
+            };
+        }
+
         let nodes: Vec<GpuNode> = s
             .nodes
             .iter()
@@ -751,5 +767,177 @@ impl From<&Svo> for GpuSvo {
             padded_size: s.padded_size,
             requested_size: s.requested_size,
         }
+    }
+}
+
+// ==================== Debug world (stone floor + random spheres) ====================
+
+#[derive(Clone, Copy, Debug)]
+struct Sphere {
+    cx: i32,
+    cy: i32,
+    cz: i32,
+    r: i32,
+    payload: u16,
+}
+
+pub struct DebugWorld {
+    pub requested_size: u32,
+    pub seed: u64,
+
+    pub stone_thickness: u32, // bottom layer thickness in voxels (>=1 recommended)
+
+    pub sphere_count: u32,
+    pub min_radius: u32,
+    pub max_radius: u32,
+
+    spheres: Vec<Sphere>,
+}
+
+impl DebugWorld {
+    pub fn new(
+        requested_size: u32,
+        seed: u32,
+        stone_thickness: u32,
+        sphere_count: u32,
+        min_radius: u32,
+        max_radius: u32,
+    ) -> Self {
+        let mut w = Self {
+            requested_size,
+            seed: seed as u64,
+            stone_thickness: stone_thickness.max(1),
+
+            sphere_count,
+            min_radius: min_radius.max(1),
+            max_radius: max_radius.max(min_radius.max(1)),
+
+            spheres: Vec::new(),
+        };
+
+        w.regen_spheres();
+        w
+    }
+
+    fn regen_spheres(&mut self) {
+        self.spheres.clear();
+        self.spheres.reserve(self.sphere_count as usize);
+
+        let n = self.requested_size as i32;
+        if n <= 0 {
+            return;
+        }
+
+        // Deterministic RNG from seed
+        let mut rng = SplitMix64::new(self.seed ^ 0xD1B54A32D192ED03u64);
+
+        // Pick sphere materials (exclude Stone; floor already stone)
+        let mats: [CellType; 3] = [CellType::Dirt, CellType::Grass, CellType::Water];
+
+        for _ in 0..self.sphere_count {
+            let r = rng.range_u32(self.min_radius, self.max_radius) as i32;
+
+            // keep centers inside bounds; allow spheres to clip at edges naturally
+            let cx = rng.range_i32(0, n - 1);
+            let cy = rng.range_i32(0, n - 1);
+            let cz = rng.range_i32(0, n - 1);
+
+            let ty = mats[(rng.next_u32() as usize) % mats.len()];
+            let payload = ca16::pack(ty, 0, ca16::QTY_MAX);
+
+            self.spheres.push(Sphere {
+                cx,
+                cy,
+                cz,
+                r,
+                payload,
+            });
+        }
+    }
+
+    #[inline]
+    fn in_bounds(&self, x: u32, y: u32, z: u32) -> bool {
+        x < self.requested_size && y < self.requested_size && z < self.requested_size
+    }
+}
+
+// Simple fast deterministic RNG (no external crate needed)
+struct SplitMix64 {
+    state: u64,
+}
+impl SplitMix64 {
+    fn new(seed: u64) -> Self {
+        Self { state: seed }
+    }
+    fn next_u64(&mut self) -> u64 {
+        self.state = self.state.wrapping_add(0x9E3779B97F4A7C15u64);
+        let mut z = self.state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58476D1CE4E5B9u64);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D049BB133111EBu64);
+        z ^ (z >> 31)
+    }
+    fn next_u32(&mut self) -> u32 {
+        (self.next_u64() >> 32) as u32
+    }
+    fn range_u32(&mut self, lo: u32, hi: u32) -> u32 {
+        if lo >= hi {
+            return lo;
+        }
+        let span = (hi - lo + 1) as u64;
+        lo + (self.next_u64() % span) as u32
+    }
+    fn range_i32(&mut self, lo: i32, hi: i32) -> i32 {
+        if lo >= hi {
+            return lo;
+        }
+        let span = (hi - lo + 1) as u64;
+        lo + (self.next_u64() % span) as i32
+    }
+}
+
+impl VoxelSource for DebugWorld {
+    #[inline]
+    fn voxel(&self, x: u32, y: u32, z: u32) -> Option<u16> {
+        if !self.in_bounds(x, y, z) {
+            return None;
+        }
+
+        // 1) bottom stone layer
+        if y < self.stone_thickness {
+            return Some(ca16::pack(CellType::Stone, 0, ca16::QTY_MAX));
+        }
+
+        // 2) spheres (overlap allowed; last sphere wins)
+        let xi = x as i32;
+        let yi = y as i32;
+        let zi = z as i32;
+
+        let mut hit: Option<u16> = None;
+        for s in &self.spheres {
+            let dx = xi - s.cx;
+            let dy = yi - s.cy;
+            let dz = zi - s.cz;
+            let d2 = dx * dx + dy * dy + dz * dz;
+            let r2 = s.r * s.r;
+            if d2 <= r2 {
+                hit = Some(s.payload);
+            }
+        }
+
+        hit
+    }
+
+    // Safe fast hint: if a whole region is below stone layer => uniform stone
+    fn uniform_hint(
+        &self,
+        _x0: u32,
+        y0: u32,
+        _z0: u32,
+        size: u32,
+    ) -> Option<Result<Option<u16>, ()>> {
+        if y0 + size <= self.stone_thickness {
+            return Some(Ok(Some(ca16::pack(CellType::Stone, 0, ca16::QTY_MAX))));
+        }
+        None
     }
 }
