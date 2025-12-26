@@ -72,11 +72,6 @@ fn aabb_segment_hit(seg: vec2<f32>) -> bool {
   return seg.y >= max(seg.x, 0.0);
 }
 
-fn rank_bits_masked(mask8: u32, upto_oct: u32) -> u32 {
-  let before = mask8 & ((1u << upto_oct) - 1u);
-  return countOneBits(before);
-}
-
 // LOD stop condition for internal nodes (kept branch-light)
 fn lod_should_stop(node_size: f32, tmin: f32) -> bool {
   let lod_scale   = UPost.params1.z;
@@ -350,12 +345,15 @@ fn trace_voxel_hit(ray: Ray, seg: vec2<f32>) -> HitInfo {
       var tnear : array<f32, 8>;
       var tfar  : array<f32, 8>;
       var octant: array<u32, 8>;
+      var childNode : array<u32, 8>;
       var cnt   : i32 = 0;
-
+      var rankRun : u32 = 0u;
       for (var oct: u32 = 0u; oct < 8u; oct = oct + 1u) {
         if ((childMask8 & (1u << oct)) == 0u) {
           continue;
         }
+        let child = Child[n.first_child + rankRun];
+        rankRun += 1u;
 
         let ox = select(0.0, half.x, (oct & 1u) != 0u);
         let oy = select(0.0, half.y, (oct & 2u) != 0u);
@@ -372,14 +370,18 @@ fn trace_voxel_hit(ray: Ray, seg: vec2<f32>) -> HitInfo {
             tnear[i]   = tnear[i - 1];
             tfar[i]    = tfar[i - 1];
             octant[i]  = octant[i - 1];
+            childNode[i] = childNode[i - 1];
             i -= 1;
           }
           tnear[i]  = t0;
           tfar[i]   = t1;
           octant[i] = oct;
+          childNode[i] = child;
           cnt += 1;
         }
       }
+
+
 
       for (var i: i32 = cnt - 1; i >= 0; i -= 1) {
         let oct = octant[i];
@@ -389,10 +391,7 @@ fn trace_voxel_hit(ray: Ray, seg: vec2<f32>) -> HitInfo {
         let oz = select(0.0, half_size, (oct & 4u) != 0u);
         let cmin = base + vec3<f32>(ox, oy, oz);
 
-        let rank  = rank_bits_masked(childMask8, oct);
-        let child = Child[n.first_child + rank];
-
-        push(&S, &sp, StackEntry(child, cmin, half_size, tnear[i], tfar[i]));
+        push(&S, &sp, StackEntry(childNode[i], cmin, half_size, tnear[i], tfar[i]));
         if (i == 0) {
           break;
         }
