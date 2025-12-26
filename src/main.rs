@@ -10,7 +10,7 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
-use wgpu::{util::DeviceExt, StoreOp};
+use wgpu::{util::DeviceExt, Backends, InstanceDescriptor, InstanceFlags, StoreOp};
 use winit::{
     dpi::LogicalSize,
     event::*,
@@ -450,7 +450,12 @@ fn main() {
         .unwrap();
     let window = Arc::new(window_obj);
 
-    let instance = wgpu::Instance::default();
+    let instance = wgpu::Instance::new(InstanceDescriptor {
+        backends: Backends::VULKAN,
+        flags: InstanceFlags::DEBUG,
+        gles_minor_version: wgpu::Gles3MinorVersion::Automatic,
+        dx12_shader_compiler: wgpu::Dx12Compiler::default(),
+    });
     let surface = instance.create_surface(window.as_ref()).unwrap();
 
     let adapter = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
