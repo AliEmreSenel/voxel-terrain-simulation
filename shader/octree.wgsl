@@ -162,56 +162,122 @@ fn voxel_normal(ro: vec3<f32>, rd: vec3<f32>, bmin: vec3<f32>, size: f32) -> vec
     select(0.0, sign(d.z), ad.z >= m - 1e-5)
   );
 }
+// ==========================================================
+// AO HELPERS
+// ==========================================================
+fn get_tangent_basis(N: vec3<f32>) -> mat3x3<f32> {
+    var up = vec3<f32>(0.0, 1.0, 0.0);
+    if (abs(N.y) > 0.999) { up = vec3<f32>(0.0, 0.0, 1.0); }
+    let T = normalize(cross(up, N));
+    let B = cross(N, T);
+    return mat3x3<f32>(T, B, N);
+}
+
+// Deterministic Golden Spiral distribution
+// Returns a direction on the hemisphere based on sample index 'i'
+fn golden_hemisphere_dir(n: vec3<f32>, i: u32, total: u32, rotation: f32) -> vec3<f32> {
+    let phi = 2.3999632; // Golden Angle
+
+    // 1. Calculate the spiral pattern
+    let v = (f32(i) + 0.5) / f32(total); // Normalized index
+
+    // 2. Add random rotation to theta (breaks the banding artifacts)
+    let theta = phi * f32(i) + rotation;
+
+    // 3. Cosine Weighted distribution (pushes rays towards the normal)
+    // This reduces noise because rays near the horizon (which often miss) are fewer.
+    let p = acos(sqrt(1.0 - v));
+
+    let local_x = sin(p) * cos(theta);
+    let local_y = sin(p) * sin(theta);
+    let local_z = cos(p);
+
+    let basis = get_tangent_basis(n);
+    return basis * vec3<f32>(local_x, local_y, local_z);
+}
+
 fn calculate_lighting(
-    pos: vec3<f32>,
-    nrm: vec3<f32>,
-    rd: vec3<f32>,
-    cell_data: u32,
-    box_min: vec3<f32>,
-    is_transparent: bool,
-    do_shadows: bool      // <--- NEW PARAMETER
+  pos: vec3<f32>,
+  nrm: vec3<f32>,
+  rd: vec3<f32>,
+  cell_data: u32,
+  box_min: vec3<f32>,
+  is_transparent: bool,
+  do_shadows: bool
 ) -> vec3<f32> {
 
-    let pal_idx = pal_index_from_cell(cell_data);
-    var albedo  = Palette[pal_idx].xyz;
+  let pal_idx = pal_index_from_cell(cell_data);
+  var albedo  = Palette[pal_idx].xyz;
 
-    let q = f32(ca_qty(cell_data));
-    let gain = 0.85 + 0.30 * (q / f32(QTY_MASK));
-    albedo = clamp(albedo * gain, vec3<f32>(0.0), vec3<f32>(1.0));
+  let q = f32(ca_qty(cell_data));
+  let gain = 0.85 + 0.30 * (q / f32(QTY_MASK));
+  albedo = clamp(albedo * gain, vec3<f32>(0.0), vec3<f32>(1.0));
 
-    let g = vec3<u32>(
-        u32(box_min.x * HASH_CELL_INV),
-        u32(box_min.y * HASH_CELL_INV),
-        u32(box_min.z * HASH_CELL_INV)
-    );
-    let j = hash01_from_u32(hash3_u32(g)) - 0.5;
-    albedo = clamp(albedo * (1.0 + 0.01 * j), vec3<f32>(0.0), vec3<f32>(1.0));
+  // --- NOISE TEXTURING ---
+  // Use position for noise so it aligns with exact surface point
+  let g = vec3<u32>(
+      u32(abs(pos.x) * 100.0),
+      u32(abs(pos.y) * 100.0),
+      u32(abs(pos.z) * 100.0)
+  );
+  let j = hash01_from_u32(hash3_u32(g)) - 0.5;
+  albedo = clamp(albedo * (1.0 + 0.01 * j), vec3<f32>(0.0), vec3<f32>(1.0));
 
-    let L     = normalize(ULight.sun_dir.xyz);
-    let NdotL = max(dot(nrm, L), 0.0);
+  let L     = normalize(ULight.sun_dir.xyz);
+  let NdotL = max(dot(nrm, L), 0.0);
 
-    // Water Specular
-    var specular = vec3<f32>(0.0);
-    if (is_transparent) {
-        let H = normalize(L - rd);
-        let NdotH = max(dot(nrm, H), 0.0);
-        specular = vec3<f32>(pow(NdotH, 64.0) * 1.5);
+    // --- AMBIENT OCCLUSION (Rotated Spiral) ---
+    var occlusion = 0.0;
+    if (!is_transparent) {
+        let AO_SAMPLES = 6u;   // 6 is a good balance
+        let AO_RADIUS  = 0.75; // Your preferred radius
+
+        // Generate a random rotation angle (0 to 2*PI) based on position
+        let seed_rot = hash3_u32(g);
+        let rand_rot = hash01_from_u32(seed_rot) * 6.283185;
+
+        for(var i = 0u; i < AO_SAMPLES; i++) {
+            // Get direction with random rotation
+            let ao_dir = golden_hemisphere_dir(nrm, i, AO_SAMPLES, rand_rot);
+
+            // Offset 0.05 is crucial!
+            // 0.01 might be too small, causing the ray to hit the surface it started on.
+            let light_reached = trace_shadow(pos + nrm * 0.05, ao_dir, AO_RADIUS);
+
+            if (light_reached < 0.5) {
+                occlusion += 1.0;
+            }
+        }
+        occlusion /= f32(AO_SAMPLES);
     }
 
-    // Shadow Cast
-    var shadowVal = 1.0;
+    // Intensity Control
+    // Apply to ambient
+    let ambient_strength = 0.3;
+    let ambient = vec3<f32>(ambient_strength) * (1- occlusion);
+  // --- DIRECT LIGHTING ---
+  // Water Specular
+  var specular = vec3<f32>(0.0);
+  if (is_transparent) {
+      let H = normalize(L - rd);
+      let NdotH = max(dot(nrm, H), 0.0);
+      specular = vec3<f32>(pow(NdotH, 64.0) * 1.5);
+  }
 
-    // OPTIMIZATION: Only trace shadow if NdotL > 0 AND do_shadows is true
-    if (do_shadows && NdotL > 0.0) {
-        // Shorter max distance (500.0) for performance
-        shadowVal = trace_shadow(pos + nrm * 1e-3, L, 500.0);
-    }
+  // Shadow Cast
+  var shadowVal = 1.0;
+  if (do_shadows && NdotL > 0.0) {
+      shadowVal = trace_shadow(pos + nrm * 1e-3, L, 500.0);
+  }
 
-    let ambient = vec3<f32>(0.08);
-    let sun_rgb = ULight.sun_col_intensity.xyz * ULight.sun_col_intensity.w;
+  let sun_rgb = ULight.sun_col_intensity.xyz * ULight.sun_col_intensity.w;
 
-    return (ambient * albedo) + (shadowVal * NdotL * sun_rgb * albedo) + (shadowVal * specular * sun_rgb);
-}// ==========================================================
+  // Final Composition
+  return (ambient * albedo) + (shadowVal * NdotL * sun_rgb * albedo) + (shadowVal * specular * sun_rgb);
+}
+
+
+// ==========================================================
 // OCTREE TRAVERSAL
 // ==========================================================
 
