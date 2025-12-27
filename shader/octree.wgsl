@@ -209,71 +209,72 @@ fn calculate_lighting(
   let pal_idx = pal_index_from_cell(cell_data);
   var albedo  = Palette[pal_idx].xyz;
 
-  let q = f32(ca_qty(cell_data));
-  let gain = 0.85 + 0.30 * (q / f32(QTY_MASK));
-  albedo = clamp(albedo * gain, vec3<f32>(0.0), vec3<f32>(1.0));
-
-  // --- NOISE TEXTURING ---
-  // Use position for noise so it aligns with exact surface point
-  let g = vec3<u32>(
-      u32(abs(pos.x) * 100.0),
-      u32(abs(pos.y) * 100.0),
-      u32(abs(pos.z) * 100.0)
-  );
+  // Cheap noise for texture variation
+  let g = vec3<u32>(u32(abs(pos.x)*100.0), u32(abs(pos.y)*100.0), u32(abs(pos.z)*100.0));
   let j = hash01_from_u32(hash3_u32(g)) - 0.5;
-  albedo = clamp(albedo * (1.0 + 0.01 * j), vec3<f32>(0.0), vec3<f32>(1.0));
+  albedo = clamp(albedo * (1.0 + 0.02 * j), vec3<f32>(0.0), vec3<f32>(1.0));
 
   let L     = normalize(ULight.sun_dir.xyz);
   let NdotL = max(dot(nrm, L), 0.0);
 
-    // --- AMBIENT OCCLUSION (Rotated Spiral) ---
-    var occlusion = 0.0;
-    if (!is_transparent) {
-        let AO_SAMPLES = 6u;   // 6 is a good balance
-        let AO_RADIUS  = 0.75; // Your preferred radius
+  // --- AMBIENT OCCLUSION (OPTIMIZED) ---
+  var occlusion = 0.0;
+  if (!is_transparent) {
+      // FIX: Define samples locally so they can be indexed by 'i'
+      var ao_samples = array<vec3<f32>, 6>(
+          vec3<f32>(0.05, 0.0, 0.99),
+          vec3<f32>(0.28, 0.28, 0.91),
+          vec3<f32>(-0.3, 0.1, 0.94),
+          vec3<f32>(0.1, -0.4, 0.90),
+          vec3<f32>(-0.2, -0.2, 0.95),
+          vec3<f32>(0.4, -0.1, 0.91)
+      );
 
-        // Generate a random rotation angle (0 to 2*PI) based on position
-        let seed_rot = hash3_u32(g);
-        let rand_rot = hash01_from_u32(seed_rot) * 6.283185;
+      let AO_RADIUS = 0.75;
+      let basis = get_tangent_basis(nrm);
 
-        for(var i = 0u; i < AO_SAMPLES; i++) {
-            // Get direction with random rotation
-            let ao_dir = golden_hemisphere_dir(nrm, i, AO_SAMPLES, rand_rot);
+      // Random rotation angle based on position hash
+      let seed_rot = hash3_u32(g);
+      let rand_ang = hash01_from_u32(seed_rot) * 6.28;
+      let cos_r = cos(rand_ang);
+      let sin_r = sin(rand_ang);
+      // 2D Rotation matrix for the tangent plane
+      let rot_mat = mat2x2<f32>(cos_r, -sin_r, sin_r, cos_r);
 
-            // Offset 0.05 is crucial!
-            // 0.01 might be too small, causing the ray to hit the surface it started on.
-            let light_reached = trace_shadow(pos + nrm * 0.05, ao_dir, AO_RADIUS);
+      for(var i = 0; i < 6; i++) {
+          let s = ao_samples[i];
+          // Rotate sample around Z (local up)
+          let rot_xy = rot_mat * s.xy;
+          let local_dir = vec3<f32>(rot_xy, s.z);
 
-            if (light_reached < 0.5) {
-                occlusion += 1.0;
-            }
-        }
-        occlusion /= f32(AO_SAMPLES);
-    }
+          let world_dir = basis * local_dir;
 
-    // Intensity Control
-    // Apply to ambient
-    let ambient_strength = 0.3;
-    let ambient = vec3<f32>(ambient_strength) * (1- occlusion);
-  // --- DIRECT LIGHTING ---
-  // Water Specular
+          // trace_shadow returns 0.0 if blocked, 1.0 if free
+          // We want 1.0 if blocked (occlusion)
+          if (trace_shadow(pos + nrm * 0.05, world_dir, AO_RADIUS) < 0.5) {
+              occlusion += 1.0;
+          }
+      }
+      occlusion /= 6.0;
+  }
+
+  let ambient = vec3<f32>(0.3) * (1.0 - occlusion);
+
+  // --- SPECULAR ---
   var specular = vec3<f32>(0.0);
   if (is_transparent) {
       let H = normalize(L - rd);
-      let NdotH = max(dot(nrm, H), 0.0);
-      specular = vec3<f32>(pow(NdotH, 64.0) * 1.5);
+      specular = vec3<f32>(pow(max(dot(nrm, H), 0.0), 64.0) * 1.5);
   }
 
-  // Shadow Cast
+  // --- SHADOW ---
   var shadowVal = 1.0;
   if (do_shadows && NdotL > 0.0) {
       shadowVal = trace_shadow(pos + nrm * 1e-3, L, 500.0);
   }
 
   let sun_rgb = ULight.sun_col_intensity.xyz * ULight.sun_col_intensity.w;
-
-  // Final Composition
-  return (ambient * albedo) + (shadowVal * NdotL * sun_rgb * albedo) + (shadowVal * specular * sun_rgb);
+  return (ambient * albedo) + (shadowVal * sun_rgb * (albedo * NdotL + specular));
 }
 
 
