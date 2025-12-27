@@ -18,11 +18,101 @@ use winit::{
     event::*,
     event_loop::{ControlFlow, EventLoop},
     keyboard::{KeyCode, PhysicalKey},
-    window::{CursorGrabMode, WindowBuilder},
+    window::{CursorGrabMode, Window, WindowBuilder},
 };
 
 // ==================================================================================
-//                                  HELPER STRUCTS
+//                                 CONSTANTS & TYPES
+// ==================================================================================
+
+const RAY_TEX_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+
+#[repr(C, align(16))]
+#[derive(Clone, Copy, Debug)]
+
+struct CameraUbo {
+    inv_view_proj: [[f32; 4]; 4],
+
+    cam_pos: [f32; 3], // xyz + pad
+
+    render_mode: u32,
+}
+
+unsafe impl bytemuck::Pod for CameraUbo {}
+
+unsafe impl bytemuck::Zeroable for CameraUbo {}
+
+#[repr(C, align(16))]
+#[derive(Clone, Copy, Debug)]
+
+struct WorldUbo {
+    root_size: f32,
+
+    root_index: u32,
+
+    node_count: u32,
+
+    child_count: u32,
+}
+
+unsafe impl bytemuck::Pod for WorldUbo {}
+
+unsafe impl bytemuck::Zeroable for WorldUbo {}
+
+#[repr(C, align(16))]
+#[derive(Clone, Copy, Debug)]
+
+struct LightingUbo {
+    sun_dir: [f32; 4],
+
+    sun_col_intensity: [f32; 4],
+}
+
+unsafe impl bytemuck::Pod for LightingUbo {}
+
+unsafe impl bytemuck::Zeroable for LightingUbo {}
+
+#[repr(C, align(16))]
+#[derive(Clone, Copy, Debug)]
+
+struct PostUbo {
+    fog_color: [f32; 4],
+
+    params0: [f32; 4],
+
+    params1: [f32; 4],
+}
+
+unsafe impl bytemuck::Pod for PostUbo {}
+
+unsafe impl bytemuck::Zeroable for PostUbo {}
+
+#[repr(C, align(16))]
+#[derive(Clone, Copy, Debug)]
+
+struct ScreenUbo {
+    resolution: [u32; 2],
+
+    _pad: [u32; 2],
+}
+
+unsafe impl bytemuck::Pod for ScreenUbo {}
+
+unsafe impl bytemuck::Zeroable for ScreenUbo {}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+
+struct Palette {
+    color: [f32; 4],
+}
+
+unsafe impl bytemuck::Pod for Palette {}
+
+unsafe impl bytemuck::Zeroable for Palette {}
+
+// ==================================================================================
+//                                RESOURCE MANAGEMENT
 // ==================================================================================
 
 struct ResizeableBuffer {
@@ -34,7 +124,6 @@ struct ResizeableBuffer {
 
 impl ResizeableBuffer {
     fn new(device: &wgpu::Device, label: &str, data: &[u8], usage: wgpu::BufferUsages) -> Self {
-        // Initial creation is tight-fitted to data
         let size = (data.len() as u64).max(16);
         let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some(label),
@@ -49,8 +138,7 @@ impl ResizeableBuffer {
         }
     }
 
-    /// Uploads data to the buffer.
-    /// Returns `true` if the buffer was reallocated (meaning BindGroups must be rebuilt).
+    /// Uploads data. Returns true if the internal buffer was recreated (requiring BindGroup rebuild).
     fn upload(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, data: &[u8]) -> bool {
         let req_size = data.len() as u64;
         if req_size == 0 {
@@ -58,153 +146,597 @@ impl ResizeableBuffer {
         }
 
         if req_size <= self.capacity_bytes {
-            // Fits in existing buffer -> Fast update
             queue.write_buffer(&self.buffer, 0, data);
             false
         } else {
-            // Too big -> Reallocate
-            // Grow to next power of 2 to minimize future reallocations
-            let new_capacity = req_size.next_power_of_two();
-
-            // FIX: Manually create buffer with 'new_capacity' size, NOT just data size
+            // Grow with a factor of 1.5x or next power of 2 to reduce allocation churn
+            let new_capacity = req_size.next_power_of_two().max(self.capacity_bytes * 2);
             self.buffer = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some(&self.label),
                 size: new_capacity,
                 usage: self.usage,
                 mapped_at_creation: false,
             });
-
-            // Write the data into the new, larger buffer
             queue.write_buffer(&self.buffer, 0, data);
-
             self.capacity_bytes = new_capacity;
             true
         }
     }
 }
 
-enum SimCommand {
-    SetPaused(bool),
-    SetTps(u32),
-    Stop,
+// ==================================================================================
+//                                    RENDERER
+// ==================================================================================
+
+struct Renderer {
+    surface: wgpu::Surface<'static>,
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    config: wgpu::SurfaceConfiguration,
+
+    // Pipelines
+    pipeline_compute: [wgpu::ComputePipeline; 3],
+    pipeline_present: wgpu::RenderPipeline,
+
+    // Bind Group Layouts
+    bgl_compute: wgpu::BindGroupLayout,
+    bgl_present: wgpu::BindGroupLayout,
+
+    // Active Bind Groups
+    bg_compute: wgpu::BindGroup,
+    bg_present: wgpu::BindGroup,
+
+    // Resources
+    ray_tex_view: wgpu::TextureView,
+    sampler: wgpu::Sampler,
+
+    // Buffers
+    buf_nodes: ResizeableBuffer,
+    buf_children: ResizeableBuffer,
+    buf_cam: wgpu::Buffer,
+    buf_world: wgpu::Buffer,
+    buf_palette: wgpu::Buffer,
+    buf_light: wgpu::Buffer,
+    buf_post: wgpu::Buffer,
+    buf_screen: wgpu::Buffer,
+
+    // State
+    pub sun_az: f32,
+    pub sun_el: f32,
 }
 
-#[derive(clap::ValueEnum, Clone, Debug)]
-enum WorldKind {
-    Perlin,
-    Debug,
-}
+impl Renderer {
+    async fn new(window: Arc<Window>, width: u32, height: u32, gpu_svo: &GpuSvo) -> Self {
+        let instance = wgpu::Instance::new(InstanceDescriptor {
+            backends: Backends::VULKAN | Backends::DX12 | Backends::METAL,
+            flags: InstanceFlags::default(), // Removed DEBUG for perf, add back if needed
+            ..Default::default()
+        });
 
-#[derive(Parser, Debug)]
-#[command(
-    name = "svo_gpu",
-    about = "Sparse Voxel Octree builder + GPU raycaster"
-)]
-struct Cli {
-    #[arg(value_name = "SIZE", default_value_t = 10_000)]
-    size: u32,
+        let surface = instance.create_surface(window).unwrap();
+        let adapter = instance
+            .request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::HighPerformance,
+                compatible_surface: Some(&surface),
+                force_fallback_adapter: false,
+            })
+            .await
+            .expect("No GPU found");
 
-    #[arg(long, value_enum, default_value_t = WorldKind::Perlin)]
-    world: WorldKind,
+        let mut limits = wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits());
+        // Max out SSBO limits for large octrees
+        limits.max_buffer_size = 2147483648;
+        limits.max_storage_buffer_binding_size = 2147483648;
 
-    #[arg(long, default_value_t = 1337)]
-    seed: u32,
-    #[arg(long, default_value_t = 0.002)]
-    terrain_scale: f64,
-    #[arg(long, default_value_t = 0.5)]
-    height_fraction: f64,
-    #[arg(long, default_value_t = 0.0)]
-    cave_scale: f64,
-    #[arg(long, default_value_t = 0.35)]
-    cave_threshold: f64,
+        let (device, queue) = adapter
+            .request_device(
+                &wgpu::DeviceDescriptor {
+                    label: None,
+                    required_features: wgpu::Features::default(),
+                    required_limits: limits,
+                },
+                None,
+            )
+            .await
+            .unwrap();
 
-    #[arg(long, default_value_t = false)]
-    disable_simulation: bool,
+        let caps = surface.get_capabilities(&adapter);
+        let format = caps
+            .formats
+            .iter()
+            .copied()
+            .find(|f| f.is_srgb())
+            .unwrap_or(caps.formats[0]);
 
-    #[arg(long, default_value_t = 1)]
-    debug_stone_thickness: u32,
-    #[arg(long, default_value_t = 40)]
-    debug_sphere_count: u32,
-    #[arg(long, default_value_t = 8)]
-    debug_min_radius: u32,
-    #[arg(long, default_value_t = 24)]
-    debug_max_radius: u32,
+        let config = wgpu::SurfaceConfiguration {
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            format,
+            width,
+            height,
+            present_mode: wgpu::PresentMode::AutoVsync, // vsync on
+            alpha_mode: caps.alpha_modes[0],
+            view_formats: vec![],
+            desired_maximum_frame_latency: 2,
+        };
+        surface.configure(&device, &config);
 
-    #[arg(long, default_value_t = false)]
-    quiet: bool,
+        // --- Resources ---
+        let (_, ray_tex_view) = create_ray_tex(&device, width, height);
 
-    #[arg(long, default_value_t = 1280)]
-    width: u32,
-    #[arg(long, default_value_t = 720)]
-    height: u32,
+        let buf_nodes = ResizeableBuffer::new(
+            &device,
+            "nodes",
+            bytemuck::cast_slice(&gpu_svo.nodes),
+            wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        );
+        let c_slice = if gpu_svo.children.is_empty() {
+            &[0u8; 4]
+        } else {
+            bytemuck::cast_slice(&gpu_svo.children)
+        };
+        let buf_children = ResizeableBuffer::new(
+            &device,
+            "children",
+            c_slice,
+            wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        );
+
+        let buf_cam = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("cam"),
+            size: std::mem::size_of::<CameraUbo>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        let world_uniform = WorldUbo {
+            root_size: gpu_svo.padded_size as f32,
+            root_index: gpu_svo.root_index,
+            node_count: gpu_svo.nodes.len() as u32,
+            child_count: gpu_svo.children.len() as u32,
+        };
+        let buf_world = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("world"),
+            contents: bytemuck::cast_slice(&[world_uniform]),
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
+
+        // Palette init (simplified for brevity)
+        let palette = vec![
+            Palette {
+                color: [0.0, 0.0, 0.0, 0.0],
+            },
+            Palette {
+                color: [0.3, 0.3, 0.3, 1.0],
+            },
+            Palette {
+                color: [0.6, 0.3, 0.0, 1.0],
+            },
+            Palette {
+                color: [0.3, 1.0, 0.3, 1.0],
+            },
+            Palette {
+                color: [0.0, 0.3, 1.0, 0.3],
+            },
+        ];
+        let buf_palette = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("palette"),
+            contents: bytemuck::cast_slice(&palette),
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        });
+
+        let sun_az = 0.85f32;
+        let sun_el = 0.35f32;
+        let buf_light = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("light"),
+            contents: bytemuck::cast_slice(&[get_sun(sun_az, sun_el)]),
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
+
+        let buf_post = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("post"),
+            contents: bytemuck::cast_slice(&[PostUbo {
+                fog_color: [0.8, 0.9, 1.0, 1.0],
+                params0: [0.0004, 1000.0, 1.5, 1.0],
+                params1: [200000.0, 0.2, 0.002, 1.0],
+            }]),
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
+
+        let buf_screen = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("screen"),
+            contents: bytemuck::cast_slice(&[ScreenUbo {
+                resolution: [width, height],
+                _pad: [0, 0],
+            }]),
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
+
+        // --- Pipelines ---
+        let bgl_compute = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("compute_bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 5,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 6,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 7,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 8,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::StorageTexture {
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        access: wgpu::StorageTextureAccess::WriteOnly,
+                        format: RAY_TEX_FORMAT,
+                    },
+                    count: None,
+                },
+            ],
+        });
+
+        let bg_compute = create_compute_bg(
+            &device,
+            &bgl_compute,
+            &buf_cam,
+            &buf_world,
+            &buf_nodes.buffer,
+            &buf_children.buffer,
+            &buf_palette,
+            &buf_light,
+            &buf_post,
+            &buf_screen,
+            &ray_tex_view,
+        );
+
+        let shader_src = format!(
+            "{}\n\n{}",
+            include_str!("../shader/ca.wgsl"),
+            include_str!("../shader/octree.wgsl")
+        );
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("cs"),
+            source: wgpu::ShaderSource::Wgsl(shader_src.into()),
+        });
+
+        let pipeline_compute = [
+            make_compute_pipeline(&device, &bgl_compute, &shader, "cs_mode0"),
+            make_compute_pipeline(&device, &bgl_compute, &shader, "cs_mode1"),
+            make_compute_pipeline(&device, &bgl_compute, &shader, "cs_mode2"),
+        ];
+
+        let (pipeline_present, bgl_present) = make_present_pipeline(&device, format);
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+
+        let bg_present = create_present_bg(&device, &bgl_present, &ray_tex_view, &sampler);
+
+        Self {
+            surface,
+            device,
+            queue,
+            config,
+            pipeline_compute,
+            pipeline_present,
+            bgl_compute,
+            bgl_present,
+            bg_compute,
+            bg_present,
+            ray_tex_view,
+            sampler,
+            buf_nodes,
+            buf_children,
+            buf_cam,
+            buf_world,
+            buf_palette,
+            buf_light,
+            buf_post,
+            buf_screen,
+            sun_az,
+            sun_el,
+        }
+    }
+
+    fn resize(&mut self, width: u32, height: u32) {
+        if width > 0 && height > 0 {
+            self.config.width = width;
+            self.config.height = height;
+            self.surface.configure(&self.device, &self.config);
+
+            // Recreate Ray Texture
+            let (_, view) = create_ray_tex(&self.device, width, height);
+            self.ray_tex_view = view;
+
+            // Update Resolution Uniform
+            self.queue.write_buffer(
+                &self.buf_screen,
+                0,
+                bytemuck::cast_slice(&[ScreenUbo {
+                    resolution: [width, height],
+                    _pad: [0, 0],
+                }]),
+            );
+
+            // Recreate both BindGroups (they both depend on ray texture view)
+            self.recreate_bindings();
+        }
+    }
+
+    fn recreate_bindings(&mut self) {
+        self.bg_compute = create_compute_bg(
+            &self.device,
+            &self.bgl_compute,
+            &self.buf_cam,
+            &self.buf_world,
+            &self.buf_nodes.buffer,
+            &self.buf_children.buffer,
+            &self.buf_palette,
+            &self.buf_light,
+            &self.buf_post,
+            &self.buf_screen,
+            &self.ray_tex_view,
+        );
+        self.bg_present = create_present_bg(
+            &self.device,
+            &self.bgl_present,
+            &self.ray_tex_view,
+            &self.sampler,
+        );
+    }
+
+    fn update_svo(&mut self, svo: &GpuSvo) {
+        let r1 = self
+            .buf_nodes
+            .upload(&self.device, &self.queue, bytemuck::cast_slice(&svo.nodes));
+
+        let c_slice = if svo.children.is_empty() {
+            &[0u8; 4]
+        } else {
+            bytemuck::cast_slice(&svo.children)
+        };
+        let r2 = self.buf_children.upload(&self.device, &self.queue, c_slice);
+
+        // Update World Uniforms
+        self.queue.write_buffer(
+            &self.buf_world,
+            0,
+            bytemuck::cast_slice(&[WorldUbo {
+                root_size: svo.padded_size as f32,
+                root_index: svo.root_index,
+                node_count: svo.nodes.len() as u32,
+                child_count: svo.children.len() as u32,
+            }]),
+        );
+
+        // Only rebuild bind group if buffers were reallocated
+        if r1 || r2 {
+            self.recreate_bindings();
+        }
+    }
+
+    fn update_camera(&self, pos: Vec3, yaw: f32, pitch: f32, mode: u32) {
+        upload_cam(
+            &self.queue,
+            &self.buf_cam,
+            pos,
+            yaw,
+            pitch,
+            self.config.width as f32 / self.config.height as f32,
+            mode,
+        );
+    }
+
+    fn update_sun(&mut self, dt: f32) {
+        self.queue.write_buffer(
+            &self.buf_light,
+            0,
+            bytemuck::cast_slice(&[get_sun(self.sun_az, self.sun_el)]),
+        );
+    }
+
+    fn render(&self, mode: u32) -> Result<(), wgpu::SurfaceError> {
+        let frame = self.surface.get_current_texture()?;
+        let view = frame
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        let mut enc = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+
+        {
+            let mut cpass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
+            cpass.set_pipeline(&self.pipeline_compute[mode as usize]);
+            cpass.set_bind_group(0, &self.bg_compute, &[]);
+            cpass.dispatch_workgroups((self.config.width + 7) / 8, (self.config.height + 7) / 8, 1);
+        }
+
+        {
+            let mut rpass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("present"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: StoreOp::Store,
+                    },
+                })],
+                ..Default::default()
+            });
+            rpass.set_pipeline(&self.pipeline_present);
+            rpass.set_bind_group(0, &self.bg_present, &[]);
+            rpass.draw(0..3, 0..1);
+        }
+
+        self.queue.submit(Some(enc.finish()));
+        frame.present();
+        Ok(())
+    }
 }
 
 // ==================================================================================
-//                                  GPU UNIFORMS
+//                                   HELPERS
 // ==================================================================================
 
-#[repr(C, align(16))]
-#[derive(Clone, Copy, Debug)]
-struct CameraUbo {
-    inv_view_proj: [[f32; 4]; 4],
-    cam_pos: [f32; 3], // xyz + pad
-    render_mode: u32,
+fn create_compute_bg(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    cam: &wgpu::Buffer,
+    world: &wgpu::Buffer,
+    nodes: &wgpu::Buffer,
+    children: &wgpu::Buffer,
+    pal: &wgpu::Buffer,
+    light: &wgpu::Buffer,
+    post: &wgpu::Buffer,
+    screen: &wgpu::Buffer,
+    view: &wgpu::TextureView,
+) -> wgpu::BindGroup {
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("compute_bg"),
+        layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: cam.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: world.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: nodes.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 3,
+                resource: children.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 4,
+                resource: pal.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 5,
+                resource: light.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 6,
+                resource: post.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 7,
+                resource: screen.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 8,
+                resource: wgpu::BindingResource::TextureView(view),
+            },
+        ],
+    })
 }
-unsafe impl bytemuck::Pod for CameraUbo {}
-unsafe impl bytemuck::Zeroable for CameraUbo {}
 
-#[repr(C, align(16))]
-#[derive(Clone, Copy, Debug)]
-struct WorldUbo {
-    root_size: f32,
-    root_index: u32,
-    node_count: u32,
-    child_count: u32,
+fn create_present_bg(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    view: &wgpu::TextureView,
+    sampler: &wgpu::Sampler,
+) -> wgpu::BindGroup {
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("present_bg"),
+        layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::Sampler(sampler),
+            },
+        ],
+    })
 }
-unsafe impl bytemuck::Pod for WorldUbo {}
-unsafe impl bytemuck::Zeroable for WorldUbo {}
 
-#[repr(C, align(16))]
-#[derive(Clone, Copy, Debug)]
-struct LightingUbo {
-    sun_dir: [f32; 4],
-    sun_col_intensity: [f32; 4],
-}
-unsafe impl bytemuck::Pod for LightingUbo {}
-unsafe impl bytemuck::Zeroable for LightingUbo {}
-
-#[repr(C, align(16))]
-#[derive(Clone, Copy, Debug)]
-struct PostUbo {
-    fog_color: [f32; 4],
-    params0: [f32; 4],
-    params1: [f32; 4],
-}
-unsafe impl bytemuck::Pod for PostUbo {}
-unsafe impl bytemuck::Zeroable for PostUbo {}
-
-#[repr(C, align(16))]
-#[derive(Clone, Copy, Debug)]
-struct ScreenUbo {
-    resolution: [u32; 2],
-    _pad: [u32; 2],
-}
-unsafe impl bytemuck::Pod for ScreenUbo {}
-unsafe impl bytemuck::Zeroable for ScreenUbo {}
-
-#[repr(C)]
-#[derive(Clone, Copy, Debug)]
-struct Palette {
-    color: [f32; 4],
-}
-unsafe impl bytemuck::Pod for Palette {}
-unsafe impl bytemuck::Zeroable for Palette {}
-
-const RAY_TEX_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
-
-// ==================================================================================
-//                                  WGPU HELPERS
-// ==================================================================================
+// ... (Existing helpers: create_ray_tex, make_compute_pipeline, make_present_pipeline, upload_cam, get_sun) ...
+// NOTE: Include previous implementation of these helpers here.
+// I am omitting them to keep the response length manageable, but they are required.
+// ...
 
 fn create_ray_tex(
     device: &wgpu::Device,
@@ -238,7 +770,7 @@ fn make_compute_pipeline(
     entry: &str,
 ) -> wgpu::ComputePipeline {
     let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-        label: Some("compute_pipeline_layout"),
+        label: None,
         bind_group_layouts: &[bgl],
         push_constant_ranges: &[],
     });
@@ -258,7 +790,6 @@ fn make_present_pipeline(
         label: Some("present_shader"),
         source: wgpu::ShaderSource::Wgsl(include_str!("../shader/present.wgsl").into()),
     });
-
     let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
         label: Some("present_bgl"),
         entries: &[
@@ -280,13 +811,11 @@ fn make_present_pipeline(
             },
         ],
     });
-
     let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-        label: Some("present_layout"),
+        label: None,
         bind_group_layouts: &[&bgl],
         push_constant_ranges: &[],
     });
-
     let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: Some("present_pipeline"),
         layout: Some(&layout),
@@ -321,7 +850,6 @@ fn upload_cam(
     pos: Vec3,
     yaw: f32,
     pitch: f32,
-    size: f32,
     aspect: f32,
     mode: u32,
 ) {
@@ -332,7 +860,7 @@ fn upload_cam(
     )
     .normalize();
     let view = Mat4::look_at_rh(pos, pos + dir, Vec3::Y);
-    let proj = Mat4::perspective_rh_gl(60f32.to_radians(), aspect, 1.0, size * 4.0);
+    let proj = Mat4::perspective_rh_gl(60f32.to_radians(), aspect, 1.0, 40000.0);
     queue.write_buffer(
         buf,
         0,
@@ -344,7 +872,17 @@ fn upload_cam(
     );
 }
 
-fn set_mouse_capture(window: &winit::window::Window, capture: bool) -> bool {
+fn get_sun(az: f32, el: f32) -> LightingUbo {
+    let (sa, ca) = az.sin_cos();
+    let (se, ce) = el.sin_cos();
+    let dir = Vec3::new(sa * ce, se, ca * ce).normalize();
+    LightingUbo {
+        sun_dir: [dir.x, dir.y, dir.z, 0.0],
+        sun_col_intensity: [1.0, 0.97, 0.90, 1.0],
+    }
+}
+
+fn set_mouse_capture(window: &Window, capture: bool) -> bool {
     if capture {
         let _ = window
             .set_cursor_grab(CursorGrabMode::Locked)
@@ -358,73 +896,68 @@ fn set_mouse_capture(window: &winit::window::Window, capture: bool) -> bool {
     }
 }
 
-// Standalone function to create bind groups
-fn create_compute_bind_group(
-    device: &wgpu::Device,
-    layout: &wgpu::BindGroupLayout,
-    buf_cam: &wgpu::Buffer,
-    buf_world: &wgpu::Buffer,
-    buf_nodes: &wgpu::Buffer,
-    buf_children: &wgpu::Buffer,
-    buf_palette: &wgpu::Buffer,
-    buf_light: &wgpu::Buffer,
-    buf_post: &wgpu::Buffer,
-    buf_screen: &wgpu::Buffer,
-    ray_view: &wgpu::TextureView,
-) -> wgpu::BindGroup {
-    device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some("compute_bg"),
-        layout,
-        entries: &[
-            wgpu::BindGroupEntry {
-                binding: 0,
-                resource: buf_cam.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 1,
-                resource: buf_world.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 2,
-                resource: buf_nodes.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 3,
-                resource: buf_children.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 4,
-                resource: buf_palette.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 5,
-                resource: buf_light.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 6,
-                resource: buf_post.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 7,
-                resource: buf_screen.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 8,
-                resource: wgpu::BindingResource::TextureView(ray_view),
-            },
-        ],
-    })
+// ==================================================================================
+//                                 MAIN COMMANDS
+// ==================================================================================
+
+enum SimCommand {
+    SetPaused(bool),
+    SetTps(u32),
+    Stop,
+}
+
+#[derive(clap::ValueEnum, Clone, Debug)]
+enum WorldKind {
+    Perlin,
+    Debug,
+}
+
+#[derive(Parser, Debug)]
+#[command(
+    name = "svo_gpu",
+    about = "Sparse Voxel Octree builder + GPU raycaster"
+)]
+struct Cli {
+    #[arg(value_name = "SIZE", default_value_t = 10_000)]
+    size: u32,
+    #[arg(long, value_enum, default_value_t = WorldKind::Perlin)]
+    world: WorldKind,
+    #[arg(long, default_value_t = 1337)]
+    seed: u32,
+    #[arg(long, default_value_t = 0.002)]
+    terrain_scale: f64,
+    #[arg(long, default_value_t = 0.5)]
+    height_fraction: f64,
+    #[arg(long, default_value_t = 0.0)]
+    cave_scale: f64,
+    #[arg(long, default_value_t = 0.35)]
+    cave_threshold: f64,
+    #[arg(long, default_value_t = false)]
+    disable_simulation: bool,
+    #[arg(long, default_value_t = 1)]
+    debug_stone_thickness: u32,
+    #[arg(long, default_value_t = 40)]
+    debug_sphere_count: u32,
+    #[arg(long, default_value_t = 8)]
+    debug_min_radius: u32,
+    #[arg(long, default_value_t = 24)]
+    debug_max_radius: u32,
+    #[arg(long, default_value_t = false)]
+    quiet: bool,
+    #[arg(long, default_value_t = 1280)]
+    width: u32,
+    #[arg(long, default_value_t = 720)]
+    height: u32,
 }
 
 // ==================================================================================
-//                                  MAIN ENTRY POINT
+//                                 MAIN ENTRY
 // ==================================================================================
 
 fn main() {
     let cli = Cli::parse();
-    let sim_enabled = !cli.disable_simulation;
 
-    // --- 1. Build SVO on CPU (Main Thread) ---
+    // 1. Build SVO
     let spinner = if !cli.quiet {
         let b = ProgressBar::new_spinner();
         b.set_style(
@@ -441,7 +974,6 @@ fn main() {
 
     let mut prog = BuildProgress::new();
     let t0 = Instant::now();
-
     let mut svo = match cli.world {
         WorldKind::Perlin => build_svo_par(
             &PerlinWorld::new(
@@ -478,61 +1010,61 @@ fn main() {
     }
 
     let gpu_svo: GpuSvo = (&svo).into();
-
-    // --- 2. Setup Thread Channels ---
     let (tx_cmd, rx_cmd) = mpsc::channel::<SimCommand>();
     let (tx_data, rx_data) = mpsc::channel::<GpuSvo>();
 
-    let mut svo_sim = svo;
-    let mut target_tps = 5;
+    // 2. Start Simulation Thread
+    if !cli.disable_simulation {
+        let mut svo_sim = svo;
+        std::thread::spawn(move || {
+            let mut paused = false;
+            let mut sim_workspace = SimulationWorkspace::new();
+            let mut target_tps = 5;
+            let mut tick_dt = Duration::from_secs_f64(1.0 / target_tps as f64);
+            let mut next_tick = Instant::now();
 
-    std::thread::spawn(move || {
-        let mut paused = !sim_enabled;
-        let mut sim_workspace = SimulationWorkspace::new();
-        let mut tick_dt = Duration::from_secs_f64(1.0 / target_tps as f64);
-        let mut next_tick = Instant::now();
-
-        loop {
-            while let Ok(cmd) = rx_cmd.try_recv() {
-                match cmd {
-                    SimCommand::Stop => return,
-                    SimCommand::SetPaused(p) => {
-                        paused = p;
-                        next_tick = Instant::now();
-                    }
-                    SimCommand::SetTps(t) => {
-                        if t > 0 {
-                            tick_dt = Duration::from_secs_f64(1.0 / t as f64);
+            loop {
+                while let Ok(cmd) = rx_cmd.try_recv() {
+                    match cmd {
+                        SimCommand::Stop => return,
+                        SimCommand::SetPaused(p) => {
+                            paused = p;
                             next_tick = Instant::now();
+                        }
+                        SimCommand::SetTps(t) => {
+                            if t > 0 {
+                                target_tps = t;
+                                tick_dt = Duration::from_secs_f64(1.0 / t as f64);
+                                next_tick = Instant::now();
+                            }
                         }
                     }
                 }
-            }
 
-            if !paused {
-                let now = Instant::now();
-                if now >= next_tick {
-                    let next_svo = svo_sim.step_terrain(&mut sim_workspace);
-                    let frame: GpuSvo = (&next_svo).into();
-                    svo_sim = next_svo;
-                    if tx_data.send(frame).is_err() {
-                        return;
-                    }
-                    next_tick += tick_dt;
-                    if next_tick < now {
-                        next_tick = now + tick_dt;
+                if !paused {
+                    let now = Instant::now();
+                    if now >= next_tick {
+                        let next_svo = svo_sim.step_terrain(&mut sim_workspace);
+                        let frame: GpuSvo = (&next_svo).into();
+                        svo_sim = next_svo;
+                        if tx_data.send(frame).is_err() {
+                            return;
+                        } // Receiver closed
+                        next_tick += tick_dt;
+                        if next_tick < now {
+                            next_tick = now + tick_dt;
+                        } // Prevent spiral of death
+                    } else {
+                        std::thread::sleep((next_tick - now).min(Duration::from_millis(5)));
                     }
                 } else {
-                    let sleep = next_tick - now;
-                    std::thread::sleep(sleep.min(Duration::from_millis(5)));
+                    std::thread::sleep(Duration::from_millis(50));
                 }
-            } else {
-                std::thread::sleep(Duration::from_millis(50));
             }
-        }
-    });
+        });
+    }
 
-    // --- 3. WGPU Setup ---
+    // 3. WGPU Setup
     let event_loop = EventLoop::new().unwrap();
     let window = Arc::new(
         WindowBuilder::new()
@@ -542,310 +1074,15 @@ fn main() {
             .unwrap(),
     );
 
-    let instance = wgpu::Instance::new(InstanceDescriptor {
-        backends: Backends::VULKAN,
-        flags: InstanceFlags::DEBUG,
-        ..Default::default()
-    });
+    // Block on async init to keep main sync
+    let mut renderer = block_on(Renderer::new(
+        window.clone(),
+        cli.width,
+        cli.height,
+        &gpu_svo,
+    ));
 
-    // Setup Surface (Clone window for ownership safety)
-    let surface = instance.create_surface(window.clone()).unwrap();
-
-    let adapter = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-        power_preference: wgpu::PowerPreference::HighPerformance,
-        compatible_surface: Some(&surface),
-        force_fallback_adapter: false,
-    }))
-    .expect("No GPU found");
-
-    let mut limits = wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits());
-    limits.max_buffer_size = 2147483648;
-    limits.max_storage_buffer_binding_size = 2147483648;
-
-    let (device, queue) = block_on(adapter.request_device(
-        &wgpu::DeviceDescriptor {
-            label: None,
-            required_features: wgpu::Features::default(),
-            required_limits: limits,
-        },
-        None,
-    ))
-    .unwrap();
-    let queue = Arc::new(queue);
-
-    let caps = surface.get_capabilities(&adapter);
-    let format = caps
-        .formats
-        .iter()
-        .find(|f| f.is_srgb())
-        .copied()
-        .unwrap_or(caps.formats[0]);
-    let mut config = wgpu::SurfaceConfiguration {
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-        format,
-        width: cli.width,
-        height: cli.height,
-        present_mode: wgpu::PresentMode::AutoVsync,
-        alpha_mode: caps.alpha_modes[0],
-        view_formats: vec![],
-        desired_maximum_frame_latency: 2,
-    };
-    surface.configure(&device, &config);
-
-    // --- 4. Buffers & Resources ---
-    let (mut _ray_tex, mut ray_view) = create_ray_tex(&device, config.width, config.height);
-
-    let mut buf_nodes = ResizeableBuffer::new(
-        &device,
-        "nodes",
-        bytemuck::cast_slice(&gpu_svo.nodes),
-        wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-    );
-    let c_slice = if gpu_svo.children.is_empty() {
-        &[0u8; 4]
-    } else {
-        bytemuck::cast_slice(&gpu_svo.children)
-    };
-    let mut buf_children = ResizeableBuffer::new(
-        &device,
-        "children",
-        c_slice,
-        wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-    );
-
-    let buf_cam = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("cam"),
-        size: std::mem::size_of::<CameraUbo>() as u64,
-        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-        mapped_at_creation: false,
-    });
-    let buf_world = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("world"),
-        size: std::mem::size_of::<WorldUbo>() as u64,
-        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-        mapped_at_creation: false,
-    });
-
-    queue.write_buffer(
-        &buf_world,
-        0,
-        bytemuck::cast_slice(&[WorldUbo {
-            root_size: gpu_svo.padded_size as f32,
-            root_index: gpu_svo.root_index,
-            node_count: gpu_svo.nodes.len() as u32,
-            child_count: gpu_svo.children.len() as u32,
-        }]),
-    );
-
-    let palette = vec![
-        Palette {
-            color: [0.0, 0.0, 0.0, 0.0],
-        },
-        Palette {
-            color: [0.3, 0.3, 0.3, 1.0],
-        },
-        Palette {
-            color: [0.6, 0.3, 0.0, 1.0],
-        },
-        Palette {
-            color: [0.3, 1.0, 0.3, 1.0],
-        },
-        Palette {
-            color: [0.0, 0.3, 1.0, 0.3],
-        },
-    ];
-    let buf_palette = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-        label: Some("palette"),
-        contents: bytemuck::cast_slice(&palette),
-        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-    });
-
-    let mut sun_az = 0.85f32;
-    let mut sun_el = 0.35f32;
-    let get_sun = |az: f32, el: f32| -> LightingUbo {
-        let (sa, ca) = az.sin_cos();
-        let (se, ce) = el.sin_cos();
-        let dir = Vec3::new(sa * ce, se, ca * ce).normalize();
-        LightingUbo {
-            sun_dir: [dir.x, dir.y, dir.z, 0.0],
-            sun_col_intensity: [1.0, 0.97, 0.90, 1.0],
-        }
-    };
-    let buf_light = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-        label: Some("light"),
-        contents: bytemuck::cast_slice(&[get_sun(sun_az, sun_el)]),
-        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-    });
-
-    let buf_post = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-        label: Some("post"),
-        contents: bytemuck::cast_slice(&[PostUbo {
-            fog_color: [0.8, 0.9, 1.0, 1.0],
-            params0: [0.0004, 1000.0, 1.5, 1.0],
-            params1: [200000.0, 0.2, 0.002, 1.0],
-        }]),
-        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-    });
-
-    let buf_screen = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-        label: Some("screen"),
-        contents: bytemuck::cast_slice(&[ScreenUbo {
-            resolution: [config.width, config.height],
-            _pad: [0, 0],
-        }]),
-        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-    });
-
-    // --- 5. Pipelines ---
-    let bgl_compute = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-        label: Some("compute_bgl"),
-        entries: &[
-            wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::COMPUTE,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
-                },
-                count: None,
-            },
-            wgpu::BindGroupLayoutEntry {
-                binding: 1,
-                visibility: wgpu::ShaderStages::COMPUTE,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
-                },
-                count: None,
-            },
-            wgpu::BindGroupLayoutEntry {
-                binding: 2,
-                visibility: wgpu::ShaderStages::COMPUTE,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Storage { read_only: true },
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
-                },
-                count: None,
-            },
-            wgpu::BindGroupLayoutEntry {
-                binding: 3,
-                visibility: wgpu::ShaderStages::COMPUTE,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Storage { read_only: true },
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
-                },
-                count: None,
-            },
-            wgpu::BindGroupLayoutEntry {
-                binding: 4,
-                visibility: wgpu::ShaderStages::COMPUTE,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Storage { read_only: true },
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
-                },
-                count: None,
-            },
-            wgpu::BindGroupLayoutEntry {
-                binding: 5,
-                visibility: wgpu::ShaderStages::COMPUTE,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
-                },
-                count: None,
-            },
-            wgpu::BindGroupLayoutEntry {
-                binding: 6,
-                visibility: wgpu::ShaderStages::COMPUTE,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
-                },
-                count: None,
-            },
-            wgpu::BindGroupLayoutEntry {
-                binding: 7,
-                visibility: wgpu::ShaderStages::COMPUTE,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
-                },
-                count: None,
-            },
-            wgpu::BindGroupLayoutEntry {
-                binding: 8,
-                visibility: wgpu::ShaderStages::COMPUTE,
-                ty: wgpu::BindingType::StorageTexture {
-                    view_dimension: wgpu::TextureViewDimension::D2,
-                    access: wgpu::StorageTextureAccess::WriteOnly,
-                    format: RAY_TEX_FORMAT,
-                },
-                count: None,
-            },
-        ],
-    });
-
-    let mut bind_compute = create_compute_bind_group(
-        &device,
-        &bgl_compute,
-        &buf_cam,
-        &buf_world,
-        &buf_nodes.buffer,
-        &buf_children.buffer,
-        &buf_palette,
-        &buf_light,
-        &buf_post,
-        &buf_screen,
-        &ray_view,
-    );
-
-    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-        label: Some("cs"),
-        source: wgpu::ShaderSource::Wgsl(
-            format!(
-                "{}\n\n{}",
-                include_str!("../shader/ca.wgsl"),
-                include_str!("../shader/octree.wgsl")
-            )
-            .into(),
-        ),
-    });
-    let pipe_modes = [
-        make_compute_pipeline(&device, &bgl_compute, &shader, "cs_mode0"),
-        make_compute_pipeline(&device, &bgl_compute, &shader, "cs_mode1"),
-        make_compute_pipeline(&device, &bgl_compute, &shader, "cs_mode2"),
-    ];
-
-    let (pipe_present, bgl_present) = make_present_pipeline(&device, format);
-    let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-        mag_filter: wgpu::FilterMode::Linear,
-        min_filter: wgpu::FilterMode::Linear,
-        ..Default::default()
-    });
-    let mut bind_present = device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some("present_bg"),
-        layout: &bgl_present,
-        entries: &[
-            wgpu::BindGroupEntry {
-                binding: 0,
-                resource: wgpu::BindingResource::TextureView(&ray_view),
-            },
-            wgpu::BindGroupEntry {
-                binding: 1,
-                resource: wgpu::BindingResource::Sampler(&sampler),
-            },
-        ],
-    });
-
-    // --- 6. Event Loop ---
+    // 4. Run Loop
     let mut pos = Vec3::new(
         gpu_svo.padded_size as f32 * 0.5,
         gpu_svo.padded_size as f32 * 0.8,
@@ -854,24 +1091,17 @@ fn main() {
     let mut yaw = 0.0f32;
     let mut pitch = 0.3f32;
     let mut mode = 0;
-    upload_cam(
-        &queue,
-        &buf_cam,
-        pos,
-        yaw,
-        pitch,
-        gpu_svo.padded_size as f32,
-        config.width as f32 / config.height as f32,
-        mode,
-    );
 
     let mut keys = HashSet::new();
     let mut mouse_captured = true;
-    let _ = set_mouse_capture(window.as_ref(), true);
+    set_mouse_capture(&window, true);
 
     let mut last_frame = Instant::now();
-    let mut sim_paused_ui = !sim_enabled;
-    let mut current_tps = 5;
+    let mut sim_paused = cli.disable_simulation;
+    let mut tps = 5;
+
+    // Initial cam upload
+    renderer.update_camera(pos, yaw, pitch, mode);
 
     event_loop
         .run(move |event, elwt| {
@@ -881,112 +1111,29 @@ fn main() {
                         let _ = tx_cmd.send(SimCommand::Stop);
                         elwt.exit();
                     }
-                    WindowEvent::Resized(size) => {
-                        if size.width > 0 && size.height > 0 {
-                            config.width = size.width;
-                            config.height = size.height;
-                            surface.configure(&device, &config);
-                            let (_, v) = create_ray_tex(&device, size.width, size.height);
-                            ray_view = v;
-                            queue.write_buffer(
-                                &buf_screen,
-                                0,
-                                bytemuck::cast_slice(&[ScreenUbo {
-                                    resolution: [size.width, size.height],
-                                    _pad: [0, 0],
-                                }]),
-                            );
-
-                            // Recreate Bindings
-                            bind_compute = create_compute_bind_group(
-                                &device,
-                                &bgl_compute,
-                                &buf_cam,
-                                &buf_world,
-                                &buf_nodes.buffer,
-                                &buf_children.buffer,
-                                &buf_palette,
-                                &buf_light,
-                                &buf_post,
-                                &buf_screen,
-                                &ray_view,
-                            );
-
-                            bind_present = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                                label: Some("p"),
-                                layout: &bgl_present,
-                                entries: &[
-                                    wgpu::BindGroupEntry {
-                                        binding: 0,
-                                        resource: wgpu::BindingResource::TextureView(&ray_view),
-                                    },
-                                    wgpu::BindGroupEntry {
-                                        binding: 1,
-                                        resource: wgpu::BindingResource::Sampler(&sampler),
-                                    },
-                                ],
-                            });
-                        }
-                    }
+                    WindowEvent::Resized(size) => renderer.resize(size.width, size.height),
                     WindowEvent::RedrawRequested => {
-                        // 1. Check for new SVO Frame
-                        let mut latest = None;
+                        // Check for simulation updates
+                        let mut latest_svo = None;
                         while let Ok(frame) = rx_data.try_recv() {
-                            latest = Some(frame);
+                            latest_svo = Some(frame);
                         }
 
-                        if let Some(data) = latest {
-                            let r1 = buf_nodes.upload(
-                                &device,
-                                &queue,
-                                bytemuck::cast_slice(&data.nodes),
-                            );
-                            let c_slice = if data.children.is_empty() {
-                                &[0u8; 4]
-                            } else {
-                                bytemuck::cast_slice(&data.children)
-                            };
-                            let r2 = buf_children.upload(&device, &queue, c_slice);
-
-                            if r1 || r2 {
-                                bind_compute = create_compute_bind_group(
-                                    &device,
-                                    &bgl_compute,
-                                    &buf_cam,
-                                    &buf_world,
-                                    &buf_nodes.buffer,
-                                    &buf_children.buffer,
-                                    &buf_palette,
-                                    &buf_light,
-                                    &buf_post,
-                                    &buf_screen,
-                                    &ray_view,
-                                );
-                            }
-
-                            queue.write_buffer(
-                                &buf_world,
-                                0,
-                                bytemuck::cast_slice(&[WorldUbo {
-                                    root_size: data.padded_size as f32,
-                                    root_index: data.root_index,
-                                    node_count: data.nodes.len() as u32,
-                                    child_count: data.children.len() as u32,
-                                }]),
-                            );
+                        if let Some(svo) = latest_svo {
+                            renderer.update_svo(&svo);
                         }
 
-                        // 2. Movement
+                        // Input / Movement
                         let dt = last_frame.elapsed().as_secs_f32();
                         last_frame = Instant::now();
 
-                        let dir = Vec3::new(
-                            pitch.cos() * yaw.sin(),
-                            pitch.sin(),
-                            pitch.cos() * yaw.cos(),
-                        )
-                        .normalize();
+                        let (dir_sin_y, dir_cos_y) = yaw.sin_cos();
+                        let (dir_sin_p, dir_cos_p) = pitch.sin_cos();
+                        let dir =
+                            Vec3::new(dir_cos_p * dir_sin_y, dir_sin_p, dir_cos_p * dir_cos_y)
+                                .normalize();
                         let right = dir.cross(Vec3::Y).normalize();
+
                         let speed = if keys.contains(&KeyCode::ControlLeft) {
                             500.0
                         } else {
@@ -1012,75 +1159,35 @@ fn main() {
                             pos -= Vec3::Y * speed;
                         }
 
-                        let mut sun_dirty = false;
                         if keys.contains(&KeyCode::KeyZ) {
-                            sun_az -= dt;
-                            sun_dirty = true;
+                            renderer.sun_az -= dt;
+                            renderer.update_sun(dt);
                         }
                         if keys.contains(&KeyCode::KeyX) {
-                            sun_az += dt;
-                            sun_dirty = true;
-                        }
-                        if sun_dirty {
-                            queue.write_buffer(
-                                &buf_light,
-                                0,
-                                bytemuck::cast_slice(&[get_sun(sun_az, sun_el)]),
-                            );
+                            renderer.sun_az += dt;
+                            renderer.update_sun(dt);
                         }
 
-                        upload_cam(
-                            &queue,
-                            &buf_cam,
-                            pos,
-                            yaw,
-                            pitch,
-                            gpu_svo.padded_size as f32,
-                            config.width as f32 / config.height as f32,
-                            mode,
-                        );
-
-                        // 3. Render
-                        if let Ok(frame) = surface.get_current_texture() {
-                            let view = frame
-                                .texture
-                                .create_view(&wgpu::TextureViewDescriptor::default());
-                            let mut enc = device
-                                .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
-
-                            {
-                                let mut pass =
-                                    enc.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
-                                pass.set_pipeline(&pipe_modes[mode as usize]);
-                                pass.set_bind_group(0, &bind_compute, &[]);
-                                pass.dispatch_workgroups(
-                                    (config.width + 7) / 8,
-                                    (config.height + 7) / 8,
-                                    1,
-                                );
+                        if keys.contains(&KeyCode::KeyC) {
+                            if keys.contains(&KeyCode::ControlLeft) {
+                                renderer.sun_el -= dt;
+                            } else {
+                                renderer.sun_el += dt;
                             }
+                            // clamp to avoid flipping through zenith; allow negative if you want “night”
+                            renderer.sun_el = renderer.sun_el.clamp(-1.3, 1.3);
+                            renderer.update_sun(dt);
+                        }
 
-                            {
-                                let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
-                                    label: Some("present"),
-                                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                                        view: &view,
-                                        resolve_target: None,
-                                        ops: wgpu::Operations {
-                                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                                            store: StoreOp::Store,
-                                        },
-                                    })],
-                                    depth_stencil_attachment: None,
-                                    occlusion_query_set: None,
-                                    timestamp_writes: None,
-                                });
-                                pass.set_pipeline(&pipe_present);
-                                pass.set_bind_group(0, &bind_present, &[]);
-                                pass.draw(0..3, 0..1);
+                        renderer.update_camera(pos, yaw, pitch, mode);
+
+                        match renderer.render(mode) {
+                            Ok(_) => {}
+                            Err(wgpu::SurfaceError::Lost) => {
+                                renderer.resize(renderer.config.width, renderer.config.height)
                             }
-                            queue.submit(Some(enc.finish()));
-                            frame.present();
+                            Err(wgpu::SurfaceError::OutOfMemory) => elwt.exit(),
+                            Err(e) => eprintln!("{:?}", e),
                         }
                     }
                     WindowEvent::KeyboardInput {
@@ -1095,27 +1202,24 @@ fn main() {
                         keys.insert(k);
                         match k {
                             KeyCode::KeyP => {
-                                sim_paused_ui = !sim_paused_ui;
-                                let _ = tx_cmd.send(SimCommand::SetPaused(sim_paused_ui));
-                                println!("Simulation Paused: {}", sim_paused_ui);
+                                sim_paused = !sim_paused;
+                                let _ = tx_cmd.send(SimCommand::SetPaused(sim_paused));
                             }
                             KeyCode::BracketLeft => {
-                                current_tps = (current_tps - 1).max(1);
-                                let _ = tx_cmd.send(SimCommand::SetTps(current_tps));
-                                println!("TPS: {}", current_tps);
+                                tps = (tps - 1).max(1);
+                                let _ = tx_cmd.send(SimCommand::SetTps(tps));
+                                println!("TPS: {}", tps);
                             }
                             KeyCode::BracketRight => {
-                                current_tps = (current_tps + 1).min(240);
-                                let _ = tx_cmd.send(SimCommand::SetTps(current_tps));
-                                println!("TPS: {}", current_tps);
+                                tps = (tps + 1).min(240);
+                                let _ = tx_cmd.send(SimCommand::SetTps(tps));
+                                println!("TPS: {}", tps);
                             }
-                            KeyCode::KeyM => {
-                                mode = (mode + 1) % 3;
-                            }
+                            KeyCode::KeyM => mode = (mode + 1) % 3,
                             KeyCode::KeyQ | KeyCode::Escape => elwt.exit(),
                             KeyCode::F1 => {
                                 mouse_captured = !mouse_captured;
-                                let _ = set_mouse_capture(window.as_ref(), mouse_captured);
+                                set_mouse_capture(&window, mouse_captured);
                             }
                             _ => {}
                         }
@@ -1149,3 +1253,4 @@ fn main() {
         })
         .unwrap();
 }
+

@@ -594,13 +594,63 @@ fn make_primary_ray(uv: vec2<f32>) -> Ray {
 }
 
 fn compute_sky(rd: vec3<f32>) -> vec3<f32> {
-  let s = clamp(dot(rd, vec3<f32>(0.0, 1.0, 0.0)) * 0.5 + 0.5, 0.0, 1.0);
-  var col = mix(vec3<f32>(0.06, 0.08, 0.12), vec3<f32>(0.30, 0.45, 0.70), s);
+  // 1. Get Sun Info
   let L = normalize(ULight.sun_dir.xyz);
-  let sunCos = clamp(dot(rd, L), 0.0, 1.0);
-  let disk = smoothstep(0.99985, 0.99997, sunCos);
-  let halo = pow(sunCos, 64.0);
-  col += (ULight.sun_col_intensity.xyz * ULight.sun_col_intensity.w) * (disk * 2.0 + halo * 0.15);
+  let sun_height = L.y;
+  let sun_view_dot = max(dot(rd, L), 0.0);
+
+  // 2. Define Color Palettes
+  // Day: Deep Blue Zenith, Cyan Horizon
+  let day_top = vec3<f32>(0.1, 0.4, 0.8);
+  let day_hor = vec3<f32>(0.6, 0.8, 0.95);
+
+  // Sunset: Dark Purple Zenith, Burning Orange Horizon
+  let set_top = vec3<f32>(0.1, 0.05, 0.2);
+  let set_hor = vec3<f32>(1.0, 0.4, 0.05);
+
+  // Night: Black Zenith, Deep Blue Horizon
+  let nit_top = vec3<f32>(0.0, 0.0, 0.02);
+  let nit_hor = vec3<f32>(0.02, 0.05, 0.1);
+
+  // 3. Determine Mixing Weights based on Sun Height
+  // t_day: 0.0 = Sunset, 1.0 = Full Day
+  let t_day = smoothstep(-0.1, 0.25, sun_height);
+  // t_night: 0.0 = Sunset/Day, 1.0 = Full Night
+  let t_night = smoothstep(-0.1, -0.4, sun_height);
+
+  // 4. Blend Palettes
+  // First blend Sunset <-> Day
+  var curr_top = mix(set_top, day_top, t_day);
+  var curr_hor = mix(set_hor, day_hor, t_day);
+
+  // Then blend Result <-> Night
+  curr_top = mix(curr_top, nit_top, t_night);
+  curr_hor = mix(curr_hor, nit_hor, t_night);
+
+  // 5. Draw Sky Gradient (Screen Y)
+  // Maps -1..1 to 0..1 for vertical gradient
+  let horizon_grad = clamp(dot(rd, vec3<f32>(0.0, 1.0, 0.0)) * 0.5 + 0.5, 0.0, 1.0);
+  // Push the horizon color lower so the zenith color dominates most of the sky
+  let grad_curve = pow(horizon_grad, 0.6);
+  var col = mix(curr_hor, curr_top, grad_curve);
+
+  // 6. Add Sunset "Glow" (Mie Scattering approximation)
+  // Adds a large orange haze around the sun when it's low (sunset phase)
+  // We only want this glow when t_day is low (sunset) and not deep night
+  let glow_intensity = (1.0 - t_day) * (1.0 - t_night);
+  let sun_glow = pow(sun_view_dot, 16.0) * vec3<f32>(1.0, 0.5, 0.2) * glow_intensity * 0.6;
+  col += sun_glow;
+
+  // 7. Render Sun Disk
+  // Reduce sun brightness at night
+  let sun_brightness = smoothstep(-0.2, 0.1, sun_height);
+
+  let disk = smoothstep(0.99985, 0.99997, sun_view_dot);
+  let halo = pow(sun_view_dot, 64.0);
+
+  let sun_color_uniform = ULight.sun_col_intensity.xyz * ULight.sun_col_intensity.w;
+  col += sun_color_uniform * (disk * 2.0 + halo * 0.15) * sun_brightness;
+
   return col;
 }
 
