@@ -69,8 +69,6 @@ struct Cli {
     /// Progress output while building
     #[arg(long, default_value_t = false)]
     quiet: bool,
-    #[arg(long, default_value_t = 100)]
-    progress_ms: u64,
 
     /// Window size
     #[arg(long, default_value_t = 1280)]
@@ -347,7 +345,7 @@ fn main() {
         Some(b)
     };
 
-    let mut prog = BuildProgress::new(!cli.quiet, cli.progress_ms);
+    let mut prog = BuildProgress::new();
     let t0 = Instant::now();
 
     // Pick generator

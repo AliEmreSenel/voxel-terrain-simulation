@@ -84,10 +84,7 @@ impl From<&Svo> for GpuSvo {
 
 /// Build progress tracker.
 pub struct BuildProgress {
-    pub on: bool,
     start: Instant,
-    last_flush: Instant,
-    flush_ms: u64,
     pub nodes: u64,
     pub leaves: u64,
     pub internals: u64,
@@ -96,13 +93,10 @@ pub struct BuildProgress {
 }
 
 impl BuildProgress {
-    pub fn new(on: bool, flush_ms: u64) -> Self {
+    pub fn new() -> Self {
         let now = Instant::now();
         Self {
-            on,
             start: now,
-            last_flush: now,
-            flush_ms,
             nodes: 0,
             leaves: 0,
             internals: 0,
@@ -115,40 +109,14 @@ impl BuildProgress {
     pub fn add_leaf(&mut self) {
         self.leaves += 1;
         self.nodes += 1;
-        self.maybe_log();
     }
 
     #[inline]
     pub fn add_empty(&mut self) {
         self.empties += 1;
-        self.maybe_log();
-    }
-
-    fn maybe_log(&mut self) {
-        if !self.on {
-            return;
-        }
-        let now = Instant::now();
-        if (now - self.last_flush).as_millis() as u64 >= self.flush_ms {
-            self.last_flush = now;
-            let bytes = self.nodes as usize * std::mem::size_of::<Node>()
-                + self.child_ptrs as usize * std::mem::size_of::<u32>();
-            eprintln!(
-                "[build] nodes {:>9} (leaf {:>9}, int {:>9}) | childs {:>9} | ~{:.2} MB | {:.1?}",
-                self.nodes,
-                self.leaves,
-                self.internals,
-                self.child_ptrs,
-                bytes as f64 / 1_048_576.0,
-                now - self.start
-            );
-        }
     }
 
     pub fn finish(&self) {
-        if !self.on {
-            return;
-        }
         let bytes = self.nodes as usize * std::mem::size_of::<Node>()
             + self.child_ptrs as usize * std::mem::size_of::<u32>();
         eprintln!(
@@ -226,7 +194,7 @@ pub trait VoxelSource {
     }
 
     /// Fills a Z-curve ordered buffer. Defaults to simple voxel() loop.
-    fn fill_morton_buffer(&self, x0: u32, y0: u32, z0: u32, size: u32, buffer: &mut [u16]) {
+    fn fill_morton_buffer(&self, x0: u32, y0: u32, z0: u32, _size: u32, buffer: &mut [u16]) {
         for i in 0..buffer.len() {
             let (x, y, z) = decode_morton_32(i as u32);
             buffer[i] = self.voxel(x0 + x, y0 + y, z0 + z).unwrap_or(0);
@@ -1070,17 +1038,27 @@ struct Sphere {
     cy: i32,
     cz: i32,
     r: i32,
+    r_sq: i32, // Pre-calculated squared radius
     payload: u16,
+}
+
+/// Acceleration structure for spatial queries
+struct SpatialGrid {
+    cell_size: u32,
+    cell_shift: u32,
+    grid_dim: u32,
+    // Compressed Row Storage for sphere indices
+    // cell_index = (z >> shift) * dim*dim + (y >> shift) * dim + (x >> shift)
+    cell_offsets: Vec<u32>, // Start index in 'cell_indices'
+    cell_counts: Vec<u32>,  // Number of spheres in this cell
+    cell_indices: Vec<u32>, // Flat array of sphere indices
 }
 
 pub struct DebugWorld {
     pub requested_size: u32,
-    pub seed: u64,
     pub stone_thickness: u32,
-    pub sphere_count: u32,
-    pub min_radius: u32,
-    pub max_radius: u32,
     spheres: Vec<Sphere>,
+    grid: SpatialGrid,
 }
 
 impl DebugWorld {
@@ -1092,43 +1070,123 @@ impl DebugWorld {
         min_radius: u32,
         max_radius: u32,
     ) -> Self {
-        let mut w = Self {
-            requested_size,
-            seed: seed as u64,
-            stone_thickness: stone_thickness.max(1),
-            sphere_count,
-            min_radius: min_radius.max(1),
-            max_radius: max_radius.max(min_radius.max(1)),
-            spheres: Vec::new(),
-        };
-        w.regen_spheres();
-        w
-    }
+        let mut rng = SplitMix64::new(seed as u64 ^ 0xD1B54A32D192ED03u64);
+        let mats = [CellType::Dirt, CellType::Grass, CellType::Water];
+        let n = requested_size as i32;
 
-    fn regen_spheres(&mut self) {
-        self.spheres.clear();
-        self.spheres.reserve(self.sphere_count as usize);
-        let n = self.requested_size as i32;
-        if n <= 0 {
-            return;
+        // 1. Generate Spheres
+        let mut spheres = Vec::with_capacity(sphere_count as usize);
+        if n > 0 {
+            for _ in 0..sphere_count {
+                let r = rng.range_u32(min_radius, max_radius) as i32;
+                let cx = rng.range_i32(0, n - 1);
+                let cy = rng.range_i32(0, n - 1);
+                let cz = rng.range_i32(0, n - 1);
+                let ty = mats[(rng.next_u32() as usize) % mats.len()];
+                spheres.push(Sphere {
+                    cx,
+                    cy,
+                    cz,
+                    r,
+                    r_sq: r * r,
+                    payload: ca16::pack(ty, 0, ca16::QTY_MAX),
+                });
+            }
         }
 
-        let mut rng = SplitMix64::new(self.seed ^ 0xD1B54A32D192ED03u64);
-        let mats = [CellType::Dirt, CellType::Grass, CellType::Water];
+        // 2. Build Spatial Grid
+        // Heuristic: Cell size roughly equals max diameter, clamped to power of 2 for fast shifting
+        let max_d = max_radius * 2;
+        let cell_size = (max_d.next_power_of_two().max(32)).min(128);
+        let cell_shift = cell_size.trailing_zeros();
+        let grid_dim = (requested_size + cell_size - 1) / cell_size;
+        let cell_count = (grid_dim * grid_dim * grid_dim) as usize;
 
-        for _ in 0..self.sphere_count {
-            let r = rng.range_u32(self.min_radius, self.max_radius) as i32;
-            let cx = rng.range_i32(0, n - 1);
-            let cy = rng.range_i32(0, n - 1);
-            let cz = rng.range_i32(0, n - 1);
-            let ty = mats[(rng.next_u32() as usize) % mats.len()];
-            self.spheres.push(Sphere {
-                cx,
-                cy,
-                cz,
-                r,
-                payload: ca16::pack(ty, 0, ca16::QTY_MAX),
+        let mut counts = vec![0u32; cell_count];
+
+        // Pass 1: Count spheres per cell
+        for sphere in &spheres {
+            iter_sphere_cells(sphere, cell_size, grid_dim, |idx| {
+                if idx < cell_count {
+                    counts[idx] += 1;
+                }
             });
+        }
+
+        // Calculate Offsets (Prefix Sum)
+        let mut offsets = vec![0u32; cell_count];
+        let mut total_indices = 0;
+        for i in 0..cell_count {
+            offsets[i] = total_indices;
+            total_indices += counts[i];
+        }
+
+        // Pass 2: Fill Indices
+        let mut indices = vec![0u32; total_indices as usize];
+        let mut current_fill = offsets.clone(); // Running pointers
+
+        for (s_idx, sphere) in spheres.iter().enumerate() {
+            iter_sphere_cells(sphere, cell_size, grid_dim, |idx| {
+                if idx < cell_count {
+                    let write_pos = current_fill[idx] as usize;
+                    indices[write_pos] = s_idx as u32;
+                    current_fill[idx] += 1;
+                }
+            });
+        }
+
+        Self {
+            requested_size,
+            stone_thickness: stone_thickness.max(1),
+            spheres,
+            grid: SpatialGrid {
+                cell_size,
+                cell_shift,
+                grid_dim,
+                cell_offsets: offsets,
+                cell_counts: counts,
+                cell_indices: indices,
+            },
+        }
+    }
+
+    #[inline(always)]
+    fn get_cell_index(&self, x: u32, y: u32, z: u32) -> Option<usize> {
+        if x >= self.requested_size || y >= self.requested_size || z >= self.requested_size {
+            return None;
+        }
+        let gx = x >> self.grid.cell_shift;
+        let gy = y >> self.grid.cell_shift;
+        let gz = z >> self.grid.cell_shift;
+        let dim = self.grid.grid_dim;
+        Some((gz * dim * dim + gy * dim + gx) as usize)
+    }
+}
+
+/// Helper to iterate over all grid cells a sphere's AABB touches
+#[inline]
+fn iter_sphere_cells<F>(s: &Sphere, cell_size: u32, grid_dim: u32, mut func: F)
+where
+    F: FnMut(usize),
+{
+    let cs = cell_size as i32;
+    // AABB Bounds
+    let min_x = (s.cx - s.r).max(0) as u32 / cell_size;
+    let max_x = (s.cx + s.r).max(0) as u32 / cell_size;
+    let min_y = (s.cy - s.r).max(0) as u32 / cell_size;
+    let max_y = (s.cy + s.r).max(0) as u32 / cell_size;
+    let min_z = (s.cz - s.r).max(0) as u32 / cell_size;
+    let max_z = (s.cz + s.r).max(0) as u32 / cell_size;
+
+    let dim = grid_dim;
+
+    for z in min_z..=max_z.min(dim - 1) {
+        let z_offset = z * dim * dim;
+        for y in min_y..=max_y.min(dim - 1) {
+            let y_offset = y * dim;
+            for x in min_x..=max_x.min(dim - 1) {
+                func((z_offset + y_offset + x) as usize);
+            }
         }
     }
 }
@@ -1136,34 +1194,96 @@ impl DebugWorld {
 impl VoxelSource for DebugWorld {
     #[inline]
     fn voxel(&self, x: u32, y: u32, z: u32) -> Option<u16> {
-        if x >= self.requested_size || y >= self.requested_size || z >= self.requested_size {
+        if y < self.stone_thickness {
+            if x < self.requested_size && z < self.requested_size {
+                return Some(ca16::pack(CellType::Stone, 0, ca16::QTY_MAX));
+            }
             return None;
         }
-        if y < self.stone_thickness {
-            return Some(ca16::pack(CellType::Stone, 0, ca16::QTY_MAX));
-        }
 
-        let (xi, yi, zi) = (x as i32, y as i32, z as i32);
-        let mut hit = None;
-        for s in &self.spheres {
-            let d2 = (xi - s.cx).pow(2) + (yi - s.cy).pow(2) + (zi - s.cz).pow(2);
-            if d2 <= s.r * s.r {
-                hit = Some(s.payload);
+        // Fast spatial lookup
+        if let Some(cell_idx) = self.get_cell_index(x, y, z) {
+            let start = self.grid.cell_offsets[cell_idx] as usize;
+            let count = self.grid.cell_counts[cell_idx] as usize;
+
+            if count == 0 {
+                return None;
+            }
+
+            let (xi, yi, zi) = (x as i32, y as i32, z as i32);
+            let end = start + count;
+
+            // Iterate ONLY spheres in this grid cell
+            for &s_idx in &self.grid.cell_indices[start..end] {
+                let s = &self.spheres[s_idx as usize];
+                // Distance Check
+                let d2 = (xi - s.cx).pow(2) + (yi - s.cy).pow(2) + (zi - s.cz).pow(2);
+                if d2 <= s.r_sq {
+                    return Some(s.payload);
+                }
             }
         }
-        hit
+        None
     }
 
+    /// Massive optimization for SVO building:
+    /// Checks if the requested volume intersects any populated grid cells.
     fn uniform_hint(
         &self,
-        _x0: u32,
+        x0: u32,
         y0: u32,
-        _z0: u32,
+        z0: u32,
         size: u32,
     ) -> Option<Result<Option<u16>, ()>> {
+        // 1. Check Stone Floor
         if y0 + size <= self.stone_thickness {
             return Some(Ok(Some(ca16::pack(CellType::Stone, 0, ca16::QTY_MAX))));
         }
+
+        // If the chunk partially intersects the stone floor, we can't be uniform Air,
+        // but we might be mixed. We let standard logic handle the mixed case above floor.
+        let floor_intersect = y0 < self.stone_thickness;
+
+        // 2. Check Empty Sky via Grid
+        // Determine grid range covered by this chunk
+        let shift = self.grid.cell_shift;
+        let dim = self.grid.grid_dim;
+
+        let min_gx = x0 >> shift;
+        let max_gx = (x0 + size - 1) >> shift;
+        let min_gy = y0 >> shift;
+        let max_gy = (y0 + size - 1) >> shift;
+        let min_gz = z0 >> shift;
+        let max_gz = (z0 + size - 1) >> shift;
+
+        // If out of bounds, it's empty
+        if min_gx >= dim || min_gy >= dim || min_gz >= dim {
+            return Some(Ok(None));
+        }
+
+        let mut has_spheres = false;
+
+        'outer: for gz in min_gz..=max_gz.min(dim - 1) {
+            let z_off = gz * dim * dim;
+            for gy in min_gy..=max_gy.min(dim - 1) {
+                let y_off = gy * dim;
+                for gx in min_gx..=max_gx.min(dim - 1) {
+                    let idx = (z_off + y_off + gx) as usize;
+                    if self.grid.cell_counts[idx] > 0 {
+                        has_spheres = true;
+                        break 'outer;
+                    }
+                }
+            }
+        }
+
+        if !has_spheres && !floor_intersect {
+            // Completely empty air
+            return Some(Ok(None));
+        }
+
+        // If we have spheres, we don't know if they fill the chunk or are mixed,
+        // so we return None (fallback to detailed check).
         None
     }
 }
