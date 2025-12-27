@@ -65,31 +65,28 @@ const HASH_CELL_INV  : f32 = 1.0;
 const WATER_ABSORB  : vec3<f32> = vec3<f32>(0.8, 0.15, 0.04);
 
 // Lower density slightly so we can see further
-const WATER_DENSITY : f32 = 0.8;
+const WATER_DENSITY : f32 = 0.4;
 // ==========================================================
 // UNDERWATER PHYSICS EXTENSION
 // ==========================================================
 
-fn get_water_scatter(rd: vec3<f32>, sun_dir: vec3<f32>, sun_color: vec3<f32>) -> vec3<f32> {
-    // Darker, richer colors for the volume
-    let deep_color    = vec3<f32>(0.0, 0.05, 0.15); // Deep Navy
-    let shallow_color = vec3<f32>(0.0, 0.3, 0.4);   // Teal
+// Simply returns the color of the light scattered by the water volume
+fn get_water_scatter(rd: vec3<f32>, sun_dir: vec3<f32>, sun_col: vec3<f32>) -> vec3<f32> {
+    // Deep/Shallow gradient
+    let deep_color    = vec3<f32>(0.0, 0.05, 0.15);
+    let shallow_color = vec3<f32>(0.0, 0.3, 0.4);
 
-    // Sun interaction
-    let sun_dot = max(dot(rd, sun_dir), 0.0);
-
-    // Tighter highlight (pow 16) and clamped intensity so it doesn't turn white
-    let sun_shaft = pow(sun_dot, 16.0) * 0.8;
-
-    // Gradient based on look direction (looking down = darker)
-    let up_factor = smoothstep(-0.5, 0.5, rd.y); // Remap -0.5..0.5 to 0..1
-
+    // Gradient based on look direction
+    let up_factor = smoothstep(-0.5, 0.5, rd.y);
     var scatter = mix(deep_color, shallow_color, up_factor);
 
-    // Add sun influence, but tinted by the water color (so it doesn't look like white fog)
-    scatter += sun_color * sun_shaft * shallow_color * 2.0;
+    // Sun shaft (in-scattering)
+    // We add this to the scatter color so the water "glows" when looking near the sun
+    let sun_dot = max(dot(rd, sun_dir), 0.0);
+    let sun_shaft = pow(sun_dot, 8.0) * 0.5; // Softer, wider shaft
 
-    return scatter;
+    // Combine
+    return scatter + (sun_col * sun_shaft * shallow_color);
 }
 
 fn hash_u32(x: u32) -> u32 {
@@ -432,29 +429,41 @@ fn trace_and_shade(ray: Ray, seg: vec2<f32>, sky_color: vec3<f32>) -> HitResult 
   res.hit   = false;
   res.heat  = 0.0;
 
+  if (!aabb_segment_hit(seg)) { return res; }
+
   // -- STATE TRACKING --
   var is_underwater = false;
-  var water_start_dist = 0.0;
-
-  // Track the ID of the material we are currently INSIDE
   var current_material_id : u32 = 0xFFFFu;
 
-  if (!aabb_segment_hit(seg)) { return res; }
+  // Check if camera starts underwater
+  // (Simplified check: if very close to start, check the node)
+  // Ideally, pass 'camera_is_underwater' uniform from CPU,
+  // but here we can check the first node if t_min is near 0.
 
   var S : array<StackEntry, STACK_SIZE>;
   var sp = 0;
   S[0] = StackEntry(UWorld.root_index, vec3<f32>(0.0), UWorld.root_size, max(0.0, seg.x), seg.y);
   sp = 1;
 
-  var accum_color    = vec3<f32>(0.0);
-  var transmittance  = vec3<f32>(1.0);
+  var accum_color    = vec3<f32>(0.0); // Surface colors
+  var accum_fog      = vec3<f32>(0.0); // Water glow/fog
+  var transmittance  = vec3<f32>(1.0); // Remaining light throughput
+
   var first_hit_dist = -1.0;
   var depth_counter  = 0u;
+
+  // Pre-calculate sun info for scatter
+  let sun_dir = normalize(ULight.sun_dir.xyz);
+  let sun_col = ULight.sun_col_intensity.xyz;
+  let water_scatter_color = get_water_scatter(ray.rd, sun_dir, sun_col);
 
   loop {
     if (sp <= 0) { break; }
     sp -= 1;
     let e = S[sp];
+
+    // Optimization: If transmittance is zero, stop tracing
+    if (transmittance.x < 0.01 && transmittance.y < 0.01 && transmittance.z < 0.01) { break; }
 
     depth_counter += 1u;
     let n    = Nodes[e.idx];
@@ -468,102 +477,109 @@ fn trace_and_shade(ray: Ray, seg: vec2<f32>, sky_color: vec3<f32>) -> HitResult 
         let t_hit = max(e.tmin, 0.0);
         let cell_id = data & 0xFFFFu;
 
-        // --- 1. HANDLE CAMERA STARTING INSIDE WATER ---
-        if (t_hit < 0.005) {
-            let pal_idx = pal_index_from_cell(cell_id);
-            let alpha   = Palette[pal_idx].w;
-            if (alpha < 0.98) {
-                is_underwater = true;
-                current_material_id = cell_id; // Remember we are inside this
-
-                // Just absorb for the distance we travel in this first block
-                let dist_exit = max(0.0, e.tmax - 0.0);
-                transmittance *= exp(-WATER_ABSORB * dist_exit * WATER_DENSITY);
-            } else {
-                 // Camera inside solid block
-                 if (first_hit_dist < 0.0) { first_hit_dist = 0.0; res.hit = true; }
-            }
-            continue;
+        // --- 1. DETECT IF WE START INSIDE WATER ---
+        if (t_hit <= 0.001 && current_material_id == 0xFFFFu) {
+             let pal_idx = pal_index_from_cell(cell_id);
+             // Assume alpha < 0.98 is water
+             if (Palette[pal_idx].w < 0.98) {
+                 is_underwater = true;
+                 current_material_id = cell_id;
+             }
         }
 
-        // --- 2. CHECK MATERIAL CONTINUITY ---
         let is_same_vol = (cell_id == current_material_id);
 
-        // UPDATE GLOBAL HIT INFO
-        if (first_hit_dist < 0.0 && !is_same_vol) {
-            first_hit_dist = t_hit;
-            res.hit = true;
+        // --- 2. TRAVERSING WATER VOLUME ---
+        // If we are currently "in" water (either started there or entered it),
+        // we must apply fog and absorption for the distance of this node/step.
+        if (is_underwater) {
+             let dist_step = max(0.0, min(e.tmax, res.dist) - t_hit);
+
+             // How much light is absorbed by the water in this step?
+             let absorption = exp(-WATER_ABSORB * dist_step * WATER_DENSITY);
+
+             // Integral for constant density fog:
+             // Light added = ScatterColor * (1.0 - absorption) * current_transmittance
+             let fog_step = water_scatter_color * (vec3<f32>(1.0) - absorption);
+             accum_fog += fog_step * transmittance;
+
+             // Darken the remaining light
+             transmittance *= absorption;
         }
 
-        // --- 3. INTERNAL BOUNDARY (Same Material) ---
-        // If we are passing from water node -> identical water node,
-        // DO NOT REFLECT. Just Absorb and Continue.
-        if (is_same_vol) {
-            let dist = max(0.0, e.tmax - t_hit);
-            // Only absorb if it's transparent (water)
-            let pal_idx = pal_index_from_cell(cell_id);
-            if (Palette[pal_idx].w < 1.0) {
-                 transmittance *= exp(-WATER_ABSORB * dist * WATER_DENSITY);
-            }
-            continue;
-        }
+        // If this is just empty space or continuing same water, skip surface logic
+        if (is_same_vol) { continue; }
 
-        // --- 4. SURFACE HIT (New Material) ---
-        // We hit a boundary! Reset current material.
+        // --- 3. HIT A SURFACE ---
+        if (first_hit_dist < 0.0) { first_hit_dist = t_hit; res.hit = true; }
+
+        // Update current material tracker
         current_material_id = cell_id;
-
         let pal_idx = pal_index_from_cell(cell_id);
         let raw_col = Palette[pal_idx];
         let mat_alpha = raw_col.w;
         let is_transparent = mat_alpha < 1.0;
 
+        // Surface Physics
         let hit_pos = ray.ro + ray.rd * t_hit;
         var norm    = voxel_normal(hit_pos, ray.rd, e.bmin, e.size);
-        let inside_hit = dot(norm, ray.rd) > 0.0;
+        let inside_hit = dot(norm, ray.rd) > 0.0; // Are we hitting the "ceiling" of the water?
         if (inside_hit) { norm = -norm; }
 
-        // REFLECTION & FRESNEL
+        // --- A. REFLECTION (FRESNEL) ---
+        var reflection_color = vec3<f32>(0.0);
         var refl_factor = 0.0;
-        if (is_transparent) {
-            let F0 = 0.02;
-            let NdotV = clamp(dot(norm, -ray.rd), 0.0, 1.0);
-            refl_factor = F0 + (1.0 - F0) * pow(1.0 - NdotV, 5.0);
-            if (inside_hit) {
-                refl_factor = max(refl_factor, smoothstep(0.0, 0.4, 1.0 - NdotV));
-            }
-            let reflect_dir = reflect(ray.rd, norm);
-            let reflect_pos = hit_pos + norm * 0.001;
 
-            // Note: Multiply by current transmittance so reflection
-            // fades if we are deep underwater
-            accum_color += trace_reflection(reflect_pos, reflect_dir) * refl_factor * transmittance;
+        if (is_transparent) {
+             // 1. Calculate Fresnel (Schlick approximation)
+             let F0 = 0.02; // Water F0
+             let NdotV = clamp(dot(norm, -ray.rd), 0.0, 1.0);
+             refl_factor = F0 + (1.0 - F0) * pow(1.0 - NdotV, 5.0);
+
+             // Increase reflection if hitting surface from underwater (Total Internal Reflection hint)
+             if (inside_hit) {
+                 refl_factor = max(refl_factor, smoothstep(0.0, 0.4, 1.0 - NdotV));
+             }
+
+             // 2. Trace Reflection Ray
+             // (Only if we have enough light remaining to make it worth it)
+             if (transmittance.x > 0.01) {
+                 let reflect_dir = reflect(ray.rd, norm);
+                 // Offset slightly to avoid self-intersection
+                 let reflect_pos = hit_pos + norm * 0.001;
+
+                 // Reuse your existing lightweight reflection tracer
+                 reflection_color = trace_reflection(reflect_pos, reflect_dir);
+             }
         }
 
-        // LIGHTING
+        // --- B. LIGHTING ---
         let do_shadows = !is_transparent;
-        let lit_color = calculate_lighting(
+        let surface_light = calculate_lighting(
             hit_pos, norm, ray.rd, cell_id, e.bmin,
             is_transparent, do_shadows
         );
 
-        let effective_transmittance = transmittance * (1.0 - refl_factor);
-        accum_color += lit_color * mat_alpha * effective_transmittance;
+        // --- C. COMPOSITION ---
+        // 1. Add Reflection (scaled by Fresnel)
+        accum_color += reflection_color * refl_factor * transmittance;
 
-        // PREPARE FOR NEXT STEP (Entering the volume)
-        transmittance = effective_transmittance * (1.0 - mat_alpha);
+        // 2. Add Surface Diffuse/Specular (scaled by Alpha and remaining energy)
+        // Note: The energy for refraction is (1.0 - refl_factor)
+        accum_color += surface_light * mat_alpha * transmittance * (1.0 - refl_factor);
 
-        if (is_transparent) {
-             let dist_through = max(0.0, e.tmax - t_hit);
-             transmittance *= exp(-WATER_ABSORB * dist_through * WATER_DENSITY);
-        }
+        // 3. Update Transmittance for the next step (going INTO the water)
+        // We lose light to reflection, and we lose light to opacity
+        transmittance *= (1.0 - mat_alpha) * (1.0 - refl_factor);
 
-        if (transmittance.x < 0.01 && transmittance.y < 0.01 && transmittance.z < 0.01) { break; }
+        // Update State: We are now inside water if we just hit the surface
+        is_underwater = is_transparent;
+
         continue;
     }
 
-    // --- INTERNAL NODE TRAVERSAL ---
+    // --- INTERNAL NODE TRAVERSAL (Standard) ---
     if (is_internal) {
-      // (Standard octree logic - kept same as before)
       let half_size = e.size * 0.5;
       let center    = e.bmin + vec3<f32>(half_size);
       let childMask = (data >> 16u) & 0xFFu;
@@ -593,22 +609,10 @@ fn trace_and_shade(ray: Ray, seg: vec2<f32>, sky_color: vec3<f32>) -> HitResult 
     }
   }
 
-  // Final Composite
-  var final_color = accum_color + (sky_color * transmittance);
+  // --- FINAL COMPOSITION ---
+  // Color = (Solid Surfaces) + (Accumulated Water Fog) + (Sky * Remaining Transmittance)
+  res.color = accum_color + accum_fog + (sky_color * transmittance);
 
-  if (is_underwater) {
-      let view_dist = select(200.0, first_hit_dist, res.hit);
-      let sun_dir = normalize(ULight.sun_dir.xyz);
-      let sun_col = ULight.sun_col_intensity.xyz;
-
-      let scatter_col = get_water_scatter(ray.rd, sun_dir, sun_col);
-
-      // Softer fog curve
-      let fog_factor = 1.0 - exp(-view_dist * WATER_DENSITY * 0.1);
-      final_color = mix(final_color, scatter_col, fog_factor);
-  }
-
-  res.color = final_color;
   if (res.hit) {
       res.dist = first_hit_dist;
       res.heat = f32(depth_counter) / 128.0;
