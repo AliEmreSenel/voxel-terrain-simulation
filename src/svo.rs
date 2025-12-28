@@ -1,14 +1,17 @@
+// svo.rs
 use crate::ca::ca16::{self, CellType};
 use noise::{NoiseFn, Perlin};
 use rayon::join;
+use rustc_hash::FxHashMap;
 use std::cell::RefCell;
+use std::hash::{Hash, Hasher};
 use std::time::Instant;
 
 /* ==================================================================================
 SECTION 1: CORE DATA STRUCTURES (CPU & GPU)
 ================================================================================== */
 
-/// Compact SVO node (CPU). 8 bytes.
+/// Compact SVDAG node (CPU). 8 bytes.
 /// - tag: 1 = Leaf(value), 2 = Internal(child_mask, first_child)
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
@@ -49,7 +52,6 @@ pub struct GpuSvo {
 
 impl From<&Svo> for GpuSvo {
     fn from(s: &Svo) -> Self {
-        // Handle empty world case by creating a dummy AIR leaf
         if s.root.is_none() {
             return Self {
                 nodes: vec![GpuNode {
@@ -94,9 +96,8 @@ pub struct BuildProgress {
 
 impl BuildProgress {
     pub fn new() -> Self {
-        let now = Instant::now();
         Self {
-            start: now,
+            start: Instant::now(),
             nodes: 0,
             leaves: 0,
             internals: 0,
@@ -119,7 +120,7 @@ impl BuildProgress {
     pub fn finish(&self) {
         let bytes = self.nodes as usize * std::mem::size_of::<Node>()
             + self.child_ptrs as usize * std::mem::size_of::<u32>();
-        eprintln!(
+        eprint!(
             "[build] DONE nodes={} (leaf={}, int={}), childs={}, ~{:.2} MB, elapsed {:.2?}",
             self.nodes,
             self.leaves,
@@ -135,13 +136,39 @@ impl BuildProgress {
 SECTION 2: WORKSPACE & THREADING
 ================================================================================== */
 
+/// Hashable key for SVDAG deduplication
+#[derive(Eq, PartialEq, Clone, Debug)]
+pub enum NodeKey {
+    Leaf(u16),
+    Internal(u8, Vec<u32>),
+}
+
+// Custom Hash to ensure we only hash data content, not Vec metadata
+impl Hash for NodeKey {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        match self {
+            NodeKey::Leaf(v) => {
+                0u8.hash(state);
+                v.hash(state);
+            }
+            NodeKey::Internal(mask, children) => {
+                1u8.hash(state);
+                mask.hash(state);
+                children.hash(state);
+            }
+        }
+    }
+}
+
 pub struct SimulationWorkspace {
     // Buffers for Physics/CA
     pub current: Vec<u16>,
     pub next: Vec<u16>,
-    // Reusable buffers for SVO Construction (prevent allocs in tight loops)
+    // Reusable buffers for SVDAG Construction
     pub build_nodes: Vec<Node>,
     pub build_children: Vec<u32>,
+    // Cache for local SVDAG deduplication (Using FxHashMap for speed)
+    pub dedup_cache: FxHashMap<NodeKey, u32>,
 }
 
 impl SimulationWorkspace {
@@ -151,6 +178,7 @@ impl SimulationWorkspace {
             next: Vec::new(),
             build_nodes: Vec::with_capacity(4096),
             build_children: Vec::with_capacity(4096),
+            dedup_cache: FxHashMap::default(),
         }
     }
 
@@ -167,10 +195,48 @@ impl SimulationWorkspace {
     pub fn reset_svo(&mut self) {
         self.build_nodes.clear();
         self.build_children.clear();
+        self.dedup_cache.clear();
     }
 }
 
-// Thread-local workspace to avoid re-allocating Vecs for every small chunk in parallel build.
+/// Helper to insert node components avoiding borrow errors.
+fn insert_dedup_raw(
+    nodes: &mut Vec<Node>,
+    children: &mut Vec<u32>,
+    cache: &mut FxHashMap<NodeKey, u32>,
+    key: NodeKey,
+) -> u32 {
+    if let Some(&idx) = cache.get(&key) {
+        return idx;
+    }
+
+    let idx = nodes.len() as u32;
+
+    match &key {
+        NodeKey::Leaf(val) => {
+            nodes.push(Node {
+                first_child: 0,
+                tag: 1,
+                child_mask: 0,
+                value: *val,
+            });
+        }
+        NodeKey::Internal(mask, child_indices) => {
+            let first_child_ptr = children.len() as u32;
+            children.extend_from_slice(child_indices);
+            nodes.push(Node {
+                first_child: first_child_ptr,
+                tag: 2,
+                child_mask: *mask,
+                value: 0, // Value populated by caller
+            });
+        }
+    }
+
+    cache.insert(key, idx);
+    idx
+}
+
 thread_local! {
     static TL_WORKSPACE: RefCell<SimulationWorkspace> = RefCell::new(SimulationWorkspace::new());
 }
@@ -182,7 +248,6 @@ SECTION 3: VOXEL INTERFACES & UTILS
 pub trait VoxelSource {
     fn voxel(&self, x: u32, y: u32, z: u32) -> Option<u16>;
 
-    /// Hint for optimization: Ok(None)=Empty, Ok(Some)=Uniform, Err=Mixed
     fn uniform_hint(
         &self,
         _x0: u32,
@@ -193,7 +258,6 @@ pub trait VoxelSource {
         None
     }
 
-    /// Fills a Z-curve ordered buffer. Defaults to simple voxel() loop.
     fn fill_morton_buffer(&self, x0: u32, y0: u32, z0: u32, _size: u32, buffer: &mut [u16]) {
         for i in 0..buffer.len() {
             let (x, y, z) = decode_morton_32(i as u32);
@@ -234,18 +298,52 @@ fn spread_bits(v: u32) -> u32 {
 }
 
 /* ==================================================================================
-SECTION 4: PARALLEL SVO BUILDER
+SECTION 4: PARALLEL SVDAG BUILDER
 ================================================================================== */
 
-/// Internal structures for parallel reduce
 #[derive(Default, Clone, Debug)]
 struct Subtree {
     nodes: Vec<Node>,
     children: Vec<u32>,
     root: Option<u32>,
+    dedup_map: FxHashMap<NodeKey, u32>,
     leaves: u64,
     internals: u64,
     empties: u64,
+}
+
+impl Subtree {
+    fn insert_dedup(&mut self, key: NodeKey, explicit_value: Option<u16>) -> u32 {
+        if let Some(&idx) = self.dedup_map.get(&key) {
+            return idx;
+        }
+
+        let idx = self.nodes.len() as u32;
+        match &key {
+            NodeKey::Leaf(val) => {
+                self.nodes.push(Node {
+                    first_child: 0,
+                    tag: 1,
+                    child_mask: 0,
+                    value: *val,
+                });
+                self.leaves += 1;
+            }
+            NodeKey::Internal(mask, child_indices) => {
+                let first_child = self.children.len() as u32;
+                self.children.extend_from_slice(child_indices);
+                self.nodes.push(Node {
+                    first_child,
+                    tag: 2,
+                    child_mask: *mask,
+                    value: explicit_value.unwrap_or(0),
+                });
+                self.internals += 1;
+            }
+        }
+        self.dedup_map.insert(key, idx);
+        idx
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -259,7 +357,7 @@ enum OutPar {
 enum BuildResult {
     Empty { count: u64 },
     Leaf(u16),
-    Node(u32), // Index into workspace.build_nodes
+    Node(u32),
 }
 
 /// Main Entry Point
@@ -284,7 +382,7 @@ pub fn build_svo_par<S: VoxelSource + Sync + 'static>(
     match out {
         OutPar::Empty { empties } => {
             prog.empties += empties;
-            prog.add_empty(); // Root is empty
+            prog.add_empty();
         }
         OutPar::Leaf(v) => {
             svo.nodes.push(Node {
@@ -310,7 +408,7 @@ pub fn build_svo_par<S: VoxelSource + Sync + 'static>(
     }
 
     eprintln!(
-        "SVO(par) built in {:.2?}: nodes={}, childs={}, ~{:.2} MB",
+        "SVDAG(par) built in {:.2?}: nodes={} (unique), childs={}, ~{:.2} MB",
         t0.elapsed(),
         svo.nodes.len(),
         svo.children.len(),
@@ -354,19 +452,31 @@ fn build_rec_parallel<S: VoxelSource + Sync + 'static>(
             let mut ws = cell.borrow_mut();
             ws.reset_svo();
             let mut total_empties = 0;
-            let res = build_iterative_16(src, &mut ws, x0, y0, z0, &mut total_empties);
+            let res = build_iterative_16_dag(src, &mut ws, x0, y0, z0, &mut total_empties);
 
             match res {
                 BuildResult::Empty { count } => OutPar::Empty { empties: count },
                 BuildResult::Leaf(v) => OutPar::Leaf(v),
-                BuildResult::Node(root_idx) => OutPar::Tree(Subtree {
-                    nodes: std::mem::take(&mut ws.build_nodes),
-                    children: std::mem::take(&mut ws.build_children),
-                    root: Some(root_idx),
-                    leaves: 0,
-                    internals: 0,
-                    empties: total_empties,
-                }),
+                BuildResult::Node(root_idx) => {
+                    let mut st = Subtree {
+                        nodes: std::mem::take(&mut ws.build_nodes),
+                        children: std::mem::take(&mut ws.build_children),
+                        root: Some(root_idx),
+                        dedup_map: std::mem::take(&mut ws.dedup_cache),
+                        leaves: 0,
+                        internals: 0,
+                        empties: total_empties,
+                    };
+
+                    for n in &st.nodes {
+                        if n.tag == 1 {
+                            st.leaves += 1;
+                        } else {
+                            st.internals += 1;
+                        }
+                    }
+                    OutPar::Tree(st)
+                }
             }
         });
     }
@@ -408,38 +518,39 @@ fn build_rec_parallel<S: VoxelSource + Sync + 'static>(
         bottom[2].clone(),
         bottom[3].clone(),
     ];
-    merge_subtrees(kids)
+    merge_subtrees_dag(kids)
 }
 
-fn merge_subtrees(kids: [OutPar; 8]) -> OutPar {
+fn merge_subtrees_dag(kids: [OutPar; 8]) -> OutPar {
     let mut mask: u8 = 0;
     let mut all_empty = true;
     let mut all_leaf_same = true;
     let mut first_leaf: Option<u16> = None;
     let mut total_empties = 0;
-    let mut total_nodes_needed = 0;
-    let mut total_children_needed = 0;
+    let mut type_count = [0u8; 8];
 
-    // First pass: Analyze children & calculate sizes
+    // 1. Analyze Children
     for (i, k) in kids.iter().enumerate() {
         match k {
             OutPar::Empty { empties } => total_empties += empties,
             OutPar::Leaf(v) => {
                 all_empty = false;
                 mask |= 1 << i;
+                bump_type(*v, &mut type_count);
                 match first_leaf {
                     None => first_leaf = Some(*v),
                     Some(fv) if fv != *v => all_leaf_same = false,
                     _ => {}
                 }
-                total_nodes_needed += 1;
             }
             OutPar::Tree(t) => {
                 all_empty = false;
                 all_leaf_same = false;
                 mask |= 1 << i;
-                total_nodes_needed += t.nodes.len();
-                total_children_needed += t.children.len();
+                total_empties += t.empties;
+                if let Some(r) = t.root {
+                    bump_type(t.nodes[r as usize].value, &mut type_count);
+                }
             }
         }
     }
@@ -453,83 +564,93 @@ fn merge_subtrees(kids: [OutPar; 8]) -> OutPar {
         return OutPar::Leaf(first_leaf.unwrap());
     }
 
-    // Second pass: Assemble Subtree
+    // 2. Setup Parent Subtree
     let mut st = Subtree::default();
-    st.nodes.reserve(total_nodes_needed + 1);
-    st.children.reserve(total_children_needed + 8);
+    st.nodes.reserve(256);
+    st.children.reserve(256);
+    st.dedup_map.reserve(256);
 
-    let mut parent_child_indices = smallvec::SmallVec::<[u32; 8]>::new();
-    let mut type_count = [0u8; 8];
+    let mut parent_child_indices = Vec::with_capacity(8);
 
+    // 3. Import Children with MEMOIZATION (Fixes 32k^3 explosion)
     for k in kids {
         match k {
-            OutPar::Empty { empties } => st.empties += empties,
+            OutPar::Empty { .. } => {}
             OutPar::Leaf(v) => {
-                bump_type(v, &mut type_count);
-                let node_idx = st.nodes.len() as u32;
-                st.nodes.push(Node {
-                    tag: 1,
-                    child_mask: 0,
-                    first_child: 0,
-                    value: v,
-                });
-                st.leaves += 1;
-                parent_child_indices.push(node_idx);
+                let idx = st.insert_dedup(NodeKey::Leaf(v), None);
+                parent_child_indices.push(idx);
             }
-            OutPar::Tree(mut child_tree) => {
-                if let Some(root_idx) = child_tree.root {
-                    bump_type(child_tree.nodes[root_idx as usize].value, &mut type_count);
-                }
-                let node_offset = st.nodes.len() as u32;
-                let child_offset = st.children.len() as u32;
-
-                // Adjust indices
-                if child_offset > 0 {
-                    for node in &mut child_tree.nodes {
-                        if node.tag == 2 {
-                            node.first_child += child_offset;
-                        }
-                    }
-                }
-                if node_offset > 0 {
-                    for ptr in &mut child_tree.children {
-                        *ptr += node_offset;
-                    }
-                }
-
-                st.nodes.append(&mut child_tree.nodes);
-                st.children.append(&mut child_tree.children);
-                st.leaves += child_tree.leaves;
-                st.internals += child_tree.internals;
-                st.empties += child_tree.empties;
-
-                match child_tree.root {
-                    Some(r) => parent_child_indices.push(r + node_offset),
-                    None => parent_child_indices.push(0),
+            OutPar::Tree(child_tree) => {
+                if let Some(child_root) = child_tree.root {
+                    // Reset memo map for each child tree
+                    let mut memo = FxHashMap::default();
+                    let merged_idx =
+                        import_subtree_dag(&mut st, &child_tree, child_root, &mut memo);
+                    parent_child_indices.push(merged_idx);
+                    st.empties += child_tree.empties;
+                } else {
+                    parent_child_indices.push(0);
                 }
             }
         }
     }
 
-    let first_child_ptr = st.children.len() as u32;
-    st.children.extend(parent_child_indices);
-    let parent_idx = st.nodes.len() as u32;
+    let parent_val = calculate_parent_value(&type_count);
+    let key = NodeKey::Internal(mask, parent_child_indices);
+    let root_idx = st.insert_dedup(key, Some(parent_val));
 
-    st.nodes.push(Node {
-        tag: 2,
-        child_mask: mask,
-        first_child: first_child_ptr,
-        value: calculate_parent_value(&type_count),
-    });
-    st.internals += 1;
-    st.root = Some(parent_idx);
+    st.root = Some(root_idx);
+
+    st.leaves = 0;
+    st.internals = 0;
+    for n in &st.nodes {
+        if n.tag == 1 {
+            st.leaves += 1;
+        } else {
+            st.internals += 1;
+        }
+    }
 
     OutPar::Tree(st)
 }
 
-/// Specialized Iterative Builder for 16x16x16 chunks.
-/// Reduces allocator pressure by using workspace buffers.
-fn build_iterative_16<S: VoxelSource + 'static>(
+/// Recursively imports nodes with memoization.
+fn import_subtree_dag(
+    dst: &mut Subtree,
+    src: &Subtree,
+    node_idx: u32,
+    memo: &mut FxHashMap<u32, u32>,
+) -> u32 {
+    if let Some(&cached) = memo.get(&node_idx) {
+        return cached;
+    }
+
+    let node = &src.nodes[node_idx as usize];
+
+    let result_idx = if node.tag == 1 {
+        dst.insert_dedup(NodeKey::Leaf(node.value), None)
+    } else {
+        let child_count = node.child_mask.count_ones() as usize;
+        let start = node.first_child as usize;
+        let mut new_child_indices = Vec::with_capacity(child_count);
+
+        for i in 0..child_count {
+            let original_child_idx = src.children[start + i];
+            let imported_idx = import_subtree_dag(dst, src, original_child_idx, memo);
+            new_child_indices.push(imported_idx);
+        }
+
+        dst.insert_dedup(
+            NodeKey::Internal(node.child_mask, new_child_indices),
+            Some(node.value),
+        )
+    };
+
+    memo.insert(node_idx, result_idx);
+    result_idx
+}
+
+fn build_iterative_16_dag<S: VoxelSource + 'static>(
     src: &S,
     ws: &mut SimulationWorkspace,
     x0: u32,
@@ -541,19 +662,25 @@ fn build_iterative_16<S: VoxelSource + 'static>(
     const COUNT: usize = (SIZE * SIZE * SIZE) as usize;
 
     ws.ensure_size(SIZE as usize);
-    let buffer = &mut ws.current[0..COUNT];
 
-    // 1. Fill Buffer (utilize optimized path if available)
+    let SimulationWorkspace {
+        ref mut current,
+        ref mut build_nodes,
+        ref mut build_children,
+        ref mut dedup_cache,
+        ..
+    } = ws;
+
+    let buffer = &mut current[0..COUNT];
+
     if let Some(pw) = (src as &dyn std::any::Any).downcast_ref::<PerlinWorld>() {
         pw.fill_buffer_optimized(x0, y0, z0, SIZE, buffer);
     } else {
         src.fill_morton_buffer(x0, y0, z0, SIZE, buffer);
     }
 
-    // 2. Reduce Bottom-Up
     let mut level_indices: Vec<BuildResult> = Vec::with_capacity(512);
 
-    // Pass 1: Leaves (4096) -> Level 1 (512)
     for i in (0..COUNT).step_by(8) {
         let chunk = &buffer[i..i + 8];
         let mut mask: u8 = 0;
@@ -583,33 +710,28 @@ fn build_iterative_16<S: VoxelSource + 'static>(
             continue;
         }
 
-        let first_child_ptr = ws.build_children.len() as u32;
+        let mut children_indices = Vec::with_capacity(8);
         for &val in chunk {
             if val != 0 {
-                let idx = ws.build_nodes.len() as u32;
-                ws.build_nodes.push(Node {
-                    tag: 1,
-                    child_mask: 0,
-                    first_child: 0,
-                    value: val,
-                });
-                ws.build_children.push(idx);
+                let idx =
+                    insert_dedup_raw(build_nodes, build_children, dedup_cache, NodeKey::Leaf(val));
+                children_indices.push(idx);
             } else {
                 *total_empties += 1;
             }
         }
 
-        let parent_idx = ws.build_nodes.len() as u32;
-        ws.build_nodes.push(Node {
-            tag: 2,
-            child_mask: mask,
-            first_child: first_child_ptr,
-            value: calculate_parent_value(&type_count),
-        });
+        let parent_val = calculate_parent_value(&type_count);
+        let parent_idx = insert_dedup_raw(
+            build_nodes,
+            build_children,
+            dedup_cache,
+            NodeKey::Internal(mask, children_indices),
+        );
+        build_nodes[parent_idx as usize].value = parent_val;
         level_indices.push(BuildResult::Node(parent_idx));
     }
 
-    // Pass 2 & 3: Reduce upwards
     let mut current_level = level_indices;
     while current_level.len() > 1 {
         let next_capacity = current_level.len() / 8;
@@ -637,7 +759,7 @@ fn build_iterative_16<S: VoxelSource + 'static>(
                     BuildResult::Node(idx) => {
                         mask |= 1 << j;
                         all_leaf_same = false;
-                        bump_type(ws.build_nodes[*idx as usize].value, &mut type_count);
+                        bump_type(build_nodes[*idx as usize].value, &mut type_count);
                     }
                 }
             }
@@ -653,31 +775,31 @@ fn build_iterative_16<S: VoxelSource + 'static>(
                 continue;
             }
 
-            let first_child_ptr = ws.build_children.len() as u32;
+            let mut children_indices = Vec::with_capacity(8);
             for res in chunk {
                 match res {
                     BuildResult::Empty { count } => *total_empties += count,
                     BuildResult::Leaf(v) => {
-                        let idx = ws.build_nodes.len() as u32;
-                        ws.build_nodes.push(Node {
-                            tag: 1,
-                            child_mask: 0,
-                            first_child: 0,
-                            value: *v,
-                        });
-                        ws.build_children.push(idx);
+                        let idx = insert_dedup_raw(
+                            build_nodes,
+                            build_children,
+                            dedup_cache,
+                            NodeKey::Leaf(*v),
+                        );
+                        children_indices.push(idx);
                     }
-                    BuildResult::Node(idx) => ws.build_children.push(*idx),
+                    BuildResult::Node(idx) => children_indices.push(*idx),
                 }
             }
 
-            let parent_idx = ws.build_nodes.len() as u32;
-            ws.build_nodes.push(Node {
-                tag: 2,
-                child_mask: mask,
-                first_child: first_child_ptr,
-                value: calculate_parent_value(&type_count),
-            });
+            let parent_val = calculate_parent_value(&type_count);
+            let parent_idx = insert_dedup_raw(
+                build_nodes,
+                build_children,
+                dedup_cache,
+                NodeKey::Internal(mask, children_indices),
+            );
+            build_nodes[parent_idx as usize].value = parent_val;
             next_level.push(BuildResult::Node(parent_idx));
         }
         current_level = next_level;
@@ -784,19 +906,21 @@ impl PerlinWorld {
         ((n * 0.5 + 0.75) * h_max).clamp(0.0, s - 1.0)
     }
 
-    /// Optimized: Computes height ONCE per column, fills Z-curve buffer.
+    // Optimization: Use stack array for heights instead of Vec allocation
     pub fn fill_buffer_optimized(&self, x0: u32, y0: u32, z0: u32, size: u32, buffer: &mut [u16]) {
         let s = self.requested_size as f64;
         let terrain_scale = self.terrain_scale / s;
         let water_level = s * 0.2;
 
-        // 1. Precompute Heights
-        let mut heights = vec![0.0f64; (size * size) as usize];
-        for lz in 0..size {
-            for lx in 0..size {
+        // Use a fixed-size array on stack since size is always 16 here
+        let mut heights = [0.0f64; 256];
+
+        // 1. Precompute Heights (SIMD-friendly loop)
+        for lz in 0..16 {
+            let z_base = lz * 16;
+            for lx in 0..16 {
                 let gx = (x0 + lx) as f64;
                 let gz = (z0 + lz) as f64;
-                // Inline height calculation logic to avoid calls
                 let h_max = (self.height_fraction.clamp(0.0, 1.0) * s).max(1.0);
                 let n = fbm2d(
                     &self.h2d,
@@ -807,30 +931,33 @@ impl PerlinWorld {
                     self.height_lacunarity,
                     self.height_persistence,
                 );
-                heights[(lz * size + lx) as usize] = ((n * 0.5 + 0.75) * h_max).clamp(0.0, s - 1.0);
+                heights[(z_base + lx) as usize] = ((n * 0.5 + 0.75) * h_max).clamp(0.0, s - 1.0);
             }
         }
 
         // 2. Fill Buffer
-        for lz in 0..size {
+        for lz in 0..16 {
             let z_idx_part = spread_bits(lz) << 2;
-            for lx in 0..size {
+            for lx in 0..16 {
                 let x_idx_part = spread_bits(lx);
-                let h = heights[(lz * size + lx) as usize];
+                let h = heights[(lz * 16 + lx) as usize];
                 let col_idx_base = z_idx_part | x_idx_part;
 
-                for ly in 0..size {
+                for ly in 0..16 {
                     let gy = (y0 + ly) as f64;
-                    let idx = col_idx_base | (spread_bits(ly) << 1);
-
-                    // Skip empty sky
+                    // Optimization: Check quick reject before calculating Morton index
                     if gy > h + 10.0 && gy > water_level && self.cave_scale <= 0.0 {
+                        // Default is 0, so if buffer was zeroed we can skip write,
+                        // but careful if buffer is reused dirty.
+                        // Assuming ws.ensure_size zeros it or we write 0:
+                        let idx = col_idx_base | (spread_bits(ly) << 1);
                         buffer[idx as usize] = 0;
                         continue;
                     }
 
+                    let idx = col_idx_base | (spread_bits(ly) << 1);
                     let mut solid = gy <= h;
-                    // Cave check
+
                     if solid && self.cave_scale > 0.0 {
                         let n3 = fbm3d(
                             &self.c3d,
@@ -869,15 +996,15 @@ impl PerlinWorld {
 }
 
 impl VoxelSource for PerlinWorld {
-    #[inline(always)]
     fn voxel(&self, x: u32, y: u32, z: u32) -> Option<u16> {
         if !self.in_bounds(x, y, z) {
             return None;
         }
         let yf = y as f64;
         let s = self.requested_size as f64;
-        let max_possible_h = s * self.height_fraction.max(0.0) + (s * 0.1);
-        if yf > max_possible_h {
+
+        // Quick rejection for sky
+        if yf > s * self.height_fraction.max(0.0) + (s * 0.1) {
             return None;
         }
 
@@ -918,6 +1045,8 @@ impl VoxelSource for PerlinWorld {
         }
     }
 
+    /// CRITICAL OPTIMIZATION RESTORED:
+    /// Sampling hint to reject large solid blocks or large air blocks without deep recursion.
     fn uniform_hint(
         &self,
         x0: u32,
@@ -926,6 +1055,8 @@ impl VoxelSource for PerlinWorld {
         size: u32,
     ) -> Option<Result<Option<u16>, ()>> {
         let allow_solid = self.cave_scale == 0.0;
+
+        // 1. Bounds Check
         if x0 >= self.requested_size || z0 >= self.requested_size {
             return Some(Ok(None));
         }
@@ -935,22 +1066,31 @@ impl VoxelSource for PerlinWorld {
         let y_bottom = y0 as f64;
         let y_top = (y0 + size - 1) as f64;
 
-        // Sample grid
-        let grid = if size >= 256 {
-            8
-        } else if size >= 64 {
-            5
-        } else {
-            4
-        };
-        let gx = (grid - 1) as f64;
+        let s = self.requested_size as f64;
+        let max_possible_h = s * self.height_fraction.max(0.0) + (s * 0.1);
+
+        // 2. Fast Sky Rejection
+        if y_bottom > max_possible_h {
+            return Some(Ok(None));
+        }
+
+        // 3. Sampling Grid
+        // We only sample a coarse grid of heights to estimate the min/max height in this chunk.
+        // For chunks <= 32, we don't hint because the overhead of hinting rivals just building it.
+        if size < 32 {
+            return None;
+        }
+
+        let grid_steps = if size >= 256 { 5 } else { 3 }; // 5x5 or 3x3 samples
+        let gx = (grid_steps - 1) as f64;
         let step_x = (x1.saturating_sub(x0).max(1)) as f64 / gx;
         let step_z = (z1.saturating_sub(z0).max(1)) as f64 / gx;
 
         let mut min_h = f64::INFINITY;
         let mut max_h = f64::NEG_INFINITY;
-        for iz in 0..grid {
-            for ix in 0..grid {
+
+        for iz in 0..grid_steps {
+            for ix in 0..grid_steps {
                 let h = self.height_at(
                     (x0 as f64) + (ix as f64) * step_x,
                     (z0 as f64) + (iz as f64) * step_z,
@@ -964,12 +1104,26 @@ impl VoxelSource for PerlinWorld {
             }
         }
 
-        if y_bottom > self.requested_size as f64 * 0.2 && y_bottom > max_h {
-            return Some(Ok(None)); // Above terrain
+        // Pad the height bounds slightly to account for Perlin frequency variance between sample points
+        // (The '10.0' is a heuristic safety margin)
+        if y_bottom > max_h + 10.0 {
+            // Entirely above highest terrain point -> Empty Air (or water)
+            if y_bottom > s * 0.2 {
+                return Some(Ok(None));
+            }
         }
-        if allow_solid && min_h > size as f64 * 0.5 && y_top <= min_h - 4.0 {
-            return Some(Ok(Some(ca16::pack(CellType::Stone, 0, ca16::QTY_MAX))));
+
+        // Entirely below lowest terrain point -> Solid Stone
+        // (Only safe if no caves are generated, OR if we accept caves might be missed in "Solid" hints.
+        // If caves are enabled, we technically can't promise Uniform Solid, only Uniform-ish.
+        // But usually, we only return Solid hint if caves are disabled or we are VERY deep).
+        if allow_solid {
+            if y_top < min_h - 10.0 {
+                return Some(Ok(Some(ca16::pack(CellType::Stone, 0, ca16::QTY_MAX))));
+            }
         }
+
+        // Mixed content
         Some(Err(()))
     }
 }
@@ -1169,7 +1323,6 @@ fn iter_sphere_cells<F>(s: &Sphere, cell_size: u32, grid_dim: u32, mut func: F)
 where
     F: FnMut(usize),
 {
-    let cs = cell_size as i32;
     // AABB Bounds
     let min_x = (s.cx - s.r).max(0) as u32 / cell_size;
     let max_x = (s.cx + s.r).max(0) as u32 / cell_size;
@@ -1226,8 +1379,7 @@ impl VoxelSource for DebugWorld {
         None
     }
 
-    /// Massive optimization for SVO building:
-    /// Checks if the requested volume intersects any populated grid cells.
+    /// Optimized hint using the spatial grid to reject empty chunks quickly
     fn uniform_hint(
         &self,
         x0: u32,
@@ -1240,12 +1392,9 @@ impl VoxelSource for DebugWorld {
             return Some(Ok(Some(ca16::pack(CellType::Stone, 0, ca16::QTY_MAX))));
         }
 
-        // If the chunk partially intersects the stone floor, we can't be uniform Air,
-        // but we might be mixed. We let standard logic handle the mixed case above floor.
         let floor_intersect = y0 < self.stone_thickness;
 
         // 2. Check Empty Sky via Grid
-        // Determine grid range covered by this chunk
         let shift = self.grid.cell_shift;
         let dim = self.grid.grid_dim;
 
@@ -1282,8 +1431,6 @@ impl VoxelSource for DebugWorld {
             return Some(Ok(None));
         }
 
-        // If we have spheres, we don't know if they fill the chunk or are mixed,
-        // so we return None (fallback to detailed check).
         None
     }
 }
