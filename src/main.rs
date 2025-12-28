@@ -1111,7 +1111,7 @@ fn main() {
                         let _ = tx_cmd.send(SimCommand::Stop);
                         elwt.exit();
                     }
-                    WindowEvent::Resized(size) => renderer.resize(size.width, size.height),
+                    //                    WindowEvent::Resized(size) => renderer.resize(size.width, size.height),
                     WindowEvent::RedrawRequested => {
                         // Check for simulation updates
                         let mut latest_svo = None;
