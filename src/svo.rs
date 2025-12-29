@@ -674,7 +674,7 @@ fn build_iterative_16_dag<S: VoxelSource + 'static>(
     let buffer = &mut current[0..COUNT];
 
     if let Some(pw) = (src as &dyn std::any::Any).downcast_ref::<PerlinWorld>() {
-        pw.fill_buffer_optimized(x0, y0, z0, SIZE, buffer);
+        pw.fill_buffer_optimized(x0, y0, z0, buffer);
     } else {
         src.fill_morton_buffer(x0, y0, z0, SIZE, buffer);
     }
@@ -907,7 +907,7 @@ impl PerlinWorld {
     }
 
     // Optimization: Use stack array for heights instead of Vec allocation
-    pub fn fill_buffer_optimized(&self, x0: u32, y0: u32, z0: u32, size: u32, buffer: &mut [u16]) {
+    pub fn fill_buffer_optimized(&self, x0: u32, y0: u32, z0: u32, buffer: &mut [u16]) {
         let s = self.requested_size as f64;
         let terrain_scale = self.terrain_scale / s;
         let water_level = s * 0.2;
@@ -1187,108 +1187,126 @@ fn fbm3d(
 // --- Debug World ---
 
 #[derive(Clone, Copy, Debug)]
-struct Sphere {
+struct Blob {
     cx: i32,
     cy: i32,
     cz: i32,
-    r: i32,
-    r_sq: i32, // Pre-calculated squared radius
+    r: f64,
+    // Optimization: Radius squared limits
+    max_r_sq: i32, // If dist_sq > this, definitely outside
+    min_r_sq: i32, // If dist_sq < this, definitely inside (skip noise)
+    max_r_int: i32, // Integer radius for fast AABB checks
+    // Random offset into the noise field so every blob looks unique
+    noise_offset: [f64; 3], 
     payload: u16,
 }
 
-/// Acceleration structure for spatial queries
 struct SpatialGrid {
-    cell_size: u32,
     cell_shift: u32,
     grid_dim: u32,
-    // Compressed Row Storage for sphere indices
-    // cell_index = (z >> shift) * dim*dim + (y >> shift) * dim + (x >> shift)
-    cell_offsets: Vec<u32>, // Start index in 'cell_indices'
-    cell_counts: Vec<u32>,  // Number of spheres in this cell
-    cell_indices: Vec<u32>, // Flat array of sphere indices
+    cell_offsets: Vec<u32>,
+    cell_counts: Vec<u32>,
+    cell_indices: Vec<u32>,
 }
 
 pub struct DebugWorld {
     pub requested_size: u32,
     pub stone_thickness: u32,
-    spheres: Vec<Sphere>,
+    blobs: Vec<Blob>,
     grid: SpatialGrid,
+    // Persistent noise instance for shape distortion
+    shape_noise: Perlin, 
 }
+
+// --- DebugWorld Implementation ---
 
 impl DebugWorld {
     pub fn new(
         requested_size: u32,
         seed: u32,
         stone_thickness: u32,
-        sphere_count: u32,
+        blob_count: u32,
         min_radius: u32,
         max_radius: u32,
     ) -> Self {
-        // 1. Setup Perlin RNG
-        // We use the same struct as PerlinWorld.
-        // To function as an RNG, we treat the noise field as a lookup table.
-        let rng_noise = Perlin::new(seed);
+        // 1. Setup RNGs
+        // rng_placement: Used as a PRNG to pick random coordinates/sizes
+        let rng_placement = Perlin::new(seed);
+        // shape_noise: Used at runtime to distort the blobs
+        let shape_noise = Perlin::new(seed.wrapping_add(12345)); 
         
-        let mats = [CellType::Dirt, CellType::Grass, CellType::Water];
+        let mats = [CellType::Dirt, CellType::Grass, CellType::Water, CellType::Stone];
         let n = requested_size as i32;
 
+        // Constants for blob shape
+        let distortion_factor = 0.4; // Max distortion (+/- 40%)
+        let min_factor = 1.0 - distortion_factor;
+        let max_factor = 1.0 + distortion_factor;
+
         // Helper to map noise [-1, 1] to integer range [min, max]
-        // We step 'idx' by a large non-integer prime to avoid Perlin smoothness/coherence.
         let get_random = |idx: usize, offset: f64, min: i32, max: i32| -> i32 {
             let x = (idx as f64) * 17.37 + offset; 
-            let y = (idx as f64) * 0.123; // 2nd dimension just to vary the sample
-            
+            let y = (idx as f64) * 0.123;
             // Perlin returns roughly -1.0 to 1.0
-            let val = rng_noise.get([x, y]);
-            
+            let val = rng_placement.get([x, y]);
             // Normalize to 0.0 - 1.0
             let norm = (val + 1.0) * 0.5;
-            
-            // Map to range
             let range = (max - min) as f64;
             let result = (min as f64) + (norm * range);
-            
-            // Clamp to ensure floating point oddities don't push us out
             result.round().clamp(min as f64, max as f64) as i32
         };
 
-        // 2. Generate Spheres
-        let mut spheres = Vec::with_capacity(sphere_count as usize);
+        // 2. Generate Blobs
+        let mut blobs = Vec::with_capacity(blob_count as usize);
+
         if n > 0 {
-            for i in 0..(sphere_count as usize) {
-                // Use different offsets (0.0, 100.0, etc) to get uncorrelated values for different properties
-                let r = get_random(i, 0.0, min_radius as i32, max_radius as i32);
+            for i in 0..(blob_count as usize) {
+                let r = get_random(i, 0.0, min_radius as i32, max_radius as i32) as f64;
                 let cx = get_random(i, 100.0, 0, n - 1);
                 let cy = get_random(i, 200.0, 0, n - 1);
                 let cz = get_random(i, 300.0, 0, n - 1);
                 
+                // Random noise offset
+                let nx = get_random(i, 500.0, -10000, 10000) as f64;
+                let ny = get_random(i, 600.0, -10000, 10000) as f64;
+                let nz = get_random(i, 700.0, -10000, 10000) as f64;
+
                 let mat_idx = get_random(i, 400.0, 0, (mats.len() - 1) as i32);
                 let ty = mats[mat_idx as usize];
 
-                spheres.push(Sphere {
+                // Pre-calculate radii for optimization
+                let max_r = (r * max_factor).ceil();
+                let min_r = (r * min_factor).floor();
+
+                blobs.push(Blob {
                     cx,
                     cy,
                     cz,
                     r,
-                    r_sq: r * r,
+                    max_r_sq: (max_r * max_r) as i32,
+                    min_r_sq: (min_r * min_r) as i32,
+                    max_r_int: max_r as i32 + 1, // +1 for safety margin
+                    noise_offset: [nx, ny, nz],
                     payload: ca16::pack(ty, 0, ca16::QTY_MAX),
                 });
             }
         }
 
-        // 2. Build Spatial Grid
-        // Heuristic: Cell size roughly equals max diameter, clamped to power of 2 for fast shifting
-        let max_d = max_radius * 2;
-        let cell_size = (max_d.next_power_of_two().max(32)).min(128);
+        // 3. Build Spatial Grid
+        // Determine grid cell size based on largest possible blob
+        // We look at the largest radius requested * distortion
+        let largest_possible = (max_radius as f64 * max_factor * 2.0).ceil() as u32;
+        let cell_size = (largest_possible.next_power_of_two().max(32)).min(128);
+        
         let cell_shift = cell_size.trailing_zeros();
         let grid_dim = (requested_size + cell_size - 1) / cell_size;
         let cell_count = (grid_dim * grid_dim * grid_dim) as usize;
 
         let mut counts = vec![0u32; cell_count];
 
-        // Pass 1: Count spheres per cell
-        for sphere in &spheres {
-            iter_sphere_cells(sphere, cell_size, grid_dim, |idx| {
+        // Pass 1: Count
+        for blob in &blobs {
+            iter_blob_cells(blob, cell_size, grid_dim, |idx| {
                 if idx < cell_count {
                     counts[idx] += 1;
                 }
@@ -1305,13 +1323,13 @@ impl DebugWorld {
 
         // Pass 2: Fill Indices
         let mut indices = vec![0u32; total_indices as usize];
-        let mut current_fill = offsets.clone();
+        let mut current_fill = offsets.clone(); // running pointers
 
-        for (s_idx, sphere) in spheres.iter().enumerate() {
-            iter_sphere_cells(sphere, cell_size, grid_dim, |idx| {
+        for (b_idx, blob) in blobs.iter().enumerate() {
+            iter_blob_cells(blob, cell_size, grid_dim, |idx| {
                 if idx < cell_count {
                     let write_pos = current_fill[idx] as usize;
-                    indices[write_pos] = s_idx as u32;
+                    indices[write_pos] = b_idx as u32;
                     current_fill[idx] += 1;
                 }
             });
@@ -1320,15 +1338,15 @@ impl DebugWorld {
         Self {
             requested_size,
             stone_thickness: stone_thickness.max(1),
-            spheres,
+            blobs,
             grid: SpatialGrid {
-                cell_size,
                 cell_shift,
                 grid_dim,
                 cell_offsets: offsets,
                 cell_counts: counts,
                 cell_indices: indices,
             },
+            shape_noise,
         }
     }
 
@@ -1345,32 +1363,7 @@ impl DebugWorld {
     }
 }
 
-// Helpers
-#[inline]
-fn iter_sphere_cells<F>(s: &Sphere, cell_size: u32, grid_dim: u32, mut func: F)
-where
-    F: FnMut(usize),
-{
-    // AABB Bounds
-    let min_x = (s.cx - s.r).max(0) as u32 / cell_size;
-    let max_x = (s.cx + s.r).max(0) as u32 / cell_size;
-    let min_y = (s.cy - s.r).max(0) as u32 / cell_size;
-    let max_y = (s.cy + s.r).max(0) as u32 / cell_size;
-    let min_z = (s.cz - s.r).max(0) as u32 / cell_size;
-    let max_z = (s.cz + s.r).max(0) as u32 / cell_size;
-
-    let dim = grid_dim;
-
-    for z in min_z..=max_z.min(dim - 1) {
-        let z_offset = z * dim * dim;
-        for y in min_y..=max_y.min(dim - 1) {
-            let y_offset = y * dim;
-            for x in min_x..=max_x.min(dim - 1) {
-                func((z_offset + y_offset + x) as usize);
-            }
-        }
-    }
-}
+// --- VoxelSource Trait Implementation ---
 
 impl VoxelSource for DebugWorld {
     #[inline]
@@ -1394,13 +1387,55 @@ impl VoxelSource for DebugWorld {
             let (xi, yi, zi) = (x as i32, y as i32, z as i32);
             let end = start + count;
 
-            // Iterate ONLY spheres in this grid cell
-            for &s_idx in &self.grid.cell_indices[start..end] {
-                let s = &self.spheres[s_idx as usize];
-                // Distance Check
-                let d2 = (xi - s.cx).pow(2) + (yi - s.cy).pow(2) + (zi - s.cz).pow(2);
-                if d2 <= s.r_sq {
-                    return Some(s.payload);
+            // Constants for noise calculation
+            let noise_scale = 0.08; 
+            let noise_amp = 0.4; 
+
+            // Iterate ONLY blobs in this grid cell
+            for &b_idx in &self.grid.cell_indices[start..end] {
+                let b = &self.blobs[b_idx as usize];
+
+                // OPTIMIZATION 1: Integer AABB Check
+                // Checks if we are roughly near the blob before doing distance math
+                if xi < b.cx - b.max_r_int || xi > b.cx + b.max_r_int ||
+                   yi < b.cy - b.max_r_int || yi > b.cy + b.max_r_int ||
+                   zi < b.cz - b.max_r_int || zi > b.cz + b.max_r_int {
+                    continue;
+                }
+
+                let dx = xi - b.cx;
+                let dy = yi - b.cy;
+                let dz = zi - b.cz;
+                let dist_sq = dx*dx + dy*dy + dz*dz;
+
+                // OPTIMIZATION 2: Outer Rejection
+                // If we are outside the maximum possible distorted radius, skip
+                if dist_sq > b.max_r_sq {
+                    continue;
+                }
+
+                // OPTIMIZATION 3: Inner Core Acceptance
+                // If we are deep inside the blob (radius * 0.6), we are definitely solid.
+                // This skips the expensive sqrt and noise call for 90% of the blob's volume.
+                if dist_sq <= b.min_r_sq {
+                    return Some(b.payload);
+                }
+
+                // --- Expensive "Crust" Check ---
+                // We are in the boundary layer where noise determines the surface.
+                let dist = (dist_sq as f64).sqrt();
+
+                // Sample noise relative to blob offset
+                let nx = (xi as f64 + b.noise_offset[0]) * noise_scale;
+                let ny = (yi as f64 + b.noise_offset[1]) * noise_scale;
+                let nz = (zi as f64 + b.noise_offset[2]) * noise_scale;
+
+                let noise_val = self.shape_noise.get([nx, ny, nz]); // -1.0 to 1.0
+                
+                let effective_radius = b.r + (b.r * noise_amp * noise_val);
+
+                if dist <= effective_radius {
+                    return Some(b.payload);
                 }
             }
         }
@@ -1438,7 +1473,7 @@ impl VoxelSource for DebugWorld {
             return Some(Ok(None));
         }
 
-        let mut has_spheres = false;
+        let mut has_blobs = false;
 
         'outer: for gz in min_gz..=max_gz.min(dim - 1) {
             let z_off = gz * dim * dim;
@@ -1447,14 +1482,14 @@ impl VoxelSource for DebugWorld {
                 for gx in min_gx..=max_gx.min(dim - 1) {
                     let idx = (z_off + y_off + gx) as usize;
                     if self.grid.cell_counts[idx] > 0 {
-                        has_spheres = true;
+                        has_blobs = true;
                         break 'outer;
                     }
                 }
             }
         }
 
-        if !has_spheres && !floor_intersect {
+        if !has_blobs && !floor_intersect {
             // Completely empty air
             return Some(Ok(None));
         }
@@ -1463,3 +1498,32 @@ impl VoxelSource for DebugWorld {
     }
 }
 
+// --- Helpers ---
+
+#[inline]
+fn iter_blob_cells<F>(b: &Blob, cell_size: u32, grid_dim: u32, mut func: F)
+where
+    F: FnMut(usize),
+{
+    // AABB Bounds using the integer max radius
+    let r = b.max_r_int;
+    
+    let min_x = (b.cx - r).max(0) as u32 / cell_size;
+    let max_x = (b.cx + r).max(0) as u32 / cell_size;
+    let min_y = (b.cy - r).max(0) as u32 / cell_size;
+    let max_y = (b.cy + r).max(0) as u32 / cell_size;
+    let min_z = (b.cz - r).max(0) as u32 / cell_size;
+    let max_z = (b.cz + r).max(0) as u32 / cell_size;
+
+    let dim = grid_dim;
+
+    for z in min_z..=max_z.min(dim - 1) {
+        let z_offset = z * dim * dim;
+        for y in min_y..=max_y.min(dim - 1) {
+            let y_offset = y * dim;
+            for x in min_x..=max_x.min(dim - 1) {
+                func((z_offset + y_offset + x) as usize);
+            }
+        }
+    }
+}
