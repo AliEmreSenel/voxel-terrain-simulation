@@ -624,11 +624,12 @@ fn trace_shadow(ro: vec3<f32>, rd: vec3<f32>, max_dist: f32) -> f32 {
 // ==========================================================
 
 fn make_primary_ray(uv: vec2<f32>) -> Ray {
-  let ndc       = vec4<f32>(uv * 2.0 - 1.0, 1.0, 1.0);
+  let ndc        = vec4<f32>(uv * 2.0 - 1.0, 1.0, 1.0);
   let world_far = UCam.inv_view_proj * ndc;
   let p_far     = world_far.xyz / world_far.w;
+  let rd        = normalize(p_far);
   let ro        = UCam.cam_pos;
-  let rd        = normalize(p_far - ro);
+
   let inv       = 1.0 / rd;
   let mask      = (select(0u, 1u, rd.x < 0.0) | select(0u, 2u, rd.y < 0.0) | select(0u, 4u, rd.z < 0.0));
   return Ray(ro, rd, inv, mask);

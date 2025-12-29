@@ -859,8 +859,13 @@ fn upload_cam(
         pitch.cos() * yaw.cos(),
     )
     .normalize();
-    let view = Mat4::look_at_rh(pos, pos + dir, Vec3::Y);
+
+    // FIX: Render from (0,0,0) to maintain floating point precision.
+    // The shader will apply the actual 'pos' translation separately.
+    let view = Mat4::look_at_rh(Vec3::ZERO, dir, Vec3::Y);
+
     let proj = Mat4::perspective_rh_gl(60f32.to_radians(), aspect, 1.0, 40000.0);
+
     queue.write_buffer(
         buf,
         0,
