@@ -370,190 +370,181 @@ fn trace_reflection(ro: vec3<f32>, rd: vec3<f32>) -> vec3<f32> {
 // Primary Ray
 // ----------------------------------------------------------
 fn trace_and_shade(ray: Ray, seg: vec2<f32>, sky_color: vec3<f32>) -> HitResult {
-  var res : HitResult;
-  res.color = sky_color;
-  res.dist  = 1e6;
-  res.hit   = false;
-  res.heat  = 0.0;
+    var res: HitResult;
+    res.color = sky_color;
+    res.dist  = 1e6;
+    res.hit   = false;
+    res.heat  = 0.0;
 
-  if (!aabb_segment_hit(seg)) { return res; }
+    if (!aabb_segment_hit(seg)) { return res; }
 
-  var is_underwater = false;
-  var current_material_id : u32 = 0xFFFFFFFFu;
+    // --- Setup Context ---
+    var S: array<StackEntry, STACK_SIZE>;
+    var sp = 1;
+    S[0] = StackEntry(UWorld.root_index, vec3<f32>(0.0), UWorld.root_size, max(0.0, seg.x), seg.y);
 
-  var S : array<StackEntry, STACK_SIZE>;
-  var sp = 0;
-  S[0] = StackEntry(UWorld.root_index, vec3<f32>(0.0), UWorld.root_size, max(0.0, seg.x), seg.y);
-  sp = 1;
+    var accum_color   = vec3<f32>(0.0);
+    var accum_fog     = vec3<f32>(0.0);
+    var transmittance = vec3<f32>(1.0);
 
-  var accum_color    = vec3<f32>(0.0);
-  var accum_fog      = vec3<f32>(0.0);
-  var transmittance  = vec3<f32>(1.0);
+    var current_mat_id  = 0xFFFFu;
+    var is_underwater   = false;
+    var first_hit_dist  = -1.0;
+    var depth_counter   = 0u;
 
-  var first_hit_dist = -1.0;
-  var depth_counter  = 0u;
+    // Precompute Lighting/Env Constants
+    let sun_dir = normalize(ULight.sun_dir.xyz);
+    let water_scatter = get_water_scatter(ray.rd, sun_dir, ULight.sun_col_intensity.xyz);
+    let WATER_PAL_IDX = 4u; // Configuration dependent
 
-  let sun_dir = normalize(ULight.sun_dir.xyz);
-  let water_scatter_color = get_water_scatter(ray.rd, sun_dir, ULight.sun_col_intensity.xyz);
+    loop {
+        if (sp <= 0) { break; }
+        sp -= 1;
+        let e = S[sp];
 
-  // Define the Palette Index for Water (assuming 4u based on your logic)
-  let WATER_PAL_IDX = 4u;
+        // Optimization: Early exit if light energy is depleted
+        if (transmittance.x < 0.01 && transmittance.y < 0.01 && transmittance.z < 0.01) { break; }
 
-  loop {
-    if (sp <= 0) { break; }
-    sp -= 1;
-    let e = S[sp];
+        depth_counter += 1u;
+        let n    = Nodes[e.idx];
+        let data = n.data;
+        let is_leaf     = (data & 0x01000000u) != 0u;
+        let is_internal = (data & 0x02000000u) != 0u;
+        let lod_leaf    = is_internal && lod_should_stop(e.size, e.tmin);
 
-    // Optimization: Stop if transmittance is negligible
-    if (transmittance.x < 0.01 && transmittance.y < 0.01 && transmittance.z < 0.01) { break; }
+        if (is_leaf || lod_leaf) {
+            let t_entry = max(e.tmin, 0.0);
+            let t_exit  = min(e.tmax, res.dist); // Don't march past existing opaque hits
+            let dist    = max(0.0, t_exit - t_entry);
 
-    depth_counter += 1u;
-    let n    = Nodes[e.idx];
-    let data = n.data;
+            let cell_id  = data & 0xFFFFu;
+            let pal_idx  = pal_index_from_cell(cell_id);
+            let is_water = (pal_idx == WATER_PAL_IDX);
 
-    let is_leaf      = (data & 0x01000000u) != 0u;
-    let is_internal  = (data & 0x02000000u) != 0u;
-    let lod_leaf     = is_internal && lod_should_stop(e.size, e.tmin);
+            // --- 1. Camera Initialization ---
+            // If camera starts inside a block (t ~ 0), adopt its material immediately
+            if (t_entry < 0.001 && current_mat_id == 0xFFFFu) {
+                if (is_water) {
+                    current_mat_id = pal_idx;
+                    is_underwater  = true;
+                }
+            }
 
-    if (is_leaf || lod_leaf) {
-        let t_hit = max(e.tmin, 0.0);
-        let cell_id = data & 0xFFFFu;
-        let new_pal_idx = pal_index_from_cell(cell_id);
+            // --- 2. Check for Interface ---
+            // Are we transitioning materials (Air->Water, Water->Air) or continuing in same volume?
+            let is_same_vol = (pal_idx == current_mat_id);
 
-        // --- Initial Setup: Camera starting inside a block ---
-        if (t_hit <= 0.001 && current_material_id == 0xFFFFFFFFu) {
-             if (new_pal_idx == WATER_PAL_IDX) {
-                 is_underwater = true;
-                 current_material_id = cell_id;
-             }
+            if (is_same_vol) {
+                // We are strictly moving through the same medium.
+                // Skip surface logic, just accumulate fog if applicable.
+                if (is_underwater) {
+                    let absorption = exp(-WATER_ABSORB * dist * WATER_DENSITY);
+                    accum_fog += water_scatter * (vec3<f32>(1.0) - absorption) * transmittance;
+                    transmittance *= absorption;
+                }
+                continue;
+            }
+
+            // --- 3. Surface Hit Logic ---
+            // We hit a boundary between materials.
+            res.hit = true;
+            if (first_hit_dist < 0.0) { first_hit_dist = t_entry; }
+
+            let raw_col = Palette[pal_idx];
+            let mat_alpha = raw_col.w;
+            let is_transparent = mat_alpha < 1.0;
+
+            let hit_pos = ray.ro + ray.rd * t_entry;
+            var norm    = voxel_normal(hit_pos, ray.rd, e.bmin, e.size);
+
+            // Fix normal direction if we are inside hitting outwards
+            let inside_hit = dot(norm, ray.rd) > 0.0;
+            if (inside_hit) { norm = -norm; }
+
+            // Calculate Edge/Lighting Factors
+            let local_pos   = (hit_pos - e.bmin) / e.size;
+            let dist_center = abs(local_pos - 0.5) * 2.0;
+            let edge_val    = max(dist_center.x, max(dist_center.y, dist_center.z));
+
+            var reflection_col = vec3<f32>(0.0);
+            var refl_factor    = 0.0;
+
+            if (is_transparent) {
+                let F0 = 0.02;
+                let NdotV = clamp(dot(norm, -ray.rd), 0.0, 1.0);
+                refl_factor = F0 + (1.0 - F0) * pow(1.0 - NdotV, 5.0);
+                if (inside_hit) { refl_factor = max(refl_factor, smoothstep(0.0, 0.4, 1.0 - NdotV)); }
+
+                // Secondary Reflection Ray
+                if (transmittance.x > 0.01) {
+                    let reflect_dir = reflect(ray.rd, norm);
+                    let reflect_pos = hit_pos + norm * 0.001;
+                    reflection_col = trace_reflection(reflect_pos, reflect_dir);
+                }
+            }
+
+            let do_shadows = !is_transparent;
+            let surface_light = calculate_lighting(hit_pos, norm, ray.rd, cell_id, edge_val, is_transparent, do_shadows);
+
+            accum_color += reflection_col * refl_factor * transmittance;
+            accum_color += surface_light * mat_alpha * transmittance * (1.0 - refl_factor);
+
+            // Attenuate energy passing through the surface
+            transmittance *= (1.0 - mat_alpha) * (1.0 - refl_factor);
+
+            // --- 4. Post-Surface State Update ---
+            // We have crossed the interface. Update the current medium.
+            current_mat_id = pal_idx;
+            is_underwater  = is_water;
+
+            // If we are now inside water (just entered), accumulate fog for the rest of this voxel
+            if (is_underwater) {
+                let absorption = exp(-WATER_ABSORB * dist * WATER_DENSITY);
+                accum_fog += water_scatter * (vec3<f32>(1.0) - absorption) * transmittance;
+                transmittance *= absorption;
+            }
+
+            continue;
         }
 
-        // --- Volumetric Fog Accumulation (Standard) ---
-        // This handles cases where we were ALREADY underwater entering this node.
-        if (is_underwater) {
-             let dist_step = max(0.0, min(e.tmax, res.dist) - t_hit);
-             let absorption = exp(-WATER_ABSORB * dist_step * WATER_DENSITY);
-             let fog_step = water_scatter_color * (vec3<f32>(1.0) - absorption);
+        // --- Internal Node Traversal (Standard Octree) ---
+        if (is_internal) {
+            let half_size = e.size * 0.5;
+            let center    = e.bmin + vec3<f32>(half_size);
+            let childMask = (data >> 16u) & 0xFFu;
+            let tc = (center - ray.ro) * ray.inv_rd;
 
-             accum_fog += fog_step * transmittance;
-             transmittance *= absorption;
+            for (var i = 7; i >= 0; i--) {
+                let logical_idx = u32(i);
+                let oct_idx     = logical_idx ^ ray.mask;
+
+                if ((childMask & (1u << oct_idx)) == 0u) { continue; }
+
+                var t0c = e.tmin; var t1c = e.tmax;
+                if ((logical_idx & 1u) == 0u) { t1c = min(t1c, tc.x); } else { t0c = max(t0c, tc.x); }
+                if ((logical_idx & 2u) == 0u) { t1c = min(t1c, tc.y); } else { t0c = max(t0c, tc.y); }
+                if ((logical_idx & 4u) == 0u) { t1c = min(t1c, tc.z); } else { t0c = max(t0c, tc.z); }
+
+                if (t1c >= t0c && t1c >= 0.0) {
+                    let cmin = e.bmin + vec3<f32>(
+                        select(0.0, half_size, (oct_idx & 1u) != 0u),
+                        select(0.0, half_size, (oct_idx & 2u) != 0u),
+                        select(0.0, half_size, (oct_idx & 4u) != 0u)
+                    );
+                    let child_ptr_offset = countOneBits(childMask & ((1u << oct_idx) - 1u));
+                    S[sp] = StackEntry(Child[n.first_child + child_ptr_offset], cmin, half_size, t0c, t1c);
+                    sp += 1;
+                }
+            }
         }
-
-        // --- Volume Boundary Check ---
-        var is_same_vol = false;
-        if (current_material_id != 0xFFFFFFFFu) {
-             let pid_curr = pal_index_from_cell(current_material_id);
-             is_same_vol = (pid_curr == new_pal_idx);
-        }
-
-        // If we are strictly inside the same volume (e.g., Water -> Water),
-        // skip surface lighting and continue to the next voxel.
-        if (is_same_vol) { continue; }
-
-        // --- Surface Hit Logic ---
-
-        if (first_hit_dist < 0.0) { first_hit_dist = t_hit; res.hit = true; }
-
-        current_material_id = cell_id;
-
-        let raw_col = Palette[new_pal_idx];
-        let mat_alpha = raw_col.w;
-        let is_transparent = mat_alpha < 1.0;
-
-        // Save previous state to detect transition
-        let was_underwater = is_underwater;
-
-        // Update underwater state based on NEW material
-        is_underwater = (new_pal_idx == WATER_PAL_IDX);
-
-        // --- [FIX] Transition Fog Accumulation ---
-        // If we just entered water (Air -> Water), the standard fog block at the top
-        // was skipped because is_underwater was false. We must accumulate the fog
-        // for THIS voxel now, otherwise this segment is missing from the volume.
-        if (!was_underwater && is_underwater) {
-             let dist_step = max(0.0, min(e.tmax, res.dist) - t_hit);
-             let absorption = exp(-WATER_ABSORB * dist_step * WATER_DENSITY);
-             let fog_step = water_scatter_color * (vec3<f32>(1.0) - absorption);
-
-             accum_fog += fog_step * transmittance;
-             transmittance *= absorption;
-        }
-
-        let hit_pos = ray.ro + ray.rd * t_hit;
-        var norm    = voxel_normal(hit_pos, ray.rd, e.bmin, e.size);
-        let inside_hit = dot(norm, ray.rd) > 0.0;
-        if (inside_hit) { norm = -norm; }
-
-        let local_pos = (hit_pos - e.bmin) / e.size;
-        let dist_center = abs(local_pos - 0.5) * 2.0;
-        let edge_val = max(dist_center.x, max(dist_center.y, dist_center.z));
-
-        var reflection_color = vec3<f32>(0.0);
-        var refl_factor = 0.0;
-
-        if (is_transparent) {
-             let F0 = 0.02;
-             let NdotV = clamp(dot(norm, -ray.rd), 0.0, 1.0);
-             refl_factor = F0 + (1.0 - F0) * pow(1.0 - NdotV, 5.0);
-             if (inside_hit) { refl_factor = max(refl_factor, smoothstep(0.0, 0.4, 1.0 - NdotV)); }
-
-             if (transmittance.x > 0.01) {
-                 let reflect_dir = reflect(ray.rd, norm);
-                 let reflect_pos = hit_pos + norm * 0.001;
-                 reflection_color = trace_reflection(reflect_pos, reflect_dir);
-             }
-        }
-
-        let do_shadows = !is_transparent;
-        let surface_light = calculate_lighting(hit_pos, norm, ray.rd, cell_id, edge_val, is_transparent, do_shadows);
-
-        // Accumulate surface response
-        accum_color += reflection_color * refl_factor * transmittance;
-        accum_color += surface_light * mat_alpha * transmittance * (1.0 - refl_factor);
-
-        // Attenuate the ray energy for the next voxel
-        transmittance *= (1.0 - mat_alpha) * (1.0 - refl_factor);
-
-        continue;
     }
 
-    // --- Internal Node Traversal (Octree) ---
-    if (is_internal) {
-      let half_size = e.size * 0.5;
-      let center    = e.bmin + vec3<f32>(half_size);
-      let childMask = (data >> 16u) & 0xFFu;
-      let tc = (center - ray.ro) * ray.inv_rd;
-
-      for (var i = 7; i >= 0; i--) {
-        let logical_idx = u32(i);
-        let oct_idx     = logical_idx ^ ray.mask;
-        if ((childMask & (1u << oct_idx)) == 0u) { continue; }
-
-        var t0c = e.tmin; var t1c = e.tmax;
-        if ((logical_idx & 1u) == 0u) { t1c = min(t1c, tc.x); } else { t0c = max(t0c, tc.x); }
-        if ((logical_idx & 2u) == 0u) { t1c = min(t1c, tc.y); } else { t0c = max(t0c, tc.y); }
-        if ((logical_idx & 4u) == 0u) { t1c = min(t1c, tc.z); } else { t0c = max(t0c, tc.z); }
-
-        if (t1c >= t0c && t1c >= 0.0) {
-          let cmin = e.bmin + vec3<f32>(
-              select(0.0, half_size, (oct_idx & 1u) != 0u),
-              select(0.0, half_size, (oct_idx & 2u) != 0u),
-              select(0.0, half_size, (oct_idx & 4u) != 0u)
-          );
-          let child_ptr_offset = countOneBits(childMask & ((1u << oct_idx) - 1u));
-          S[sp] = StackEntry(Child[n.first_child + child_ptr_offset], cmin, half_size, t0c, t1c);
-          sp += 1;
-        }
-      }
+    res.color = accum_color + accum_fog + (sky_color * transmittance);
+    if (res.hit) {
+        res.dist = first_hit_dist;
+        res.heat = f32(depth_counter) / 128.0;
     }
-  }
-
-  res.color = accum_color + accum_fog + (sky_color * transmittance);
-  if (res.hit) {
-      res.dist = first_hit_dist;
-      res.heat = f32(depth_counter) / 128.0;
-  }
-  return res;
+    return res;
 }
 
 // ----------------------------------------------------------
