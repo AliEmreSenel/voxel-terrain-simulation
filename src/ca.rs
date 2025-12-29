@@ -714,6 +714,24 @@ impl<'a> NeighborView<'a> {
             .filter(|&&v| ca16::ty_raw(v) == ty_id)
             .count()
     }
+
+    /// Count how many neighbors are on the SAME HEIGHT (adjacent horizontally)
+    #[inline(always)]
+    pub fn count_same_height(&self, ty_id: u16) -> usize {
+        // Based on iteration order: k=0..9 (Below), k=9..17 (Same), k=17..26 (Above)
+        // Note: Ranges in Rust [a..b] are exclusive at the end, so 9..17 covers indices 9 through 16.
+        self.neighbors[9..17].iter()
+            .filter(|&&v| ca16::ty_raw(v) == ty_id)
+            .count()
+    }
+    
+    /// Count neighbors of a specific type AND state (subtype)
+    #[inline(always)]
+    pub fn count_state(&self, ty_id: u16, state: u16) -> usize {
+        self.neighbors.iter()
+            .filter(|&&v| ca16::ty_raw(v) == ty_id && ca16::subtype(v) == state)
+            .count()
+    }
 }
 
 #[macro_export]
@@ -770,32 +788,93 @@ define_automata! {
     }
 
     // lifetime must be normalized to 511 = 2^9 max
-    // the default subtype is: 0 for all blocks
+    // the default subtype is: sampled for all blocks
 
     // stages of life are counted in multiples: 
     // 100 (change), 200 (spread), 300 (upgrade if surrounded), 400 (upgrade if surrounded), 500 (fall to decay)
     // something should possibly happen at each stage
 
-    
-    // FIX: Add (age, neighbors) here so the macro binds them correctly
     rules(age, neighbors) {
-        
-        // --- VEGET LOGIC ---
-        // Veget 0-7
-        // 0 -> Decaying (up: Land Grass | Sea Grass, down: Dirt)
-        // 1 -> Land Grass (up: Shrub, down: Decaying)
-        // 2 -> Sea Grass (down: Decaying)
-        // 3 -> Shrub (up: Log, down: Decaying)
-        // 4 -> Log (up: Decaying, down: Decaying)
-        // 5 -> Leaf (up: Decaying, down: Grass)
 
+        // =================================================================
+        // 1. BIOSPHERE (Life Cycle)
+        // =================================================================
+        
+        // RECOVERY: Old Soil exposed to Air eventually sprouts life
+        DIRT(0) -> VEGET(0) if age > 300 && neighbors.count_above(AIR) > 0;
+
+        // AGGRESSIVE ADAPTATION:
+        // Grass touching water becomes Sand (Beach) immediately.
+        VEGET(1) -> DIRT(2) if age > 20 && neighbors.count_same_height(WATER) > 0;
+
+        // GROWTH: Decaying -> Land Grass (Air above)
+        VEGET(0) -> VEGET(1) if age > 50 && neighbors.count_type(VEGET) > 0 && neighbors.count_above(AIR) > 0;
+        
+        // GROWTH: Decaying -> Sea Grass (Water above)
+        VEGET(0) -> VEGET(2) if age > 50 && neighbors.count_type(VEGET) > 0 && neighbors.count_above(WATER) > 0;
+
+        // SPREAD: Shrub formation
+        VEGET(1) -> VEGET(3) if age > 200 && neighbors.count_type(VEGET) < 4;
+
+        // MAINTENANCE (Immortality for healthy plants):
+        VEGET(1) -> VEGET(1) if age > 400; // Land
+        VEGET(2) -> VEGET(2) if age > 400 && neighbors.count_above(WATER) > 0; // Sea
+        VEGET(3) -> VEGET(3) if age > 400; // Shrub
+        VEGET(4) -> VEGET(4) if age > 400; // Log
+        VEGET(5) -> VEGET(5) if age > 400; // Leaf
+
+        // DECAY:
         VEGET(_) -> VEGET(0) if age > 500;
+        VEGET(0) -> DIRT(0)  if age > 100; // Dead plants become soil
 
-        VEGET(0) -> VEGET(1) if age > 100 && (neighbors.count_type(VEGET) > 0 && neighbors.count_above(AIR) > 0);
-        VEGET(0) -> VEGET(2) if age > 100 && (neighbors.count_type(VEGET) > 0 && neighbors.count_above(WATER) > 0);
-        VEGET(0) -> DIRT(0) if age > 100 && (neighbors.count_above(STONE) > 0 || neighbors.count_above(DIRT) > 0 || neighbors.count_above(DIRT) > 0);
 
-        VEGET(1) -> VEGET(3) if age > 200 && (neighbors.count_type(VEGET) < 4); // encourage shrubs not surrounded by grass
+        // =================================================================
+        // 2. GEOLOGY (The Rock Loop)
+        // =================================================================
+
+        // WEATHERING: Stone erodes if exposed
+        STONE(_) -> DIRT(0) if age > 400 && (neighbors.count_above(AIR) > 0 || neighbors.count_type(WATER) > 0);
+
+        // LITHIFICATION: Mud becomes Stone ONLY if deeply buried (covered by Stone/Dirt)
+        DIRT(1) -> STONE(0) if age > 300 && (neighbors.count_above(STONE) > 0 || neighbors.count_above(DIRT) > 0);
+
+
+        // =================================================================
+        // 3. CHAOTIC SEDIMENT (The Fix for Uniformity)
+        // =================================================================
         
+        // Instead of "All Sand becomes Gravel", we use majority rules.
+        // This creates "patches" or "blobs" of different materials.
+
+        // 1. GRAVEL CLUMPING:
+        //    Sand turns to Gravel ONLY if it sees existing Gravel neighbors (Spreading infection).
+        DIRT(2) -> DIRT(3) if age > 100 && neighbors.count_state(DIRT, 3) > 2;
+
+        // 2. SAND DEFENSE:
+        //    Gravel turns back to Sand if it is surrounded by Sand (Resistance).
+        DIRT(3) -> DIRT(2) if age > 100 && neighbors.count_state(DIRT, 2) > 4;
+
+        // 3. SPONTANEOUS GRAVEL (The Catalyst):
+        //    Rarely, Sand underwater naturally degrades to Gravel to start new clusters.
+        //    (Requires high age to prevent flickering)
+        DIRT(2) -> DIRT(3) if age > 450 && neighbors.count_above(WATER) > 0;
+
+        // 4. MUD FORMATION (Swamps/Stagnation):
+        //    Soil becomes Mud if covered by Water.
+        DIRT(0) -> DIRT(1) if age > 50 && neighbors.count_above(WATER) > 0;
+
+        // 5. MUD CLEANING:
+        //    Mud exposed to "Flowing" water (neighbors that are water) might wash away to Sand.
+        //    This keeps the shallow areas sandy and deep areas muddy.
+        DIRT(1) -> DIRT(2) if age > 200 && neighbors.count_type(WATER) > 4;
+
+        // 6. BEACH FORMATION:
+        //    Soil touching Water becomes Sand.
+        DIRT(0) -> DIRT(2) if age > 50 && neighbors.count_same_height(WATER) > 0;
+
+        // 7. DRYING:
+        //    Wet sediments (Mud/Gravel) exposed to Air dry back to Soil.
+        DIRT(1) -> DIRT(0) if age > 100 && neighbors.count_above(AIR) > 0;
+        DIRT(3) -> DIRT(2) if age > 100 && neighbors.count_above(AIR) > 0;
     }
 }

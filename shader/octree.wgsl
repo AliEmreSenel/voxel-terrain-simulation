@@ -163,11 +163,27 @@ fn get_cell_albedo(cell: u32) -> vec3<f32> {
   let st  = ca_subtype(cell);
   let idx = pal_index_from_cell(cell);
   
-  // Get base color from Palette (Stone, Dirt, Water, Grass-Base)
+  // Get base color from Palette
+  // Index mapping: 0=Air, 1=Stone, 2=Dirt, 3=Veget, 4=Water
   var col = Palette[idx].xyz; 
 
+  // --- DIRT SPECIAL HANDLING (Type 2) ---
+  if (ty == 2u) {
+      if (st == 1u) {
+          // Mud: Wet, dark, sticky brown
+          col = vec3<f32>(0.25, 0.18, 0.13);
+      } else if (st == 2u) {
+          // Sand: Pale beige/yellow
+          col = vec3<f32>(0.82, 0.78, 0.55);
+      } else if (st == 3u) {
+          // Gravel: Greyish with a hint of blue/stone
+          col = vec3<f32>(0.45, 0.45, 0.48);
+      }
+      // st == 0 (Soil) uses the default Palette[2] color
+  }
+
   // --- VEGETATION SPECIAL HANDLING (Type 3) ---
-  if (ty == 3u) {
+  else if (ty == 3u) {
       if (st == 0u) {      
           // Decaying: Brownish/Dead grass
           col = vec3<f32>(0.55, 0.45, 0.25);

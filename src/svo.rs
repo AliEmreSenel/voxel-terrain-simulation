@@ -975,12 +975,13 @@ impl PerlinWorld {
                     }
 
                     if solid {
+                        let age = self.get_age((x0 + lx) as f64, gy, (z0 + lz) as f64);
                         if h <= gy + 1.0 {
-                            buffer[idx as usize] = ca16::pack(CellType::Veget, 0, 255);
+                            buffer[idx as usize] = ca16::pack(CellType::Veget, 0, age);
                         } else if gy >= h - 4.0 {
-                            buffer[idx as usize] = ca16::pack(CellType::Dirt, 0, 255);
+                            buffer[idx as usize] = ca16::pack(CellType::Dirt, 0, age);
                         } else {
-                            buffer[idx as usize] = ca16::pack(CellType::Stone, 0, 255);
+                            buffer[idx as usize] = ca16::pack(CellType::Stone, 0, age);
                         }
                     } else {
                         buffer[idx as usize] = if gy <= water_level {
@@ -992,6 +993,21 @@ impl PerlinWorld {
                 }
             }
         }
+    }
+
+    /// Calculates a random afe (0-500) based on 3D position using Perlin noise.
+    #[inline]
+    fn get_age(&self, x: f64, y: f64, z: f64) -> u16 {
+        let freq = 0.8; // Frequency
+        // Offset coordinates to sample different noise than the caves
+        let nx = x * freq + 5200.0;
+        let ny = y * freq + 1900.0;
+        let nz = z * freq + 3100.0;
+
+        let n = self.c3d.get([nx, ny, nz]); // -1.0 to 1.0
+        let norm = (n + 1.0) * 0.5;         // 0.0 to 1.0
+
+        (norm * 200.0).clamp(0.0, 100.0) as u16
     }
 }
 
@@ -1028,13 +1044,13 @@ impl VoxelSource for PerlinWorld {
         }
 
         if solid {
-            let qty = ca16::QTY_MAX;
+            let age = self.get_age(x as f64, yf, z as f64);
             if h <= yf + 1.0 {
-                Some(ca16::pack(CellType::Veget, 0, qty))
+                Some(ca16::pack(CellType::Veget, 0, age))
             } else if yf >= h - 4.0 {
-                Some(ca16::pack(CellType::Dirt, 0, qty))
+                Some(ca16::pack(CellType::Dirt, 0, age))
             } else {
-                Some(ca16::pack(CellType::Stone, 0, qty))
+                Some(ca16::pack(CellType::Stone, 0, age))
             }
         } else {
             if yf <= s * 0.2 {
