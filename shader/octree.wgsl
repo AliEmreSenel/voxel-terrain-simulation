@@ -290,11 +290,8 @@ fn calculate_lighting(
   let j = hash01_from_u32(hash3_u32(g_voxel)) - 0.5;
   albedo = clamp(albedo * (1.0 + 0.02 * j), vec3<f32>(0.0), vec3<f32>(1.0));
 
-  // --- NEW: EDGE DARKENING ---
-  // If we are close to the edge of the voxel, darken slightly.
-  // This visually separates blocks when they have identical normals.
-  let edge_strength = smoothstep(0.85, 1.0, edge_dist);
-  albedo *= (1.0 - edge_strength * 0.2);
+  // REMOVED: Edge Darkening Logic
+  // The previous code multiplied albedo based on edge_dist here.
 
   let L     = normalize(ULight.sun_dir.xyz);
   let NdotL = max(dot(nrm, L), 0.0);
@@ -395,12 +392,12 @@ struct StackEntry {
 };
 
 struct HitInfo {
-  hit      : bool,
-  t        : f32,
-  box_min  : vec3<f32>,
+  hit       : bool,
+  t         : f32,
+  box_min   : vec3<f32>,
   box_size : f32,
-  cell     : u32,
-  depth    : u32,
+  cell      : u32,
+  depth     : u32,
 };
 
 fn trace_reflection(ro: vec3<f32>, rd: vec3<f32>) -> vec3<f32> {
@@ -584,7 +581,7 @@ fn trace_and_shade(ray: Ray, seg: vec2<f32>, sky_color: vec3<f32>) -> HitResult 
         }
 
         let do_shadows = !is_transparent;
-        // Pass edge_val to lighting
+        // Pass edge_val to lighting (now unused for darkening)
         let surface_light = calculate_lighting(
             hit_pos, norm, ray.rd, cell_id, edge_val,
             is_transparent, do_shadows
