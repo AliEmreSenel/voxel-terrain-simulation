@@ -208,16 +208,19 @@ fn calculate_lighting(
   let pal_idx = pal_index_from_cell(cell_data);
   var albedo  = Palette[pal_idx].xyz;
 
-  // Cheap noise for texture variation
-  let g = vec3<u32>(u32(abs(pos.x)), u32(abs(pos.y)), u32(abs(pos.z)));
-  let j = hash01_from_u32(hash3_u32(g)) - 0.5;
+  // --- SEED 1: VOXEL ID (Stable per block) ---
+  // We use this for Albedo variation so the "texture" doesn't shimmer.
+  // We push slightly into the block (-nrm * 0.1) to get the integer coord of the voxel itself.
+  let p_voxel = floor(pos - nrm * 0.1);
+  let g_voxel = vec3<u32>(bitcast<vec3<i32>>(p_voxel));
+
+  // Apply cheap noise to texture using voxel ID
+  let j = hash01_from_u32(hash3_u32(g_voxel)) - 0.5;
   albedo = clamp(albedo * (1.0 + 0.02 * j), vec3<f32>(0.0), vec3<f32>(1.0));
 
-  // --- NEW: EDGE DARKENING ---
-  // If we are close to the edge of the voxel, darken slightly.
-  // This visually separates blocks when they have identical normals.
+  // Edge Darkening
   let edge_strength = smoothstep(0.85, 1.0, edge_dist);
-  albedo *= (1.0 - edge_strength * 0.2); // 20% dark outlines
+  albedo *= (1.0 - edge_strength * 0.2);
 
   let L     = normalize(ULight.sun_dir.xyz);
   let NdotL = max(dot(nrm, L), 0.0);
@@ -237,9 +240,15 @@ fn calculate_lighting(
       let AO_RADIUS = 0.75;
       let basis = get_tangent_basis(nrm);
 
-      // Random rotation
-      let seed_rot = hash3_u32(g);
-      let rand_ang = hash01_from_u32(seed_rot) * 6.28;
+      // --- SEED 2: PIXEL POSITION (Varies per pixel) ---
+      // We hash the exact floating point position (bitcast to u32).
+      // This gives every pixel on the face a unique random rotation, fixing the "single shadow" look.
+      // We mix in the normal to ensure corners don't have identical seeds.
+      let p_bits = bitcast<vec3<u32>>(pos);
+      let n_bits = bitcast<vec3<u32>>(nrm);
+      let seed_ao = hash3_u32(p_bits ^ n_bits);
+
+      let rand_ang = hash01_from_u32(seed_ao) * 6.28;
       let cos_r = cos(rand_ang);
       let sin_r = sin(rand_ang);
       let rot_mat = mat2x2<f32>(cos_r, -sin_r, sin_r, cos_r);
@@ -250,7 +259,8 @@ fn calculate_lighting(
           let local_dir = vec3<f32>(rot_xy, s.z);
           let world_dir = basis * local_dir;
 
-          if (trace_shadow(pos + nrm * 0.05, world_dir, AO_RADIUS) < 0.5) {
+          // Keep the 0.1 offset to prevent acne at large coordinates
+          if (trace_shadow(pos + nrm * 0.1, world_dir, AO_RADIUS) < 0.5) {
               occlusion += 1.0;
           }
       }
@@ -261,11 +271,8 @@ fn calculate_lighting(
   let sun_intensity = ULight.sun_col_intensity.w;
   let day_factor    = smoothstep(0.0, 0.4, sun_intensity);
 
-  // Night Palette
   let night_sky = vec3<f32>(0.05, 0.08, 0.15) * 0.4;
   let night_gnd = vec3<f32>(0.02, 0.02, 0.025) * 0.4;
-
-  // Day Palette
   let day_sky = vec3<f32>(0.4, 0.5, 0.7) * 0.8;
   let day_gnd = vec3<f32>(0.2, 0.18, 0.15) * 0.8;
 
@@ -275,9 +282,7 @@ fn calculate_lighting(
   let hemi_mix = nrm.y * 0.5 + 0.5;
   var ambient_light = mix(amb_gnd, amb_sky, hemi_mix);
 
-  // --- NEW: HEIGHT GRADIENT ---
-  // Darken lower elevations slightly to fake atmospheric density/global occlusion
-  // Assume world height ~64 is "ground".
+  // Height Gradient
   let height_factor = smoothstep(-20.0, 100.0, pos.y);
   ambient_light *= (0.8 + 0.2 * height_factor);
 
@@ -293,7 +298,8 @@ fn calculate_lighting(
   // --- SHADOW ---
   var shadowVal = 1.0;
   if (do_shadows && NdotL > 0.0) {
-      shadowVal = trace_shadow(pos + nrm * 1e-3, L, 500.0);
+      // Use 0.05 bias for sun shadows (less sensitive than AO self-intersection)
+      shadowVal = trace_shadow(pos + nrm * 0.05, L, 500.0);
   }
 
   let sun_rgb = ULight.sun_col_intensity.xyz * sun_intensity;
