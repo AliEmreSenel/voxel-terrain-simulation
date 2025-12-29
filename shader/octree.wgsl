@@ -134,6 +134,62 @@ fn apply_post(col_in: vec3<f32>, dist: f32, uv: vec2<f32>, use_fog: bool) -> vec
   return outc;
 }
 
+// --- HSV Helpers for Subtype Darkening ---
+fn rgb_to_hsv(c: vec3<f32>) -> vec3<f32> {
+  let K = vec4<f32>(0.0, -1.0/3.0, 2.0/3.0, -1.0);
+  let p = select(vec4<f32>(c.bg, K.wz), vec4<f32>(c.gb, K.xy), c.b < c.g);
+  let q = select(vec4<f32>(p.xyw, c.r), vec4<f32>(c.r, p.yzx), p.x < c.r);
+
+  let d = q.x - min(q.w, q.y);
+  let e = 1e-10;
+  let h = abs(q.z + (q.w - q.y) / (6.0 * d + e));
+  let s = d / (q.x + e);
+  let v = q.x;
+  return vec3<f32>(h, s, v);
+}
+
+fn hsv_to_rgb(hsv: vec3<f32>) -> vec3<f32> {
+  let h = hsv.x;
+  let s = hsv.y;
+  let v = hsv.z;
+
+  let K = vec4<f32>(1.0, 2.0/3.0, 1.0/3.0, 3.0);
+  let p = abs(fract(vec3<f32>(h) + K.yzw) * 6.0 - vec3<f32>(K.w));
+  return v * mix(vec3<f32>(K.x), clamp(p - vec3<f32>(K.x), vec3<f32>(0.0), vec3<f32>(1.0)), s);
+}
+
+fn get_cell_albedo(cell: u32) -> vec3<f32> {
+  let ty  = ca_type(cell);
+  let st  = ca_subtype(cell);
+  let idx = pal_index_from_cell(cell);
+  
+  // Get base color from Palette (Stone, Dirt, Water, Grass-Base)
+  var col = Palette[idx].xyz; 
+
+  // --- VEGETATION SPECIAL HANDLING (Type 3) ---
+  if (ty == 3u) {
+      if (st == 0u) {      
+          // Decaying: Brownish/Dead grass
+          col = vec3<f32>(0.55, 0.45, 0.25);
+      } else if (st == 2u) { 
+          // Sea Grass: Teal/Aqua
+          col = vec3<f32>(0.0, 0.6, 0.55);
+      } else if (st == 3u) { 
+          // Shrub: Darker version of base grass
+          col = col * 0.6; 
+      } else if (st == 4u) { 
+          // Log: Wood Brown
+          col = vec3<f32>(0.36, 0.25, 0.15);
+      } else if (st == 5u) { 
+          // Leaf: Vibrant/Bright Green
+          col = vec3<f32>(0.2, 0.75, 0.15);
+      }
+      // st == 1 (Land Grass) uses the default Palette[3] color
+  }
+
+  return col;
+}
+
 // ==========================================================
 // RAY & INTERSECTION
 // ==========================================================
@@ -205,8 +261,8 @@ fn calculate_lighting(
   do_shadows: bool
 ) -> vec3<f32> {
 
-  let pal_idx = pal_index_from_cell(cell_data);
-  var albedo  = Palette[pal_idx].xyz;
+  // 1. GET COLOR BASED ON TYPE & SUBTYPE
+  var albedo = get_cell_albedo(cell_data);
 
   // --- SEED 1: VOXEL ID (Stable per block) ---
   // We use this for Albedo variation so the "texture" doesn't shimmer.
@@ -218,7 +274,9 @@ fn calculate_lighting(
   let j = hash01_from_u32(hash3_u32(g_voxel)) - 0.5;
   albedo = clamp(albedo * (1.0 + 0.02 * j), vec3<f32>(0.0), vec3<f32>(1.0));
 
-  // Edge Darkening
+  // --- NEW: EDGE DARKENING ---
+  // If we are close to the edge of the voxel, darken slightly.
+  // This visually separates blocks when they have identical normals.
   let edge_strength = smoothstep(0.85, 1.0, edge_dist);
   albedo *= (1.0 - edge_strength * 0.2);
 
@@ -357,13 +415,13 @@ fn trace_reflection(ro: vec3<f32>, rd: vec3<f32>) -> vec3<f32> {
             let hit_pos = ro + rd * t_hit;
             let norm    = voxel_normal(hit_pos, rd, e.bmin, e.size);
             let cell    = n.data & 0xFFFFu;
-            let pal_idx = pal_index_from_cell(cell);
-            let albedo  = Palette[pal_idx].xyz;
+            
+            // FIX: Just use the helper. Do NOT apply extra darkening logic here.
+            let albedo = get_cell_albedo(cell);
 
             let L     = normalize(ULight.sun_dir.xyz);
             let NdotL = max(dot(norm, L), 0.0);
             let sun    = ULight.sun_col_intensity.xyz * ULight.sun_col_intensity.w;
-
             let ambient = vec3<f32>(0.1) * max(ULight.sun_col_intensity.w, 0.1);
 
             color = albedo * (ambient + sun * NdotL);

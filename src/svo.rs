@@ -817,7 +817,7 @@ fn bump_type(v: u16, type_count: &mut [u8; 8]) {
 #[inline(always)]
 fn calculate_parent_value(type_count: &[u8; 8]) -> u16 {
     if type_count[3] > 0 {
-        return ca16::pack(CellType::Grass, 0, ca16::QTY_MAX);
+        return ca16::pack(CellType::Veget, 0, ca16::QTY_MAX);
     }
     let mut best_t: u16 = 0;
     let mut best_c: u8 = 0;
@@ -830,7 +830,7 @@ fn calculate_parent_value(type_count: &[u8; 8]) -> u16 {
     let parent_cty = match best_t {
         1 => CellType::Stone,
         2 => CellType::Dirt,
-        3 => CellType::Grass,
+        3 => CellType::Veget,
         4 => CellType::Water,
         _ => CellType::Air,
     };
@@ -976,7 +976,7 @@ impl PerlinWorld {
 
                     if solid {
                         if h <= gy + 1.0 {
-                            buffer[idx as usize] = ca16::pack(CellType::Grass, 0, 255);
+                            buffer[idx as usize] = ca16::pack(CellType::Veget, 0, 255);
                         } else if gy >= h - 4.0 {
                             buffer[idx as usize] = ca16::pack(CellType::Dirt, 0, 255);
                         } else {
@@ -1030,7 +1030,7 @@ impl VoxelSource for PerlinWorld {
         if solid {
             let qty = ca16::QTY_MAX;
             if h <= yf + 1.0 {
-                Some(ca16::pack(CellType::Grass, 0, qty))
+                Some(ca16::pack(CellType::Veget, 0, qty))
             } else if yf >= h - 4.0 {
                 Some(ca16::pack(CellType::Dirt, 0, qty))
             } else {
@@ -1235,7 +1235,7 @@ impl DebugWorld {
         // shape_noise: Used at runtime to distort the blobs
         let shape_noise = Perlin::new(seed.wrapping_add(12345)); 
         
-        let mats = [CellType::Dirt, CellType::Grass, CellType::Water, CellType::Stone];
+        let mats = [CellType::Dirt, CellType::Veget, CellType::Water, CellType::Stone];
         let n = requested_size as i32;
 
         // Constants for blob shape

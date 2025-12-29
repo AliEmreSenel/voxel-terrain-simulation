@@ -25,7 +25,7 @@ pub mod ca16 {
         Air = 0,
         Stone = 1,
         Dirt = 2,
-        Grass = 3,
+        Veget = 3,
         Water = 4,
     }
 
@@ -40,17 +40,6 @@ pub mod ca16 {
     }
 
     #[inline(always)]
-    pub fn ty(v: u16) -> CellType {
-        match v >> TYPE_SHIFT {
-            1 => CellType::Stone,
-            2 => CellType::Dirt,
-            3 => CellType::Grass,
-            4 => CellType::Water,
-            _ => CellType::Air,
-        }
-    }
-
-    #[inline(always)]
     pub fn subtype(v: u16) -> u16 {
         (v >> SUBTYPE_SHIFT) & SUBTYPE_MASK
     }
@@ -61,18 +50,16 @@ pub mod ca16 {
     }
 
     #[inline(always)]
-    pub fn with_qty(v: u16, qty: u16) -> u16 {
-        (v & !QTY_MASK) | (qty.min(QTY_MAX) & QTY_MASK)
-    }
-
-    #[inline(always)]
-    pub fn with_subtype(v: u16, subtype: u16) -> u16 {
-        (v & !(SUBTYPE_MASK << SUBTYPE_SHIFT)) | ((subtype & SUBTYPE_MASK) << SUBTYPE_SHIFT)
-    }
-
-    #[inline(always)]
     pub fn is_air(v: u16) -> bool {
         (v >> TYPE_SHIFT) == 0
+    }
+
+    /// Helper for the macro to pack using raw u16 type IDs
+    #[inline(always)]
+    pub fn pack_raw(ty: u16, subtype: u16, qty: u16) -> u16 {
+        ((ty & TYPE_MASK) << TYPE_SHIFT) | 
+        ((subtype & SUBTYPE_MASK) << SUBTYPE_SHIFT) | 
+        (qty & QTY_MASK)
     }
 }
 
@@ -154,169 +141,148 @@ impl Svo {
     }
 
     pub fn step_terrain_with_stats(&self, workspace: &mut SimulationWorkspace) -> (Svo, StepStats) {
-            let n = self.padded_size;
-            if n == 0 { return (self.clone(), StepStats::default()); }
+        let n = self.padded_size;
+        if n == 0 { return (self.clone(), StepStats::default()); }
 
-            // 1-3) Preparation & Reconstruction (Same as before)
-            workspace.ensure_size(n as usize);
-            let cur = &mut workspace.current;
-            let mut min_b = IVec3::splat(n as i32);
-            let mut max_b = IVec3::splat(-1);
-            let mut has_content = false;
+        // 1-3) Preparation & Reconstruction
+        workspace.ensure_size(n as usize);
+        let cur = &mut workspace.current;
+        let mut min_b = IVec3::splat(n as i32);
+        let mut max_b = IVec3::splat(-1);
+        let mut has_content = false;
 
-            if let Some(root) = self.root {
-                self.walk_leaves(root, 0, 0, 0, n, &mut |x0, y0, z0, sz, v| {
-                    if ca16::is_air(v) { return; }
-                    has_content = true;
-                    min_b.x = min_b.x.min(x0 as i32); min_b.y = min_b.y.min(y0 as i32); min_b.z = min_b.z.min(z0 as i32);
-                    max_b.x = max_b.x.max((x0 + sz) as i32); max_b.y = max_b.y.max((y0 + sz) as i32); max_b.z = max_b.z.max((z0 + sz) as i32);
-                    
-                    let stride_y = n as usize;
-                    let stride_z = (n * n) as usize;
-                    let base_idx = x0 as usize + y0 as usize * stride_y + z0 as usize * stride_z;
-                    for dz in 0..sz as usize {
-                        let z_offset = base_idx + dz * stride_z;
-                        for dy in 0..sz as usize {
-                            let y_offset = z_offset + dy * stride_y;
-                            for dx in 0..sz as usize {
-                                cur[y_offset + dx] = v;
-                            }
-                        }
-                    }
-                });
-            }
-
-            if !has_content { return (self.clone(), StepStats::default()); }
-
-            let b_min = (min_b - IVec3::ONE).max(IVec3::ZERO);
-            let b_max = (max_b + IVec3::ONE).min(IVec3::splat(n as i32 - 1));
-
-            workspace.next.copy_from_slice(cur);
-            let next_grid = &mut workspace.next;
-
-            let n_usize = n as usize;
-            let stride_y = n_usize;
-            let stride_z = n_usize * n_usize;
-            let mut stats = StepStats::default();
-
-            // 4) Local Rules Pass (Using 3x3 Neighborhood)
-            let s_yp1 = stride_y as isize;
-            let s_ym1 = -(stride_y as isize);
-            let s_zp1 = stride_z as isize;
-            
-            // Pre-compute horizontal neighbor offsets (8 neighbors)
-            // dx: -1, 0, 1 | dz: -1, 0, 1
-            let mut neigh_offsets = [0isize; 8];
-            let mut k = 0;
-            for dz in -1..=1 {
-                for dx in -1..=1 {
-                    if dx == 0 && dz == 0 { continue; }
-                    neigh_offsets[k] = dx + (dz * s_zp1);
-                    k += 1;
-                }
-            }
-
-            for z in b_min.z..=b_max.z {
-                let z_idx = (z as usize) * stride_z;
-                for y in b_min.y..=b_max.y {
-                    let y_idx = (y as usize) * stride_y;
-                    let row_start = z_idx + y_idx;
-
-                    for x in b_min.x..=b_max.x {
-                        let idx = row_start + (x as usize);
-                        let p = cur[idx];
-
-                        if ca16::is_air(p) { continue; }
-                        let ty = ca16::ty_raw(p);
-
-                        // Skip costly checks for Water (4) as it doesn't use update_* functions
-                        if ty != 4 {
-                            let mut grass_neighbors = 0u8;
-                            let mut sum_qty_plane = 0u32;
-                            
-                            // Check 8 neighbors in the plane
-                            // Careful with bounds at edges of chunk
-                            let x_ok_min = x > 0;
-                            let x_ok_max = x < n as i32 - 1;
-                            let z_ok_min = z > 0;
-                            let z_ok_max = z < n as i32 - 1;
-
-                            // Unroll the loop manually or check bounds flags?
-                            // For speed in Rust, simple coordinate logic is often fine.
-                            
-                            // Iterate -1..=1 for dz, dx
-                            for dz in -1..=1 {
-                                if dz == -1 && !z_ok_min { continue; }
-                                if dz == 1 && !z_ok_max { continue; }
-                                
-                                let z_off_local = (dz as isize) * (stride_z as isize);
-                                
-                                for dx in -1..=1 {
-                                    if dx == -1 && !x_ok_min { continue; }
-                                    if dx == 1 && !x_ok_max { continue; }
-                                    if dx == 0 && dz == 0 { continue; }
-
-                                    let n_idx = (idx as isize + dx as isize + z_off_local) as usize;
-                                    let np = cur[n_idx];
-                                    
-                                    if !ca16::is_air(np) {
-                                        sum_qty_plane += ca16::qty(np) as u32;
-                                        if ca16::ty_raw(np) == 3 {
-                                            grass_neighbors += 1;
-                                        }
-                                    }
-                                }
-                            }
-
-                            let p_up = if y < n as i32 - 1 { cur[idx + stride_y] } else { 0 };
-                            let above_qty = ca16::qty(p_up);
-                            let p_down = if y > 0 { cur[idx - stride_y] } else { 0 };
-                            let below_qty = ca16::qty(p_down);
-
-                            let new_p = match ty {
-                                1 => update_stone(p, below_qty, sum_qty_plane),
-                                2 => update_dirt(p, below_qty, sum_qty_plane, above_qty, grass_neighbors),
-                                3 => update_grass(idx as u32, p, below_qty, above_qty, grass_neighbors),
-                                _ => p,
-                            };
-
-                            if new_p != p {
-                                next_grid[idx] = new_p;
-                                stats.changed_cells += 1;
-                            }
+        if let Some(root) = self.root {
+            self.walk_leaves(root, 0, 0, 0, n, &mut |x0, y0, z0, sz, v| {
+                if ca16::is_air(v) { return; }
+                has_content = true;
+                // Track active bounds
+                min_b.x = min_b.x.min(x0 as i32); min_b.y = min_b.y.min(y0 as i32); min_b.z = min_b.z.min(z0 as i32);
+                max_b.x = max_b.x.max((x0 + sz) as i32); max_b.y = max_b.y.max((y0 + sz) as i32); max_b.z = max_b.z.max((z0 + sz) as i32);
+                
+                // Fill dense grid
+                let stride_y = n as usize;
+                let stride_z = (n * n) as usize;
+                let base_idx = x0 as usize + y0 as usize * stride_y + z0 as usize * stride_z;
+                for dz in 0..sz as usize {
+                    let z_offset = base_idx + dz * stride_z;
+                    for dy in 0..sz as usize {
+                        let y_offset = z_offset + dy * stride_y;
+                        for dx in 0..sz as usize {
+                            cur[y_offset + dx] = v;
                         }
                     }
                 }
-            }
-
-            // 5) Physics Transport (Bottom-Up)
-            for y in b_min.y..=b_max.y {
-                let y_idx = (y as usize) * stride_y;
-                for z in b_min.z..=b_max.z {
-                    let z_idx = (z as usize) * stride_z;
-                    let row_start = z_idx + y_idx;
-                    for x in b_min.x..=b_max.x {
-                        let idx = row_start + (x as usize);
-                        let p = next_grid[idx];
-
-                        if ca16::is_air(p) { continue; }
-                        let ty = ca16::ty_raw(p);
-                        let pos = IVec3::new(x, y, z);
-
-                        if ty == 4 {
-                            stats.moved_water_units += transport_water(next_grid, n, idx, pos, p);
-                        } else {
-                            stats.moved_solids += transport_solid(next_grid, n, idx, pos, p);
-                        }
-                    }
-                }
-            }
-
-            // 6) Rebuild SVO
-            let out_svo = Svo::from_dense_grid(n, self.requested_size, &workspace.next);
-            (out_svo, stats)
+            });
         }
 
+        if !has_content { return (self.clone(), StepStats::default()); }
+
+        // Expand bounds by 1 to allow movement into empty space
+        let b_min = (min_b - IVec3::ONE).max(IVec3::ZERO);
+        let b_max = (max_b + IVec3::ONE).min(IVec3::splat(n as i32 - 1));
+
+        workspace.next.copy_from_slice(cur);
+        let next_grid = &mut workspace.next;
+
+        let n_usize = n as usize;
+        let stride_y = n_usize;
+        let stride_z = n_usize * n_usize;
+        let mut stats = StepStats::default();
+
+        // 4) Local Rules Pass (Update Attributes)
+        // We iterate over the active bounds and apply the cellular automata rules
+        for z in b_min.z..=b_max.z {
+            let z_idx = (z as usize) * stride_z;
+            for y in b_min.y..=b_max.y {
+                let y_idx = (y as usize) * stride_y;
+                let row_start = z_idx + y_idx;
+
+                for x in b_min.x..=b_max.x {
+                    let idx = row_start + (x as usize);
+                    let p = cur[idx]; // Read from CURRENT
+
+                    if ca16::is_air(p) { continue; }
+                    let ty = ca16::ty_raw(p);
+
+                    // Skip Water (4) for rule updates, as it uses physics only
+                    if ty != 4 {
+                        let mut neighs = [0u16; 26];
+                        let mut k = 0;
+
+                        // Gather 3x3x3 Moore Neighborhood
+                        // Order: Bottom Layer (9), Middle Layer (8), Top Layer (9)
+                        for dy in -1..=1 {
+                            // Handle Y Bounds
+                            if (dy == -1 && y == 0) || (dy == 1 && y == n as i32 - 1) {
+                                for _ in 0..9 { neighs[k] = 0; k += 1; }
+                                continue;
+                            }
+                            let y_offset = (dy as isize) * (stride_y as isize);
+
+                            for dz in -1..=1 {
+                                // Handle Z Bounds
+                                if (dz == -1 && z == 0) || (dz == 1 && z == n as i32 - 1) {
+                                    for _ in 0..3 { neighs[k] = 0; k += 1; }
+                                    continue;
+                                }
+                                let z_offset = (dz as isize) * (stride_z as isize);
+
+                                for dx in -1..=1 {
+                                    if dx == 0 && dy == 0 && dz == 0 { continue; } // Skip Center
+
+                                    // Handle X Bounds
+                                    if (dx == -1 && x == 0) || (dx == 1 && x == n as i32 - 1) {
+                                        neighs[k] = 0;
+                                    } else {
+                                        let off = dx as isize + y_offset + z_offset;
+                                        neighs[k] = cur[(idx as isize + off) as usize];
+                                    }
+                                    k += 1;
+                                }
+                            }
+                        }
+
+                        // Apply Rules
+                        let new_p = update_cell(p, &neighs);
+
+                        if new_p != p {
+                            next_grid[idx] = new_p; // Write to NEXT
+                            stats.changed_cells += 1;
+                        }
+                    }
+                }
+            }
+        }
+
+        // 5) Physics Transport (Bottom-Up Iteration)
+        // We iterate Bottom-Up (y=0 to N) to ensure gravity moves blocks down max 1 step per frame.
+        for y in b_min.y..=b_max.y {
+            let y_idx = (y as usize) * stride_y;
+            for z in b_min.z..=b_max.z {
+                let z_idx = (z as usize) * stride_z;
+                let row_start = z_idx + y_idx;
+                for x in b_min.x..=b_max.x {
+                    let idx = row_start + (x as usize);
+                    let p = next_grid[idx]; // Read/Modify NEXT directly
+
+                    if ca16::is_air(p) { continue; }
+                    let ty = ca16::ty_raw(p);
+                    let pos = IVec3::new(x, y, z);
+
+                    if ty == 4 {
+                        stats.moved_water_units += transport_water(next_grid, n, idx, pos, p);
+                    } else {
+                        stats.moved_solids += transport_solid(next_grid, n, idx, pos, p);
+                    }
+                }
+            }
+        }
+
+        // 6) Rebuild SVO
+        let out_svo = Svo::from_dense_grid(n, self.requested_size, &workspace.next);
+        (out_svo, stats)
+    }
+    
     #[inline]
     fn walk_leaves(
         &self,
@@ -493,33 +459,6 @@ fn splitmix32(mut x: u32) -> u32 {
     z = (z ^ (z >> 16)).wrapping_mul(0x85EBCA6B);
     z = (z ^ (z >> 13)).wrapping_mul(0xC2B2AE35);
     z ^ (z >> 16)
-}
-
-#[inline(always)]
-fn update_stone(payload: u16, _below_qty: u16, _plane_sum: u32) -> u16 {
-    payload
-}
-
-#[inline(always)]
-fn update_dirt(
-    payload: u16, 
-    _below_qty: u16, 
-    _plane_sum: u32, 
-    _above_qty: u16, 
-    _grass_n4: u8
-) -> u16 {
-    payload
-}
-
-#[inline(always)]
-fn update_grass(
-    _pos_hash: u32,
-    payload: u16,
-    _below_qty: u16,
-    _above_qty: u16,
-    _grass_n4: u8,
-) -> u16 {
-    payload
 }
 
 /* ==================== Transport Logic ==================== */
@@ -750,4 +689,113 @@ fn transport_water(grid: &mut [u16], n: u32, idx: usize, pos: IVec3, p: u16) -> 
     }
 
     (initial_q - q) as u32
+}
+
+/// A view into the 3x3x3 neighborhood (26 neighbors).
+pub struct NeighborView<'a> {
+    pub neighbors: &'a [u16; 26], 
+}
+
+impl<'a> NeighborView<'a> {
+    /// Count neighbors of a specific material type (ignoring state/age)
+    #[inline(always)]
+    pub fn count_type(&self, ty_id: u16) -> usize {
+        self.neighbors.iter()
+            .filter(|&&v| ca16::ty_raw(v) == ty_id)
+            .count()
+    }
+
+    /// Count how many neighbors are strictly ABOVE the current cell
+    #[inline(always)]
+    pub fn count_above(&self, ty_id: u16) -> usize {
+        // Based on the iteration order in step_terrain:
+        // k=0..8 (Below), k=9..16 (Same), k=17..25 (Above)
+        self.neighbors[17..26].iter()
+            .filter(|&&v| ca16::ty_raw(v) == ty_id)
+            .count()
+    }
+}
+
+#[macro_export]
+macro_rules! define_automata {
+    (
+        types { $($ty_name:ident = $ty_val:expr),* $(,)? }
+        rules($age_var:ident, $neigh_var:ident) { 
+            $($from_ty:ident $(($from_st:pat))? -> $to_ty:ident $(($to_st:expr))? if $cond:expr;)* }
+    ) => {
+        // 1. Define Constants
+        $( const $ty_name: u16 = $ty_val; )*
+
+        #[inline(always)]
+        pub fn update_cell(current: u16, neighbors_raw: &[u16; 26]) -> u16 {
+            
+            let ty = ca16::ty_raw(current);
+            let state = ca16::subtype(current);
+
+            // Bind user variables ($age_var and $neigh_var)
+            let $age_var = ca16::qty(current);
+            let $neigh_var = NeighborView { neighbors: neighbors_raw };
+
+            let next_age_default = if $age_var < 511 { $age_var + 1 } else { 511 };
+
+            // 2. Flat Match
+            // We match against the tuple (Type, State) for every rule.
+            let (new_ty, new_st, new_age) = match (ty, state) {
+                $(
+                    // Expand every rule provided by the user
+                    // Pattern: (FromType, FromStatePattern) if Condition
+                    ($from_ty, $($from_st)?) if $cond => {
+                        let target_st = 0 $(+ $to_st)?;
+                        ($to_ty, target_st, 0)
+                    },
+                )*
+                
+                // 3. Fallback / No Rule
+                // Keep Type, Keep State, Increment Age
+                _ => (ty, state, next_age_default),
+            };
+
+            // Re-pack
+            ca16::pack_raw(new_ty, new_st, new_age)
+        }
+    };
+}
+define_automata! {
+    types {
+        AIR = 0,
+        STONE = 1,
+        DIRT = 2,
+        VEGET = 3,
+        WATER = 4
+    }
+
+    // lifetime must be normalized to 511 = 2^9 max
+    // the default subtype is: 0 for all blocks
+
+    // stages of life are counted in multiples: 
+    // 100 (change), 200 (spread), 300 (upgrade if surrounded), 400 (upgrade if surrounded), 500 (fall to decay)
+    // something should possibly happen at each stage
+
+    
+    // FIX: Add (age, neighbors) here so the macro binds them correctly
+    rules(age, neighbors) {
+        
+        // --- VEGET LOGIC ---
+        // Veget 0-7
+        // 0 -> Decaying (up: Land Grass | Sea Grass, down: Dirt)
+        // 1 -> Land Grass (up: Shrub, down: Decaying)
+        // 2 -> Sea Grass (down: Decaying)
+        // 3 -> Shrub (up: Log, down: Decaying)
+        // 4 -> Log (up: Decaying, down: Decaying)
+        // 5 -> Leaf (up: Decaying, down: Grass)
+
+        VEGET(_) -> VEGET(0) if age > 500;
+
+        VEGET(0) -> VEGET(1) if age > 100 && (neighbors.count_type(VEGET) > 0 && neighbors.count_above(AIR) > 0);
+        VEGET(0) -> VEGET(2) if age > 100 && (neighbors.count_type(VEGET) > 0 && neighbors.count_above(WATER) > 0);
+        VEGET(0) -> DIRT(0) if age > 100 && (neighbors.count_above(STONE) > 0 || neighbors.count_above(DIRT) > 0 || neighbors.count_above(DIRT) > 0);
+
+        VEGET(1) -> VEGET(3) if age > 200 && (neighbors.count_type(VEGET) < 4); // encourage shrubs not surrounded by grass
+        
+    }
 }

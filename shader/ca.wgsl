@@ -24,7 +24,7 @@ fn ca_qty(v: u32) -> u32 {
 }
 
 // Palette mapping (simple): palette index == type id
-// 0 Air, 1 Stone, 2 Dirt, 3 Grass, 4 Water
+// 0 Air, 1 Stone, 2 Dirt, 3 Veget, 4 Water
 fn pal_index_from_cell(v16: u32) -> u32 {
   return ca_type(v16);
 }
