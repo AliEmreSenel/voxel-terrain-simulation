@@ -21,8 +21,8 @@ struct Node {
   first_child : u32,
   data        : u32,
 };
-@group(0) @binding(2) var<storage, read> Nodes    : array<Node>;
-@group(0) @binding(3) var<storage, read> Child    : array<u32>;
+@group(0) @binding(2) var<storage, read> Nodes     : array<Node>;
+@group(0) @binding(3) var<storage, read> Child     : array<u32>;
 @group(0) @binding(4) var<storage, read> Palette : array<vec4<f32>>;
 
 struct Lighting {
@@ -52,11 +52,14 @@ struct Screen {
 
 const STACK_SIZE : i32 = 24;
 
+
 // ==========================================================
 // WATER PHYSICS CONSTANTS
 // ==========================================================
 const WATER_ABSORB  : vec3<f32> = vec3<f32>(0.8, 0.15, 0.04);
 const WATER_DENSITY : f32 = 0.4;
+const IOR_AIR       : f32 = 1.0;
+const IOR_WATER     : f32 = 1.33;
 
 // ==========================================================
 // UNDERWATER PHYSICS EXTENSION
@@ -164,8 +167,8 @@ fn get_cell_albedo(cell: u32) -> vec3<f32> {
 struct Ray {
   ro       : vec3<f32>,
   rd       : vec3<f32>,
-  inv_rd : vec3<f32>,
-  mask   : u32,
+  inv_rd   : vec3<f32>,
+  mask     : u32,
 };
 
 fn intersect_aabb_preinv(ro: vec3<f32>, inv: vec3<f32>, bmin: vec3<f32>, bmax: vec3<f32>) -> vec2<f32> {
@@ -329,7 +332,6 @@ fn trace_reflection(ro: vec3<f32>, rd: vec3<f32>) -> vec3<f32> {
             let hit_pos = ro + rd * t_hit;
             let norm    = voxel_normal(hit_pos, rd, e.bmin, e.size);
 
-            // USE CORRECT MASK: Data is low 16 bits
             let cell    = n.data & 0xFFFFu;
             let albedo = get_cell_albedo(cell);
 
@@ -369,22 +371,25 @@ fn trace_reflection(ro: vec3<f32>, rd: vec3<f32>) -> vec3<f32> {
 // ----------------------------------------------------------
 // Primary Ray
 // ----------------------------------------------------------
-fn trace_and_shade(ray: Ray, seg: vec2<f32>, sky_color: vec3<f32>) -> HitResult {
+fn trace_and_shade(initial_ray: Ray, initial_seg: vec2<f32>, sky_color: vec3<f32>) -> HitResult {
+    // We make a mutable copy of the ray so we can refract it
+    var ray = initial_ray;
+
     var res: HitResult;
     res.color = sky_color;
     res.dist  = 1e6;
     res.hit   = false;
     res.heat  = 0.0;
 
-    if (!aabb_segment_hit(seg)) { return res; }
+    if (!aabb_segment_hit(initial_seg)) { return res; }
 
     // --- Setup Context ---
     var S: array<StackEntry, STACK_SIZE>;
     var sp = 1;
-    S[0] = StackEntry(UWorld.root_index, vec3<f32>(0.0), UWorld.root_size, max(0.0, seg.x), seg.y);
+    S[0] = StackEntry(UWorld.root_index, vec3<f32>(0.0), UWorld.root_size, max(0.0, initial_seg.x), initial_seg.y);
 
-    var accum_color   = vec3<f32>(0.0);
-    var accum_fog     = vec3<f32>(0.0);
+    var accum_color    = vec3<f32>(0.0);
+    var accum_fog      = vec3<f32>(0.0);
     var transmittance = vec3<f32>(1.0);
 
     var current_mat_id  = 0xFFFFu;
@@ -408,7 +413,7 @@ fn trace_and_shade(ray: Ray, seg: vec2<f32>, sky_color: vec3<f32>) -> HitResult 
         depth_counter += 1u;
         let n    = Nodes[e.idx];
         let data = n.data;
-        let is_leaf     = (data & 0x01000000u) != 0u;
+        let is_leaf      = (data & 0x01000000u) != 0u;
         let is_internal = (data & 0x02000000u) != 0u;
         let lod_leaf    = is_internal && lod_should_stop(e.size, e.tmin);
 
@@ -481,6 +486,63 @@ fn trace_and_shade(ray: Ray, seg: vec2<f32>, sky_color: vec3<f32>) -> HitResult 
                     let reflect_pos = hit_pos + norm * 0.001;
                     reflection_col = trace_reflection(reflect_pos, reflect_dir);
                 }
+
+                // === REFRACTION LOGIC ===
+                // Only refract if it is water, to save performance on simple glass/leaves
+                if (is_water || is_underwater) {
+                    let eta = select(IOR_AIR / IOR_WATER, IOR_WATER / IOR_AIR, inside_hit);
+                    let refract_dir = refract(ray.rd, norm, eta);
+
+                    // Total Internal Reflection (TIR) Check
+                    // If length is ~0, refract returned 0 vector (TIR)
+                    let is_tir = length(refract_dir) < 0.001;
+
+                    if (is_tir) {
+                        // Total Reflection: surface acts like mirror. No transmission.
+                        refl_factor = 1.0;
+                    } else {
+                        // Accumulate surface lighting and reflection before we "jump"
+                        let do_shadows = false; // Water shadows usually off for performance
+                        let surface_light = calculate_lighting(hit_pos, norm, ray.rd, cell_id, edge_val, is_transparent, do_shadows);
+
+                        accum_color += reflection_col * refl_factor * transmittance;
+                        accum_color += surface_light * mat_alpha * transmittance * (1.0 - refl_factor);
+
+                        // Attenuate for surface crossing
+                        transmittance *= (1.0 - mat_alpha) * (1.0 - refl_factor);
+
+                        // --- UPDATE RAY FOR REFRACTION ---
+                        // 1. Update Ray Direction
+                        ray.rd = normalize(refract_dir);
+                        ray.inv_rd = 1.0 / ray.rd;
+
+                        // 2. Update Mask for Octree
+                        ray.mask = (select(0u, 1u, ray.rd.x < 0.0) | select(0u, 2u, ray.rd.y < 0.0) | select(0u, 4u, ray.rd.z < 0.0));
+
+                        // 3. Update Origin (nudge through surface along new vector)
+                        ray.ro = hit_pos + ray.rd * 0.002;
+
+                        // --- RESET TRAVERSAL ---
+                        // We must restart the octree traversal with the new ray direction/origin
+                        // Intersect the whole world box again
+                        let new_seg = intersect_aabb_preinv(ray.ro, ray.inv_rd, vec3<f32>(0.0), vec3<f32>(UWorld.root_size));
+
+                        if (aabb_segment_hit(new_seg)) {
+                            sp = 1;
+                            S[0] = StackEntry(UWorld.root_index, vec3<f32>(0.0), UWorld.root_size, max(0.0, new_seg.x), new_seg.y);
+
+                            // Update medium state
+                            current_mat_id = pal_idx;
+                            is_underwater = is_water;
+
+                            // Continue immediately to process the new path
+                            continue;
+                        } else {
+                            // Refracted ray missed the world bounds
+                            break;
+                        }
+                    }
+                }
             }
 
             let do_shadows = !is_transparent;
@@ -493,7 +555,7 @@ fn trace_and_shade(ray: Ray, seg: vec2<f32>, sky_color: vec3<f32>) -> HitResult 
             transmittance *= (1.0 - mat_alpha) * (1.0 - refl_factor);
 
             // --- 4. Post-Surface State Update ---
-            // We have crossed the interface. Update the current medium.
+            // We have crossed the interface (without refraction reset). Update the current medium.
             current_mat_id = pal_idx;
             is_underwater  = is_water;
 
