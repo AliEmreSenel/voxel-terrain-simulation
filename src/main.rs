@@ -974,7 +974,7 @@ fn main() {
 
     let mut prog = BuildProgress::new();
     let t0 = Instant::now();
-    let mut svo = match cli.world {
+    let svo = match cli.world {
         WorldKind::Perlin => build_svo_par(
             &PerlinWorld::new(
                 cli.size,

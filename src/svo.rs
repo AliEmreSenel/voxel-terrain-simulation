@@ -1224,19 +1224,47 @@ impl DebugWorld {
         min_radius: u32,
         max_radius: u32,
     ) -> Self {
-        let mut rng = SplitMix64::new(seed as u64 ^ 0xD1B54A32D192ED03u64);
+        // 1. Setup Perlin RNG
+        // We use the same struct as PerlinWorld.
+        // To function as an RNG, we treat the noise field as a lookup table.
+        let rng_noise = Perlin::new(seed);
+        
         let mats = [CellType::Dirt, CellType::Grass, CellType::Water];
         let n = requested_size as i32;
 
-        // 1. Generate Spheres
+        // Helper to map noise [-1, 1] to integer range [min, max]
+        // We step 'idx' by a large non-integer prime to avoid Perlin smoothness/coherence.
+        let get_random = |idx: usize, offset: f64, min: i32, max: i32| -> i32 {
+            let x = (idx as f64) * 17.37 + offset; 
+            let y = (idx as f64) * 0.123; // 2nd dimension just to vary the sample
+            
+            // Perlin returns roughly -1.0 to 1.0
+            let val = rng_noise.get([x, y]);
+            
+            // Normalize to 0.0 - 1.0
+            let norm = (val + 1.0) * 0.5;
+            
+            // Map to range
+            let range = (max - min) as f64;
+            let result = (min as f64) + (norm * range);
+            
+            // Clamp to ensure floating point oddities don't push us out
+            result.round().clamp(min as f64, max as f64) as i32
+        };
+
+        // 2. Generate Spheres
         let mut spheres = Vec::with_capacity(sphere_count as usize);
         if n > 0 {
-            for _ in 0..sphere_count {
-                let r = rng.range_u32(min_radius, max_radius) as i32;
-                let cx = rng.range_i32(0, n - 1);
-                let cy = rng.range_i32(0, n - 1);
-                let cz = rng.range_i32(0, n - 1);
-                let ty = mats[(rng.next_u32() as usize) % mats.len()];
+            for i in 0..(sphere_count as usize) {
+                // Use different offsets (0.0, 100.0, etc) to get uncorrelated values for different properties
+                let r = get_random(i, 0.0, min_radius as i32, max_radius as i32);
+                let cx = get_random(i, 100.0, 0, n - 1);
+                let cy = get_random(i, 200.0, 0, n - 1);
+                let cz = get_random(i, 300.0, 0, n - 1);
+                
+                let mat_idx = get_random(i, 400.0, 0, (mats.len() - 1) as i32);
+                let ty = mats[mat_idx as usize];
+
                 spheres.push(Sphere {
                     cx,
                     cy,
@@ -1267,7 +1295,7 @@ impl DebugWorld {
             });
         }
 
-        // Calculate Offsets (Prefix Sum)
+        // Calculate Offsets
         let mut offsets = vec![0u32; cell_count];
         let mut total_indices = 0;
         for i in 0..cell_count {
@@ -1277,7 +1305,7 @@ impl DebugWorld {
 
         // Pass 2: Fill Indices
         let mut indices = vec![0u32; total_indices as usize];
-        let mut current_fill = offsets.clone(); // Running pointers
+        let mut current_fill = offsets.clone();
 
         for (s_idx, sphere) in spheres.iter().enumerate() {
             iter_sphere_cells(sphere, cell_size, grid_dim, |idx| {
@@ -1317,7 +1345,7 @@ impl DebugWorld {
     }
 }
 
-/// Helper to iterate over all grid cells a sphere's AABB touches
+// Helpers
 #[inline]
 fn iter_sphere_cells<F>(s: &Sphere, cell_size: u32, grid_dim: u32, mut func: F)
 where
@@ -1432,38 +1460,6 @@ impl VoxelSource for DebugWorld {
         }
 
         None
-    }
-}
-
-// Simple Deterministic RNG for DebugWorld
-struct SplitMix64 {
-    state: u64,
-}
-impl SplitMix64 {
-    fn new(seed: u64) -> Self {
-        Self { state: seed }
-    }
-    fn next_u64(&mut self) -> u64 {
-        self.state = self.state.wrapping_add(0x9E3779B97F4A7C15u64);
-        let mut z = self.state;
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58476D1CE4E5B9u64);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D049BB133111EBu64);
-        z ^ (z >> 31)
-    }
-    fn next_u32(&mut self) -> u32 {
-        (self.next_u64() >> 32) as u32
-    }
-    fn range_u32(&mut self, lo: u32, hi: u32) -> u32 {
-        if lo >= hi {
-            return lo;
-        }
-        lo + (self.next_u64() % ((hi - lo + 1) as u64)) as u32
-    }
-    fn range_i32(&mut self, lo: i32, hi: i32) -> i32 {
-        if lo >= hi {
-            return lo;
-        }
-        lo + (self.next_u64() % ((hi - lo + 1) as u64)) as i32
     }
 }
 
