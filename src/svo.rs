@@ -1275,6 +1275,17 @@ impl DebugWorld {
         // 2. Generate Blobs
         let mut blobs = Vec::with_capacity(blob_count as usize);
 
+        // We define a weighted list where Water appears only once, 
+        // but other elements appear multiple times.
+        // Total items: 8. Water chance: 1/8 (12.5%).
+        // Previous chance was 1/4 (25%). This effectively halves the water blobs.
+        let weighted_mats = [
+            CellType::Dirt, CellType::Dirt,  // 2 slots Dirt
+            CellType::Veget, CellType::Veget,// 2 slots Veget
+            CellType::Stone, CellType::Stone, CellType::Stone, // 3 slots Stone (makes mountains slightly more common)
+            CellType::Water                  // 1 slot Water
+        ];
+
         if n > 0 {
             for i in 0..(blob_count as usize) {
                 let r = get_random(i, 0.0, min_radius as i32, max_radius as i32) as f64;
@@ -1287,8 +1298,8 @@ impl DebugWorld {
                 let ny = get_random(i, 600.0, -10000, 10000) as f64;
                 let nz = get_random(i, 700.0, -10000, 10000) as f64;
 
-                let mat_idx = get_random(i, 400.0, 0, (mats.len() - 1) as i32);
-                let ty = mats[mat_idx as usize];
+                let mat_idx = get_random(i, 400.0, 0, (weighted_mats.len() - 1) as i32);
+                let ty = weighted_mats[mat_idx as usize];
 
                 // Pre-calculate radii for optimization
                 let max_r = (r * max_factor).ceil();

@@ -255,29 +255,61 @@ impl Svo {
         }
 
         // 5) Physics Transport (Bottom-Up Iteration)
-        // We iterate Bottom-Up (y=0 to N) to ensure gravity moves blocks down max 1 step per frame.
-        for y in b_min.y..=b_max.y {
-            let y_idx = (y as usize) * stride_y;
-            for z in b_min.z..=b_max.z {
-                let z_idx = (z as usize) * stride_z;
-                let row_start = z_idx + y_idx;
-                for x in b_min.x..=b_max.x {
-                    let idx = row_start + (x as usize);
-                    let p = next_grid[idx]; // Read/Modify NEXT directly
+        // Water displaces N times horizontally, but falls only once vertically.
+        const WATER_FLOW_SPEED: usize = 4; // Water spreads 4x faster than solids fall
 
-                    if ca16::is_air(p) { continue; }
-                    let ty = ca16::ty_raw(p);
-                    let pos = IVec3::new(x, y, z);
+        for sub_step in 0..WATER_FLOW_SPEED {
+            
+            // Iterate Bottom-Up
+            for y in b_min.y..=b_max.y {
+                let y_idx = (y as usize) * stride_y;
+                let below_offset = -(stride_y as isize); // Index offset for y-1
 
-                    if ty == 4 {
-                        stats.moved_water_units += transport_water(next_grid, n, idx, pos, p);
-                    } else {
-                        stats.moved_solids += transport_solid(next_grid, n, idx, pos, p);
+                for z in b_min.z..=b_max.z {
+                    let z_idx = (z as usize) * stride_z;
+                    let row_start = z_idx + y_idx;
+                    for x in b_min.x..=b_max.x {
+                        let idx = row_start + (x as usize);
+                        let p = next_grid[idx]; 
+
+                        if ca16::is_air(p) { continue; }
+                        let ty = ca16::ty_raw(p);
+                        let pos = IVec3::new(x, y, z);
+
+                        if sub_step == 0 {
+                            // --- SUB-STEP 0: STANDARD PHYSICS ---
+                            // Gravity and standard movement apply to everyone.
+                            if ty == 4 {
+                                stats.moved_water_units += transport_water(next_grid, n, idx, pos, p);
+                            } else {
+                                stats.moved_solids += transport_solid(next_grid, n, idx, pos, p);
+                            }
+                        } else {
+                            // --- SUB-STEP 1+: ACCELERATED FLOW ---
+                            // Only Water moves.
+                            if ty == 4 {
+                                // STRICT GROUNDING CHECK:
+                                // Only process water if it is sitting on SOLID EARTH.
+                                // If it is on Air (falling) or Water (deep ocean/column), we skip it.
+                                let is_grounded = if y > 0 {
+                                    let p_below = next_grid[(idx as isize + below_offset) as usize];
+                                    let ty_below = ca16::ty_raw(p_below);
+                                    // Solid if NOT Air (0) and NOT Water (4)
+                                    !ca16::is_air(p_below) && ty_below != 4 
+                                } else {
+                                    true // Floor is considered solid
+                                };
+
+                                if is_grounded {
+                                    // Since we are blocked below, transport_water will forcedly try to spread sideways.
+                                    stats.moved_water_units += transport_water(next_grid, n, idx, pos, p);
+                                }
+                            }
+                        }
                     }
                 }
             }
         }
-
         // 6) Rebuild SVO
         let out_svo = Svo::from_dense_grid(n, self.requested_size, &workspace.next);
         (out_svo, stats)
