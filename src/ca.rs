@@ -201,14 +201,39 @@ impl Svo {
         const WATER_FLOW_SPEED: usize = 10;
 
         for sub_step in 0..WATER_FLOW_SPEED {
-            for y in b_min.y..=b_max.y {
+            // [OPTIMIZATION] Alternating Sweep Directions
+            // Even steps: 0..N (Facilitates flow towards +X, +Z, +Y)
+            // Odd steps:  N..0 (Facilitates flow towards -X, -Z, -Y)
+            let forward = sub_step % 2 == 0;
+
+            // We create iterators that can go forwards or backwards
+            let y_iter: Box<dyn Iterator<Item = i32>> = if forward {
+                Box::new(b_min.y..=b_max.y)
+            } else {
+                Box::new((b_min.y..=b_max.y).rev())
+            };
+
+            for y in y_iter {
                 let y_idx = (y as usize) * stride_y;
                 let below_offset = -(stride_y as isize);
 
-                for z in b_min.z..=b_max.z {
+                let z_iter: Box<dyn Iterator<Item = i32>> = if forward {
+                    Box::new(b_min.z..=b_max.z)
+                } else {
+                    Box::new((b_min.z..=b_max.z).rev())
+                };
+
+                for z in z_iter {
                     let z_idx = (z as usize) * stride_z;
                     let row_start = z_idx + y_idx;
-                    for x in b_min.x..=b_max.x {
+                    
+                    let x_iter: Box<dyn Iterator<Item = i32>> = if forward {
+                        Box::new(b_min.x..=b_max.x)
+                    } else {
+                        Box::new((b_min.x..=b_max.x).rev())
+                    };
+
+                    for x in x_iter {
                         let idx = row_start + (x as usize);
                         let p = workspace.next[idx]; 
 
