@@ -88,7 +88,7 @@ impl DebugWorld {
             CellType::Veget, // 2 slots Veget
             CellType::Stone,
             CellType::Stone,
-            CellType::Stone, // 3 slots Stone (makes mountains slightly more common)
+            CellType::Water, // 3 slots Stone (makes mountains slightly more common)
             CellType::Water, // 1 slot Water
         ];
 

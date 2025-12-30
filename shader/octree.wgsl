@@ -1,7 +1,6 @@
 // ==========================================================
 // UNIFORMS & STORAGE
 // ==========================================================
-
 struct Camera {
   inv_view_proj : mat4x4<f32>,
   cam_pos       : vec3<f32>,
@@ -49,9 +48,7 @@ struct Screen {
 // ==========================================================
 // CONSTANTS & HELPERS
 // ==========================================================
-
 const STACK_SIZE : i32 = 24;
-
 
 // ==========================================================
 // WATER PHYSICS CONSTANTS
@@ -64,11 +61,9 @@ const IOR_WATER     : f32 = 1.33;
 // ==========================================================
 // UNDERWATER PHYSICS EXTENSION
 // ==========================================================
-
 fn get_water_scatter(rd: vec3<f32>, sun_dir: vec3<f32>, sun_col: vec3<f32>) -> vec3<f32> {
     let deep_color    = vec3<f32>(0.0, 0.05, 0.15);
     let shallow_color = vec3<f32>(0.0, 0.3, 0.4);
-
     let up_factor = smoothstep(-0.5, 0.5, rd.y);
     var scatter = mix(deep_color, shallow_color, up_factor);
 
@@ -85,14 +80,12 @@ fn hash_u32(x: u32) -> u32 {
   h ^= h >> 16u;
   return h;
 }
-
 fn hash3_u32(p: vec3<u32>) -> u32 {
   var h = p.x * 0x8da6b343u;
   h ^= p.y * 0xd8163841u;
   h ^= p.z * 0xcb1ab31fu;
   return hash_u32(h);
 }
-
 fn hash01_from_u32(h: u32) -> f32 {
   return f32(h) * (1.0 / 4294967296.0);
 }
@@ -100,7 +93,6 @@ fn hash01_from_u32(h: u32) -> f32 {
 // ==========================================================
 // COLOR / POST UTILS
 // ==========================================================
-
 fn Heat(x: f32) -> vec3<f32> {
   let t = clamp(x, 0.0, 1.0) * 3.0;
   return sin(t - vec3<f32>(1.0, 2.0, 3.0)) * 0.5 + 0.5;
@@ -129,6 +121,7 @@ fn apply_post(col_in: vec3<f32>, dist: f32, uv: vec2<f32>, use_fog: bool) -> vec
   let mapped   = aces_approx(color * exposure);
   let gamma = max(UPost.params0.w, 1e-6);
   var outc  = pow(mapped, vec3<f32>(1.0 / gamma));
+
   let v = uv * (vec2<f32>(1.0) - uv);
   let vignette = UPost.params1.y;
   let vig = mix(1.0 - vignette, 1.0, (v.x * v.y) * 16.0);
@@ -140,7 +133,6 @@ fn get_cell_albedo(cell: u32) -> vec3<f32> {
   let ty  = ca_type(cell);
   let st  = ca_subtype(cell);
   let idx = pal_index_from_cell(cell);
-
   var col = Palette[idx].xyz;
 
   // --- DIRT SPECIAL HANDLING (Type 2) ---
@@ -163,7 +155,6 @@ fn get_cell_albedo(cell: u32) -> vec3<f32> {
 // ==========================================================
 // RAY & INTERSECTION
 // ==========================================================
-
 struct Ray {
   ro       : vec3<f32>,
   rd       : vec3<f32>,
@@ -198,9 +189,6 @@ fn voxel_normal(ro: vec3<f32>, rd: vec3<f32>, bmin: vec3<f32>, size: f32) -> vec
   let d      = (ro - center);
   let ad     = abs(d);
   let m = max(ad.x, max(ad.y, ad.z));
-  // FIX APPLIED HERE: Normalize the result.
-  // At corners, multiple axes can trigger the threshold, creating length > 1.0 vectors.
-  // This causes dot products > 1.0, resulting in white sparkles.
   return normalize(vec3<f32>(
     select(0.0, sign(d.x), ad.x >= m - 1e-5),
     select(0.0, sign(d.y), ad.y >= m - 1e-5),
@@ -231,9 +219,7 @@ fn calculate_lighting(
   is_transparent: bool,
   do_shadows: bool
 ) -> vec3<f32> {
-
   var albedo = get_cell_albedo(cell_data);
-
   let p_voxel = floor(pos - nrm * 0.1);
   let g_voxel = vec3<u32>(bitcast<vec3<i32>>(p_voxel));
   let j = hash01_from_u32(hash3_u32(g_voxel)) - 0.5;
@@ -243,6 +229,7 @@ fn calculate_lighting(
   let NdotL = max(dot(nrm, L), 0.0);
 
   var occlusion = 0.0;
+
   if (!is_transparent) {
       let AO_RADIUS = 0.75;
       let basis = get_tangent_basis(nrm);
@@ -269,14 +256,15 @@ fn calculate_lighting(
 
   let sun_intensity = ULight.sun_col_intensity.w;
   let day_factor    = smoothstep(0.0, 0.4, sun_intensity);
+
   let amb_sky = mix(vec3<f32>(0.02, 0.03, 0.06), vec3<f32>(0.32, 0.4, 0.56), day_factor);
   let amb_gnd = mix(vec3<f32>(0.01, 0.01, 0.01), vec3<f32>(0.16, 0.14, 0.12), day_factor);
   let hemi_mix = nrm.y * 0.5 + 0.5;
+
   var ambient_light = mix(amb_gnd, amb_sky, hemi_mix) * (1.0 - occlusion);
 
   var specular = vec3<f32>(0.0);
   if (is_transparent) {
-      // FIX APPLIED HERE: Safe normalize to prevent NaNs
       let half_vec = L - rd;
       if (length(half_vec) > 0.001) {
         let H = normalize(half_vec);
@@ -296,7 +284,6 @@ fn calculate_lighting(
 // ==========================================================
 // OCTREE TRAVERSAL
 // ==========================================================
-
 struct StackEntry {
   idx  : u32,
   bmin : vec3<f32>,
@@ -304,7 +291,6 @@ struct StackEntry {
   tmin : f32,
   tmax : f32,
 };
-
 struct HitResult {
   color : vec3<f32>,
   dist  : f32,
@@ -330,15 +316,13 @@ fn trace_reflection(ro: vec3<f32>, rd: vec3<f32>) -> vec3<f32> {
         if (sp <= 0) { break; }
         sp -= 1;
         let e = S[sp];
-
         if (e.tmin > max_ref_dist) { continue; }
-        let n = Nodes[e.idx];
 
+        let n = Nodes[e.idx];
         if ((n.data & 0x01000000u) != 0u) {
             let t_hit   = max(e.tmin, 0.0);
             let hit_pos = ro + rd * t_hit;
             let norm    = voxel_normal(hit_pos, rd, e.bmin, e.size);
-
             let cell   = n.data & 0xFFFFu;
             let albedo = get_cell_albedo(cell);
 
@@ -356,14 +340,17 @@ fn trace_reflection(ro: vec3<f32>, rd: vec3<f32>) -> vec3<f32> {
             let center    = e.bmin + vec3<f32>(half_size);
             let childMask = (n.data >> 16u) & 0xFFu;
             let tc = (center - ro) * inv_rd;
+
             for (var i = 7; i >= 0; i--) {
                 let logical_idx = u32(i);
                 let oct_idx     = logical_idx ^ mask;
                 if ((childMask & (1u << oct_idx)) == 0u) { continue; }
+
                 var t0c = e.tmin; var t1c = e.tmax;
                 if ((logical_idx & 1u) == 0u) { t1c = min(t1c, tc.x); } else { t0c = max(t0c, tc.x); }
                 if ((logical_idx & 2u) == 0u) { t1c = min(t1c, tc.y); } else { t0c = max(t0c, tc.y); }
                 if ((logical_idx & 4u) == 0u) { t1c = min(t1c, tc.z); } else { t0c = max(t0c, tc.z); }
+
                 if (t1c >= t0c && t1c >= 0.0) {
                     let cmin = e.bmin + vec3<f32>(select(0.0, half_size, (oct_idx & 1u) != 0u), select(0.0, half_size, (oct_idx & 2u) != 0u), select(0.0, half_size, (oct_idx & 4u) != 0u));
                     S[sp] = StackEntry(Child[n.first_child + countOneBits(childMask & ((1u << oct_idx) - 1u))], cmin, half_size, t0c, t1c);
@@ -381,7 +368,6 @@ fn trace_reflection(ro: vec3<f32>, rd: vec3<f32>) -> vec3<f32> {
 fn trace_and_shade(initial_ray: Ray, initial_seg: vec2<f32>, sky_color: vec3<f32>) -> HitResult {
     // We make a mutable copy of the ray so we can refract it
     var ray = initial_ray;
-
     var res: HitResult;
     res.color = sky_color;
     res.dist  = 1e6;
@@ -398,7 +384,6 @@ fn trace_and_shade(initial_ray: Ray, initial_seg: vec2<f32>, sky_color: vec3<f32
     var accum_color    = vec3<f32>(0.0);
     var accum_fog      = vec3<f32>(0.0);
     var transmittance = vec3<f32>(1.0);
-
     var current_mat_id  = 0xFFFFu;
     var is_underwater   = false;
     var first_hit_dist  = -1.0;
@@ -425,17 +410,58 @@ fn trace_and_shade(initial_ray: Ray, initial_seg: vec2<f32>, sky_color: vec3<f32
         let lod_leaf    = is_internal && lod_should_stop(e.size, e.tmin);
 
         if (is_leaf || lod_leaf) {
-            let t_entry = max(e.tmin, 0.0);
-            let t_exit  = min(e.tmax, res.dist); // Don't march past existing opaque hits
-            let dist    = max(0.0, t_exit - t_entry);
+            var t_near = max(e.tmin, 0.0);
+            var t_far  = min(e.tmax, res.dist);
 
             let cell_id  = data & 0xFFFFu;
             let pal_idx  = pal_index_from_cell(cell_id);
             let is_water = (pal_idx == WATER_PAL_IDX);
 
+            // --- WATER HEIGHT MODIFICATION START ---
+            var force_water_normal_up = false;
+
+            if (is_water) {
+                let qty     = ca_qty(cell_id);
+                let qty_max = f32(QTY_MASK);
+                let ratio   = clamp(f32(qty) / qty_max, 0.01, 1.0);
+
+                // Calculate absolute world height of the water surface
+                let water_height = e.bmin.y + e.size * ratio;
+
+                // Ray-Plane Intersection: ro.y + rd.y * t = h => t = (h - ro.y) / rd.y
+                // Note: ray.inv_rd.y is 1.0/rd.y
+                if (ratio < 1.0) {
+                    let t_surf = (water_height - ray.ro.y) * ray.inv_rd.y;
+
+                    if (ray.rd.y < 0.0) {
+                        // Looking Down
+                        // If surface is further than entry, we enter at surface
+                        if (t_surf > t_near) {
+                            if (t_surf < t_far) {
+                                // Hit the water surface inside the voxel
+                                t_near = t_surf;
+                                force_water_normal_up = true;
+                            } else {
+                                // Hit the empty space above the water (missed water)
+                                // Skip to next node (Air)
+                                continue;
+                            }
+                        }
+                    } else {
+                         // Looking Up (or sideways/up)
+                         // If surface is below the exit, we exit at surface
+                         if (t_surf < t_far && t_surf > t_near) {
+                             t_far = t_surf;
+                         }
+                    }
+                }
+            }
+            // --- WATER HEIGHT MODIFICATION END ---
+
+            let dist = max(0.0, t_far - t_near);
+
             // --- 1. Camera Initialization ---
-            // If camera starts inside a block (t ~ 0), adopt its material immediately
-            if (t_entry < 0.001 && current_mat_id == 0xFFFFu) {
+            if (t_near < 0.001 && current_mat_id == 0xFFFFu) {
                 if (is_water) {
                     current_mat_id = pal_idx;
                     is_underwater  = true;
@@ -443,12 +469,9 @@ fn trace_and_shade(initial_ray: Ray, initial_seg: vec2<f32>, sky_color: vec3<f32
             }
 
             // --- 2. Check for Interface ---
-            // Are we transitioning materials (Air->Water, Water->Air) or continuing in same volume?
             let is_same_vol = (pal_idx == current_mat_id);
 
             if (is_same_vol) {
-                // We are strictly moving through the same medium.
-                // Skip surface logic, just accumulate fog if applicable.
                 if (is_underwater) {
                     let absorption = exp(-WATER_ABSORB * dist * WATER_DENSITY);
                     accum_fog += water_scatter * (vec3<f32>(1.0) - absorption) * transmittance;
@@ -458,16 +481,20 @@ fn trace_and_shade(initial_ray: Ray, initial_seg: vec2<f32>, sky_color: vec3<f32
             }
 
             // --- 3. Surface Hit Logic ---
-            // We hit a boundary between materials.
             res.hit = true;
-            if (first_hit_dist < 0.0) { first_hit_dist = t_entry; }
+            if (first_hit_dist < 0.0) { first_hit_dist = t_near; }
 
             let raw_col = Palette[pal_idx];
             let mat_alpha = raw_col.w;
             let is_transparent = mat_alpha < 1.0;
 
-            let hit_pos = ray.ro + ray.rd * t_entry;
+            let hit_pos = ray.ro + ray.rd * t_near;
             var norm    = voxel_normal(hit_pos, ray.rd, e.bmin, e.size);
+
+            // Override normal for partial water surface
+            if (force_water_normal_up) {
+                norm = vec3<f32>(0.0, 1.0, 0.0);
+            }
 
             // Fix normal direction if we are inside hitting outwards
             let inside_hit = dot(norm, ray.rd) > 0.0;
@@ -495,57 +522,36 @@ fn trace_and_shade(initial_ray: Ray, initial_seg: vec2<f32>, sky_color: vec3<f32
                 }
 
                 // === REFRACTION LOGIC ===
-                // Only refract if it is water, to save performance on simple glass/leaves
                 if (is_water || is_underwater) {
                     let eta = select(IOR_AIR / IOR_WATER, IOR_WATER / IOR_AIR, inside_hit);
                     let refract_dir = refract(ray.rd, norm, eta);
 
-                    // Total Internal Reflection (TIR) Check
-                    // If length is ~0, refract returned 0 vector (TIR)
                     let is_tir = length(refract_dir) < 0.001;
-
                     if (is_tir) {
-                        // Total Reflection: surface acts like mirror. No transmission.
                         refl_factor = 1.0;
                     } else {
-                        // Accumulate surface lighting and reflection before we "jump"
-                        let do_shadows = false; // Water shadows usually off for performance
+                        let do_shadows = false;
                         let surface_light = calculate_lighting(hit_pos, norm, ray.rd, cell_id, edge_val, is_transparent, do_shadows);
 
                         accum_color += reflection_col * refl_factor * transmittance;
                         accum_color += surface_light * mat_alpha * transmittance * (1.0 - refl_factor);
 
-                        // Attenuate for surface crossing
                         transmittance *= (1.0 - mat_alpha) * (1.0 - refl_factor);
 
                         // --- UPDATE RAY FOR REFRACTION ---
-                        // 1. Update Ray Direction
                         ray.rd = normalize(refract_dir);
                         ray.inv_rd = 1.0 / ray.rd;
-
-                        // 2. Update Mask for Octree
                         ray.mask = (select(0u, 1u, ray.rd.x < 0.0) | select(0u, 2u, ray.rd.y < 0.0) | select(0u, 4u, ray.rd.z < 0.0));
-
-                        // 3. Update Origin (nudge through surface along new vector)
                         ray.ro = hit_pos + ray.rd * 0.002;
 
-                        // --- RESET TRAVERSAL ---
-                        // We must restart the octree traversal with the new ray direction/origin
-                        // Intersect the whole world box again
                         let new_seg = intersect_aabb_preinv(ray.ro, ray.inv_rd, vec3<f32>(0.0), vec3<f32>(UWorld.root_size));
-
                         if (aabb_segment_hit(new_seg)) {
                             sp = 1;
                             S[0] = StackEntry(UWorld.root_index, vec3<f32>(0.0), UWorld.root_size, max(0.0, new_seg.x), new_seg.y);
-
-                            // Update medium state
                             current_mat_id = pal_idx;
                             is_underwater = is_water;
-
-                            // Continue immediately to process the new path
                             continue;
                         } else {
-                            // Refracted ray missed the world bounds
                             break;
                         }
                     }
@@ -557,22 +563,17 @@ fn trace_and_shade(initial_ray: Ray, initial_seg: vec2<f32>, sky_color: vec3<f32
 
             accum_color += reflection_col * refl_factor * transmittance;
             accum_color += surface_light * mat_alpha * transmittance * (1.0 - refl_factor);
-
-            // Attenuate energy passing through the surface
             transmittance *= (1.0 - mat_alpha) * (1.0 - refl_factor);
 
             // --- 4. Post-Surface State Update ---
-            // We have crossed the interface (without refraction reset). Update the current medium.
             current_mat_id = pal_idx;
             is_underwater  = is_water;
 
-            // If we are now inside water (just entered), accumulate fog for the rest of this voxel
             if (is_underwater) {
                 let absorption = exp(-WATER_ABSORB * dist * WATER_DENSITY);
                 accum_fog += water_scatter * (vec3<f32>(1.0) - absorption) * transmittance;
                 transmittance *= absorption;
             }
-
             continue;
         }
 
@@ -586,7 +587,6 @@ fn trace_and_shade(initial_ray: Ray, initial_seg: vec2<f32>, sky_color: vec3<f32
             for (var i = 7; i >= 0; i--) {
                 let logical_idx = u32(i);
                 let oct_idx     = logical_idx ^ ray.mask;
-
                 if ((childMask & (1u << oct_idx)) == 0u) { continue; }
 
                 var t0c = e.tmin; var t1c = e.tmax;
@@ -623,6 +623,7 @@ fn trace_shadow(ro: vec3<f32>, rd: vec3<f32>, max_dist: f32) -> f32 {
   let inv_rd = 1.0 / rd;
   let t_world = intersect_aabb_preinv(ro, inv_rd, vec3<f32>(0.0), vec3<f32>(UWorld.root_size));
   if (t_world.y < max(t_world.x, 0.0)) { return 1.0; }
+
   let t_min = max(t_world.x, 0.0);
   let t_end = min(t_world.y, max_dist);
   if (t_min >= t_end) { return 1.0; }
@@ -641,6 +642,34 @@ fn trace_shadow(ro: vec3<f32>, rd: vec3<f32>, max_dist: f32) -> f32 {
     if ((n.data & 0x01000000u) != 0u) {
         let cell    = n.data & 0xFFFFu; // MASK u16
         let pal_idx = pal_index_from_cell(cell);
+
+        // --- SHADOW HEIGHT CHECK ---
+        // For shadows, we can do a simplified check.
+        // If it's a partial water block, we need to check if the ray hits the water part.
+        let is_water = (pal_idx == 4u); // 4 is Water
+        if (is_water) {
+             let qty     = ca_qty(cell);
+             let qty_max = f32(QTY_MASK);
+             let ratio   = f32(qty) / qty_max;
+
+             if (ratio < 1.0) {
+                 let water_height = e.bmin.y + e.size * ratio;
+
+                 // If ray originates below water height and goes up, it hits.
+                 // If ray originates above and goes down, check intersection.
+                 // Simplified: Does the ray segment [tmin, tmax] overlap the filled part?
+
+                 // Overlap logic is complex for shadows without precise t,
+                 // but typically water shadows are disabled or minimal.
+                 // Assuming water casts faint shadows or none.
+                 // If you want accurate water shadows, you repeat the trace_and_shade geometric logic here.
+                 // For now, let's treat partial water as full transparent for shadows to keep perf up.
+                 let alpha   = Palette[pal_idx].w;
+                 if (alpha > 0.9) { return 0.0; }
+                 continue;
+             }
+        }
+
         let alpha   = Palette[pal_idx].w;
         if (alpha > 0.9) { return 0.0; }
         continue;
@@ -651,6 +680,7 @@ fn trace_shadow(ro: vec3<f32>, rd: vec3<f32>, max_dist: f32) -> f32 {
       let center    = e.bmin + vec3<f32>(half_size);
       let childMask = (n.data >> 16u) & 0xFFu;
       let tc        = (center - ro) * inv_rd;
+
       for (var oct_idx = 0u; oct_idx < 8u; oct_idx++) {
         if ((childMask & (1u << oct_idx)) == 0u) { continue; }
         let process_mask = oct_idx ^ (select(0u, 1u, rd.x < 0.0) | select(0u, 2u, rd.y < 0.0) | select(0u, 4u, rd.z < 0.0));
@@ -658,6 +688,7 @@ fn trace_shadow(ro: vec3<f32>, rd: vec3<f32>, max_dist: f32) -> f32 {
         if ((process_mask & 1u) == 0u) { t1c = min(t1c, tc.x); } else { t0c = max(t0c, tc.x); }
         if ((process_mask & 2u) == 0u) { t1c = min(t1c, tc.y); } else { t0c = max(t0c, tc.y); }
         if ((process_mask & 4u) == 0u) { t1c = min(t1c, tc.z); } else { t0c = max(t0c, tc.z); }
+
         if (t1c >= t0c && t1c >= 0.0) {
            let cmin = e.bmin + vec3<f32>(select(0.0, half_size, (oct_idx & 1u) != 0u), select(0.0, half_size, (oct_idx & 2u) != 0u), select(0.0, half_size, (oct_idx & 4u) != 0u));
            S[sp] = StackEntry(Child[n.first_child + countOneBits(childMask & ((1u << oct_idx) - 1u))], cmin, half_size, t0c, t1c);
@@ -672,7 +703,6 @@ fn trace_shadow(ro: vec3<f32>, rd: vec3<f32>, max_dist: f32) -> f32 {
 // ==========================================================
 // SHADING
 // ==========================================================
-
 fn make_primary_ray(uv: vec2<f32>) -> Ray {
   let ndc     = vec4<f32>(uv * 2.0 - 1.0, 1.0, 1.0);
   let world_far = UCam.inv_view_proj * ndc;
@@ -688,26 +718,33 @@ fn compute_sky(rd: vec3<f32>) -> vec3<f32> {
   let L = normalize(ULight.sun_dir.xyz);
   let sun_height = L.y;
   let sun_view_dot = max(dot(rd, L), 0.0);
+
   let day_top = vec3<f32>(0.1, 0.4, 0.8);
   let day_hor = vec3<f32>(0.6, 0.8, 0.95);
   let set_top = vec3<f32>(0.1, 0.05, 0.2);
   let set_hor = vec3<f32>(1.0, 0.4, 0.05);
   let nit_top = vec3<f32>(0.0, 0.0, 0.02);
   let nit_hor = vec3<f32>(0.02, 0.05, 0.1);
+
   let t_day = smoothstep(-0.1, 0.25, sun_height);
   let t_night = smoothstep(-0.1, -0.4, sun_height);
+
   var curr_top = mix(set_top, day_top, t_day);
   var curr_hor = mix(set_hor, day_hor, t_day);
   curr_top = mix(curr_top, nit_top, t_night);
   curr_hor = mix(curr_hor, nit_hor, t_night);
+
   let horizon_grad = clamp(dot(rd, vec3<f32>(0.0, 1.0, 0.0)) * 0.5 + 0.5, 0.0, 1.0);
   let grad_curve = pow(horizon_grad, 0.6);
   var col = mix(curr_hor, curr_top, grad_curve);
+
   let glow_intensity = (1.0 - t_day) * (1.0 - t_night);
   col += pow(sun_view_dot, 16.0) * vec3<f32>(1.0, 0.5, 0.2) * glow_intensity * 0.6;
+
   let sun_brightness = smoothstep(-0.2, 0.1, sun_height);
   let disk = smoothstep(0.99985, 0.99997, sun_view_dot);
   col += ULight.sun_col_intensity.xyz * ULight.sun_col_intensity.w * (disk * 2.0) * sun_brightness;
+
   return col;
 }
 
@@ -728,7 +765,6 @@ fn shade_primary(uv: vec2<f32>) -> HitResult {
 // ==========================================================
 // KERNELS
 // ==========================================================
-
 fn pixel_uv(gid: vec3<u32>) -> vec2<f32> {
   let res = vec2<f32>(f32(UScreen.resolution.x), f32(UScreen.resolution.y));
   return (vec2<f32>(f32(gid.x) + 0.5, f32(gid.y) + 0.5)) / res;
