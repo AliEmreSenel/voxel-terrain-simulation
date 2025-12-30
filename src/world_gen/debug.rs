@@ -54,12 +54,6 @@ impl DebugWorld {
         // shape_noise: Used at runtime to distort the blobs
         let shape_noise = Perlin::new(seed.wrapping_add(12345));
 
-        let mats = [
-            CellType::Dirt,
-            CellType::Veget,
-            CellType::Water,
-            CellType::Stone,
-        ];
         let n = requested_size as i32;
 
         // Constants for blob shape
