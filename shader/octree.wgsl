@@ -215,7 +215,6 @@ fn calculate_lighting(
   nrm: vec3<f32>,
   rd: vec3<f32>,
   cell_data: u32,
-  edge_dist: f32,
   is_transparent: bool,
   do_shadows: bool
 ) -> vec3<f32> {
@@ -500,11 +499,6 @@ fn trace_and_shade(initial_ray: Ray, initial_seg: vec2<f32>, sky_color: vec3<f32
             let inside_hit = dot(norm, ray.rd) > 0.0;
             if (inside_hit) { norm = -norm; }
 
-            // Calculate Edge/Lighting Factors
-            let local_pos   = (hit_pos - e.bmin) / e.size;
-            let dist_center = abs(local_pos - 0.5) * 2.0;
-            let edge_val    = max(dist_center.x, max(dist_center.y, dist_center.z));
-
             var reflection_col = vec3<f32>(0.0);
             var refl_factor    = 0.0;
 
@@ -531,7 +525,7 @@ fn trace_and_shade(initial_ray: Ray, initial_seg: vec2<f32>, sky_color: vec3<f32
                         refl_factor = 1.0;
                     } else {
                         let do_shadows = false;
-                        let surface_light = calculate_lighting(hit_pos, norm, ray.rd, cell_id, edge_val, is_transparent, do_shadows);
+                        let surface_light = calculate_lighting(hit_pos, norm, ray.rd, cell_id, is_transparent, do_shadows);
 
                         accum_color += reflection_col * refl_factor * transmittance;
                         accum_color += surface_light * mat_alpha * transmittance * (1.0 - refl_factor);
@@ -559,7 +553,7 @@ fn trace_and_shade(initial_ray: Ray, initial_seg: vec2<f32>, sky_color: vec3<f32
             }
 
             let do_shadows = !is_transparent;
-            let surface_light = calculate_lighting(hit_pos, norm, ray.rd, cell_id, edge_val, is_transparent, do_shadows);
+            let surface_light = calculate_lighting(hit_pos, norm, ray.rd, cell_id, is_transparent, do_shadows);
 
             accum_color += reflection_col * refl_factor * transmittance;
             accum_color += surface_light * mat_alpha * transmittance * (1.0 - refl_factor);
