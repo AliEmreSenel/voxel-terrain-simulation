@@ -8,10 +8,71 @@ use std::cell::RefCell;
 use std::hash::{Hash, Hasher};
 use std::time::Instant;
 use std::collections::{HashMap, HashSet};
+use std::ops::{Add, Sub};
 
 /* ==================================================================================
 SECTION 1: CORE DATA STRUCTURES (CPU & GPU)
 ================================================================================== */
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct IVec3 {
+    pub x: i32,
+    pub y: i32,
+    pub z: i32,
+}
+impl IVec3 {
+    pub const ZERO: Self = Self { x: 0, y: 0, z: 0 };
+    pub const ONE: Self = Self { x: 1, y: 1, z: 1 };
+
+    #[inline(always)]
+    pub fn new(x: i32, y: i32, z: i32) -> Self {
+        Self { x, y, z }
+    }
+    #[inline(always)]
+    pub fn splat(v: i32) -> Self {
+        Self { x: v, y: v, z: v }
+    }
+    #[inline(always)]
+    pub fn min(self, other: Self) -> Self {
+        Self {
+            x: self.x.min(other.x),
+            y: self.y.min(other.y),
+            z: self.z.min(other.z),
+        }
+    }
+    #[inline(always)]
+    pub fn max(self, other: Self) -> Self {
+        Self {
+            x: self.x.max(other.x),
+            y: self.y.max(other.y),
+            z: self.z.max(other.z),
+        }
+    }
+}
+
+impl Add for IVec3 {
+    type Output = Self;
+    #[inline(always)]
+    fn add(self, other: Self) -> Self {
+        Self {
+            x: self.x + other.x,
+            y: self.y + other.y,
+            z: self.z + other.z,
+        }
+    }
+}
+
+impl Sub for IVec3 {
+    type Output = Self;
+    #[inline(always)]
+    fn sub(self, other: Self) -> Self {
+        Self {
+            x: self.x - other.x,
+            y: self.y - other.y,
+            z: self.z - other.z,
+        }
+    }
+}
 
 /// Compact SVDAG node (CPU). 8 bytes.
 /// - tag: 1 = Leaf(value), 2 = Internal(child_mask, first_child)
@@ -31,6 +92,310 @@ pub struct Svo {
     pub root: Option<u32>,
     pub padded_size: u32,
     pub requested_size: u32,
+}
+
+impl Svo{
+    /// Partially rebuilds the SVO.
+    /// - Areas OUTSIDE `dirty_min`..`dirty_max` are copied from `self` (fast).
+    /// - Areas INSIDE are rebuilt from `grid`.
+    pub fn update_from_dense_grid(
+        &self,
+        padded_size: u32,
+        grid: &[u16],
+        dirty_min: IVec3,
+        dirty_max: IVec3,
+    ) -> Self {
+        let mut builder = Subtree::default();
+        let stride_y = padded_size as usize;
+        let stride_z = (padded_size * padded_size) as usize;
+
+        // Context to pass down recursively
+        let mut ctx = UpdateContext {
+            old_svo: self,
+            grid,
+            dirty_min,
+            dirty_max,
+            builder: &mut builder,
+            stride_y,
+            stride_z,
+        };
+
+        // Start recursion at root
+        let new_root = ctx.rebuild_rec(0, 0, 0, padded_size, self.root, None);
+
+        // Finalize Svo struct
+        let new_svo = Svo {
+            nodes: std::mem::take(&mut builder.nodes),
+            children: std::mem::take(&mut builder.children),
+            root: new_root.node_idx(), 
+            padded_size,
+            requested_size: self.requested_size,
+        };
+        new_svo
+    }
+}
+
+// --- Helper Structures ---
+
+struct UpdateContext<'a> {
+    old_svo: &'a Svo,
+    grid: &'a [u16],
+    dirty_min: IVec3,
+    dirty_max: IVec3,
+    builder: &'a mut Subtree,
+    stride_y: usize,
+    stride_z: usize,
+}
+
+#[derive(Copy, Clone)]
+enum RecResult {
+    Empty,
+    Leaf(u16),
+    Node(u32),
+}
+
+impl RecResult {
+    fn node_idx(self) -> Option<u32> {
+        match self {
+            RecResult::Node(idx) => Some(idx),
+            _ => None, 
+        }
+    }
+}
+
+impl<'a> UpdateContext<'a> {
+    fn rebuild_rec(
+        &mut self,
+        x: u32,
+        y: u32,
+        z: u32,
+        size: u32,
+        old_node_idx: Option<u32>,
+        inherited_val: Option<u16>,
+    ) -> RecResult {
+        // 1. Intersection Test
+        // Check if this node's volume intersects the dirty bounding box.
+        let max_x = x + size - 1;
+        let max_y = y + size - 1;
+        let max_z = z + size - 1;
+
+        let intersects = !(max_x < self.dirty_min.x as u32
+            || x > self.dirty_max.x as u32
+            || max_y < self.dirty_min.y as u32
+            || y > self.dirty_max.y as u32
+            || max_z < self.dirty_min.z as u32
+            || z > self.dirty_max.z as u32);
+
+        // 2. CLEAN CASE: Reuse old SVO nodes
+        if !intersects {
+            // If we have an explicit old node, we copy it deep (structure reuse).
+            if let Some(idx) = old_node_idx {
+                return self.copy_subtree(idx);
+            }
+            // If we are in a "virtual leaf" (inherited value), preserve it.
+            if let Some(val) = inherited_val {
+                if ca16::is_air(val) { return RecResult::Empty; }
+                return RecResult::Leaf(val);
+            }
+            return RecResult::Empty;
+        }
+
+        // 3. DIRTY CASE: Rebuild from Grid
+        
+        // Base Case: Switch to direct grid sampling at 16^3 (matches chunk size)
+        // or keep recursing. Switching at 16 is efficient.
+        if size == 16 {
+            return self.build_grid_rec(x, y, z, size);
+        }
+
+        let h = size / 2;
+        let mut child_results = [RecResult::Empty; 8];
+        let mut all_empty = true;
+        
+        // Prepare to look up children in the old SVO
+        let mut old_node_data = None;
+        if let Some(idx) = old_node_idx {
+            old_node_data = Some(&self.old_svo.nodes[idx as usize]);
+        }
+
+        for i in 0..8 {
+            let cx = x + (if (i & 1) != 0 { h } else { 0 });
+            let cy = y + (if (i & 2) != 0 { h } else { 0 });
+            let cz = z + (if (i & 4) != 0 { h } else { 0 });
+
+            // Resolve what the "old" node for this child was.
+            let (child_old_idx, child_inherited) = self.resolve_child_ptr(old_node_data, inherited_val, i);
+
+            child_results[i] = self.rebuild_rec(cx, cy, cz, h, child_old_idx, child_inherited);
+
+            if !matches!(child_results[i], RecResult::Empty) {
+                all_empty = false;
+            }
+        }
+
+        if all_empty {
+            return RecResult::Empty;
+        }
+
+        // Deduplication / Merging Logic
+        if let RecResult::Leaf(first_val) = child_results[0] {
+            let mut all_same = true;
+            for i in 1..8 {
+                match child_results[i] {
+                    RecResult::Leaf(v) if v == first_val => {}
+                    _ => { all_same = false; break; }
+                }
+            }
+            if all_same {
+                return RecResult::Leaf(first_val);
+            }
+        }
+
+        // Construct Internal Node
+        let mut child_mask = 0u8;
+        let mut child_indices = Vec::with_capacity(8);
+
+        for (i, res) in child_results.iter().enumerate() {
+            match res {
+                RecResult::Empty => {},
+                RecResult::Leaf(val) => {
+                    child_mask |= 1 << i;
+                    let idx = self.builder.insert_dedup(NodeKey::Leaf(*val), None);
+                    child_indices.push(idx);
+                }
+                RecResult::Node(idx) => {
+                    child_mask |= 1 << i;
+                    child_indices.push(*idx);
+                }
+            }
+        }
+
+        let node_idx = self.builder.insert_dedup(NodeKey::Internal(child_mask, child_indices), None);
+        RecResult::Node(node_idx)
+    }
+
+    /// Recursively copies a subtree from `old_svo` into `builder`.
+    fn copy_subtree(&mut self, old_idx: u32) -> RecResult {
+        let old_node = &self.old_svo.nodes[old_idx as usize];
+
+        // 1. Leaf Node
+        if old_node.tag == 1 {
+            return RecResult::Leaf(old_node.value);
+        }
+
+        // 2. Internal Node
+        let mut new_child_indices = Vec::new();
+        let mut mask = old_node.child_mask;
+        let mut current_child_ptr = old_node.first_child;
+
+        for i in 0..8 {
+            if (mask & (1 << i)) != 0 {
+                let old_child_idx = self.old_svo.children[current_child_ptr as usize];
+                current_child_ptr += 1;
+                
+                let res = self.copy_subtree(old_child_idx);
+                match res {
+                    RecResult::Node(idx) => new_child_indices.push(idx),
+                    RecResult::Leaf(val) => {
+                        let idx = self.builder.insert_dedup(NodeKey::Leaf(val), None);
+                        new_child_indices.push(idx);
+                    }
+                    RecResult::Empty => {
+                        mask &= !(1 << i);
+                    }
+                }
+            }
+        }
+        
+        if mask == 0 { return RecResult::Empty; }
+
+        let new_idx = self.builder.insert_dedup(NodeKey::Internal(mask, new_child_indices), Some(old_node.value));
+        RecResult::Node(new_idx)
+    }
+
+    /// Determines the inputs for the recursive step based on the parent state.
+    fn resolve_child_ptr(
+        &self,
+        parent_node: Option<&Node>,
+        parent_inherited: Option<u16>,
+        octant: usize,
+    ) -> (Option<u32>, Option<u16>) {
+        if let Some(val) = parent_inherited {
+            return (None, Some(val));
+        }
+
+        if let Some(node) = parent_node {
+            if node.tag == 1 {
+                return (None, Some(node.value));
+            } else {
+                if (node.child_mask & (1 << octant)) != 0 {
+                    let offset = (node.child_mask & ((1 << octant) - 1)).count_ones();
+                    let child_idx = self.old_svo.children[(node.first_child + offset) as usize];
+                    return (Some(child_idx), None);
+                }
+            }
+        }
+        (None, None)
+    }
+
+    /// Builds uniformely from the dense grid.
+    fn build_grid_rec(&mut self, x: u32, y: u32, z: u32, size: u32) -> RecResult {
+        if size == 1 {
+            let idx = (x as usize) + (y as usize * self.stride_y) + (z as usize * self.stride_z);
+            let val = self.grid[idx];
+            if ca16::is_air(val) {
+                return RecResult::Empty;
+            } else {
+                return RecResult::Leaf(val);
+            }
+        }
+
+        let h = size / 2;
+        let mut results = [RecResult::Empty; 8];
+        let mut all_empty = true;
+
+        for i in 0..8 {
+            let cx = x + (if (i & 1) != 0 { h } else { 0 });
+            let cy = y + (if (i & 2) != 0 { h } else { 0 });
+            let cz = z + (if (i & 4) != 0 { h } else { 0 });
+            
+            results[i] = self.build_grid_rec(cx, cy, cz, h);
+            if !matches!(results[i], RecResult::Empty) {
+                all_empty = false;
+            }
+        }
+
+        if all_empty { return RecResult::Empty; }
+
+        // Merge logic
+        if let RecResult::Leaf(v0) = results[0] {
+            let mut all_same = true;
+            for i in 1..8 {
+                match results[i] {
+                    RecResult::Leaf(v) if v == v0 => {},
+                    _ => { all_same = false; break; }
+                }
+            }
+            if all_same { return RecResult::Leaf(v0); }
+        }
+
+        let mut mask = 0;
+        let mut children = Vec::with_capacity(8);
+        for (i, res) in results.iter().enumerate() {
+            match res {
+                RecResult::Empty => {},
+                RecResult::Leaf(val) => {
+                    mask |= 1 << i;
+                    children.push(self.builder.insert_dedup(NodeKey::Leaf(*val), None));
+                }
+                RecResult::Node(idx) => {
+                    mask |= 1 << i;
+                    children.push(*idx);
+                }
+            }
+        }
+        RecResult::Node(self.builder.insert_dedup(NodeKey::Internal(mask, children), None))
+    }
 }
 
 /// GPU-friendly node (16 bytes). WGSL layout compatible.
