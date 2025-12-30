@@ -21,8 +21,8 @@ struct Node {
   first_child : u32,
   data        : u32,
 };
-@group(0) @binding(2) var<storage, read> Nodes     : array<Node>;
-@group(0) @binding(3) var<storage, read> Child     : array<u32>;
+@group(0) @binding(2) var<storage, read> Nodes   : array<Node>;
+@group(0) @binding(3) var<storage, read> Child   : array<u32>;
 @group(0) @binding(4) var<storage, read> Palette : array<vec4<f32>>;
 
 struct Lighting {
@@ -198,11 +198,14 @@ fn voxel_normal(ro: vec3<f32>, rd: vec3<f32>, bmin: vec3<f32>, size: f32) -> vec
   let d      = (ro - center);
   let ad     = abs(d);
   let m = max(ad.x, max(ad.y, ad.z));
-  return vec3<f32>(
+  // FIX APPLIED HERE: Normalize the result.
+  // At corners, multiple axes can trigger the threshold, creating length > 1.0 vectors.
+  // This causes dot products > 1.0, resulting in white sparkles.
+  return normalize(vec3<f32>(
     select(0.0, sign(d.x), ad.x >= m - 1e-5),
     select(0.0, sign(d.y), ad.y >= m - 1e-5),
     select(0.0, sign(d.z), ad.z >= m - 1e-5)
-  );
+  ));
 }
 
 // ==========================================================
@@ -273,8 +276,12 @@ fn calculate_lighting(
 
   var specular = vec3<f32>(0.0);
   if (is_transparent) {
-      let H = normalize(L - rd);
-      specular = vec3<f32>(pow(max(dot(nrm, H), 0.0), 64.0) * 1.5);
+      // FIX APPLIED HERE: Safe normalize to prevent NaNs
+      let half_vec = L - rd;
+      if (length(half_vec) > 0.001) {
+        let H = normalize(half_vec);
+        specular = vec3<f32>(pow(max(dot(nrm, H), 0.0), 64.0) * 1.5);
+      }
   }
 
   var shadowVal = 1.0;
@@ -332,7 +339,7 @@ fn trace_reflection(ro: vec3<f32>, rd: vec3<f32>) -> vec3<f32> {
             let hit_pos = ro + rd * t_hit;
             let norm    = voxel_normal(hit_pos, rd, e.bmin, e.size);
 
-            let cell    = n.data & 0xFFFFu;
+            let cell   = n.data & 0xFFFFu;
             let albedo = get_cell_albedo(cell);
 
             let L     = normalize(ULight.sun_dir.xyz);
@@ -351,7 +358,7 @@ fn trace_reflection(ro: vec3<f32>, rd: vec3<f32>) -> vec3<f32> {
             let tc = (center - ro) * inv_rd;
             for (var i = 7; i >= 0; i--) {
                 let logical_idx = u32(i);
-                let oct_idx      = logical_idx ^ mask;
+                let oct_idx     = logical_idx ^ mask;
                 if ((childMask & (1u << oct_idx)) == 0u) { continue; }
                 var t0c = e.tmin; var t1c = e.tmax;
                 if ((logical_idx & 1u) == 0u) { t1c = min(t1c, tc.x); } else { t0c = max(t0c, tc.x); }
@@ -667,13 +674,13 @@ fn trace_shadow(ro: vec3<f32>, rd: vec3<f32>, max_dist: f32) -> f32 {
 // ==========================================================
 
 fn make_primary_ray(uv: vec2<f32>) -> Ray {
-  let ndc        = vec4<f32>(uv * 2.0 - 1.0, 1.0, 1.0);
+  let ndc     = vec4<f32>(uv * 2.0 - 1.0, 1.0, 1.0);
   let world_far = UCam.inv_view_proj * ndc;
   let p_far     = world_far.xyz / world_far.w;
   let rd        = normalize(p_far);
   let ro        = UCam.cam_pos;
-  let inv        = 1.0 / rd;
-  let mask       = (select(0u, 1u, rd.x < 0.0) | select(0u, 2u, rd.y < 0.0) | select(0u, 4u, rd.z < 0.0));
+  let inv       = 1.0 / rd;
+  let mask      = (select(0u, 1u, rd.x < 0.0) | select(0u, 2u, rd.y < 0.0) | select(0u, 4u, rd.z < 0.0));
   return Ray(ro, rd, inv, mask);
 }
 
