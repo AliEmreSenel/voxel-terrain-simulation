@@ -1,7 +1,12 @@
 mod ca;
 mod svo;
+mod utils;
+mod world_gen;
 
-use crate::svo::{build_svo_par, DebugWorld, SimulationWorkspace};
+use crate::{
+    svo::{build_svo_par, SimulationWorkspace},
+    world_gen::{debug::DebugWorld, perlin::PerlinWorld},
+};
 use clap::Parser;
 use glam::{Mat4, Vec3};
 use indicatif::{ProgressBar, ProgressStyle};
@@ -11,12 +16,12 @@ use std::{
     sync::{mpsc, Arc},
     time::{Duration, Instant},
 };
-use svo::{BuildProgress, GpuSvo, PerlinWorld};
+use svo::{BuildProgress, GpuSvo};
 use wgpu::{util::DeviceExt, Backends, InstanceDescriptor, InstanceFlags, StoreOp};
 use winit::{
     dpi::LogicalSize,
     event::*,
-    event_loop::{ControlFlow, EventLoop},
+    event_loop::EventLoop,
     keyboard::{KeyCode, PhysicalKey},
     window::{CursorGrabMode, Window, WindowBuilder},
 };
