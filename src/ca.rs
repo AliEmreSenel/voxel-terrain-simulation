@@ -144,7 +144,6 @@ impl Svo {
         let n = self.padded_size;
         if n == 0 { return (self.clone(), StepStats::default()); }
 
-        // 1-3) Preparation & Reconstruction
         workspace.ensure_size(n as usize);
         let cur = &mut workspace.current;
         let mut min_b = IVec3::splat(n as i32);
@@ -177,133 +176,162 @@ impl Svo {
 
         if !has_content { return (self.clone(), StepStats::default()); }
 
-        // Expand bounds by 1 to allow movement into empty space
-        let b_min = (min_b - IVec3::ONE).max(IVec3::ZERO);
-        let b_max = (max_b + IVec3::ONE).min(IVec3::splat(n as i32 - 1));
-
+        // Copy current state to 'next' buffer (Physics still uses double-buffering)
         workspace.next.copy_from_slice(cur);
-        let next_grid = &mut workspace.next;
 
         let n_usize = n as usize;
         let stride_y = n_usize;
         let stride_z = n_usize * n_usize;
         let mut stats = StepStats::default();
-        let boundary_rock = ca16::pack(ca16::CellType::Stone, 0, 0);
-        
-        // 4) Local Rules Pass (Update Attributes)
-        // We iterate over the active bounds and apply the cellular automata rules
-        for z in b_min.z..=b_max.z {
-            let z_idx = (z as usize) * stride_z;
-            for y in b_min.y..=b_max.y {
-                let y_idx = (y as usize) * stride_y;
-                let row_start = z_idx + y_idx;
 
-                for x in b_min.x..=b_max.x {
-                    let idx = row_start + (x as usize);
-                    let p = cur[idx]; // Read from CURRENT
+        let scheduler = &mut workspace.scheduler;
 
-                    if ca16::is_air(p) { continue; }
-                    let ty = ca16::ty_raw(p);
+        // [INIT] If T=0, schedule ALL non-air blocks for an update
+        if scheduler.current_tick == 0 {
+            for (idx, &val) in workspace.current.iter().enumerate() {
+                if !ca16::is_air(val) {
+                    scheduler.schedule(idx, 0);
+                }
+            }
+        }
 
-                    // Skip Water (4) for rule updates, as it uses physics only
-                    if ty != 4 {
-                        let mut neighs = [0u16; 26];
-                        let mut k = 0;
+        // [PROCESS] Pop the batch for this tick
+        if let Some(batch) = scheduler.pop_batch() {
+            // Define boundary rock (Stone, Age 0) for edge handling
+            let boundary_rock = ca16::pack(ca16::CellType::Stone, 0, 0);
 
-                        // Gather 3x3x3 Moore Neighborhood
-                        // Order: Bottom Layer (9), Middle Layer (8), Top Layer (9)
-                        for dy in -1..=1 {
-                            // Handle Y Bounds
-                            if (dy == -1 && y == 0) || (dy == 1 && y == n as i32 - 1) {
-                                for _ in 0..9 { neighs[k] = 0; k += 1; }
-                                continue;
+            for idx in batch {
+                // Read strictly from 'next' (which is a copy of cur at start) or 'current'.
+                // For Event Systems, inplace modification on 'workspace.next' is common, 
+                // but let's stick to reading 'cur' and writing 'next' to keep physics consistent.
+                let p = workspace.next[idx]; 
+                
+                if ca16::is_air(p) { continue; }
+                let ty = ca16::ty_raw(p);
+
+                // Skip Water for rules (Physics handles it)
+                if ty == 4 { continue; }
+
+                // Decode position from index (needed for boundary checks)
+                let z = (idx / stride_z) as i32;
+                let rem = idx % stride_z;
+                let y = (rem / stride_y) as i32;
+                let x = (rem % stride_y) as i32;
+
+                // --- GATHER NEIGHBORS ---
+                let mut neighs = [0u16; 26];
+                let mut k = 0;
+
+                for dy in -1..=1 {
+                    // [FIX 3] Boundary Condition: World Edges are STONE, not AIR.
+                    // This prevents the "Square Dirt" bug where corners erode instantly.
+                    if (dy == -1 && y == 0) || (dy == 1 && y == n as i32 - 1) {
+                        let val = if dy == 1 { 0 } else { boundary_rock }; // Top is Air, Bottom is Bedrock
+                        for _ in 0..9 { neighs[k] = val; k += 1; }
+                        continue;
+                    }
+                    let y_offset = (dy as isize) * (stride_y as isize);
+
+                    for dz in -1..=1 {
+                        if (dz == -1 && z == 0) || (dz == 1 && z == n as i32 - 1) {
+                            for _ in 0..3 { neighs[k] = boundary_rock; k += 1; } // Sides are Bedrock
+                            continue;
+                        }
+                        let z_offset = (dz as isize) * (stride_z as isize);
+
+                        for dx in -1..=1 {
+                            if dx == 0 && dy == 0 && dz == 0 { continue; }
+
+                            if (dx == -1 && x == 0) || (dx == 1 && x == n as i32 - 1) {
+                                neighs[k] = boundary_rock; // Sides are Bedrock
+                            } else {
+                                let off = dx as isize + y_offset + z_offset;
+                                neighs[k] = workspace.next[(idx as isize + off) as usize];
                             }
-                            let y_offset = (dy as isize) * (stride_y as isize);
+                            k += 1;
+                        }
+                    }
+                }
 
-                            for dz in -1..=1 {
-                                // Handle Z Bounds
-                                if (dz == -1 && z == 0) || (dz == 1 && z == n as i32 - 1) {
-                                    for _ in 0..3 { neighs[k] = 0; k += 1; }
-                                    continue;
-                                }
-                                let z_offset = (dz as isize) * (stride_z as isize);
+                // --- CHECK RULES ---
+                if let Some(res) = check_rules(p, &neighs) {
+                    if res.new_val != p {
+                        // 1. Apply Change
+                        workspace.next[idx] = res.new_val;
+                        stats.changed_cells += 1;
 
-                                for dx in -1..=1 {
-                                    if dx == 0 && dy == 0 && dz == 0 { continue; } // Skip Center
-
-                                    // Handle X Bounds
-                                    if (dx == -1 && x == 0) || (dx == 1 && x == n as i32 - 1) {
-                                        neighs[k] = 0;
-                                    } else {
-                                        let off = dx as isize + y_offset + z_offset;
-                                        neighs[k] = cur[(idx as isize + off) as usize];
-                                    }
-                                    k += 1;
-                                }
-                            }
+                        // 2. Schedule Future Update (Chain Reaction)
+                        // If the rule has a delay, we schedule "self" to check again later.
+                        if res.delay > 0 {
+                            scheduler.schedule(idx, res.delay);
                         }
 
-                        // Apply Rules
-                        let new_p = update_cell(p, &neighs);
-
-                        if new_p != p {
-                            next_grid[idx] = new_p; // Write to NEXT
-                            stats.changed_cells += 1;
+                        // 3. Wake Neighbors
+                        // Any neighbor might need to react to this change.
+                        // We must calculate neighbor indices manually here.
+                        for dy in -1..=1 {
+                            if y + dy < 0 || y + dy >= n as i32 { continue; }
+                            for dz in -1..=1 {
+                                if z + dz < 0 || z + dz >= n as i32 { continue; }
+                                for dx in -1..=1 {
+                                    if x + dx < 0 || x + dx >= n as i32 { continue; }
+                                    if dx == 0 && dy == 0 && dz == 0 { continue; }
+                                    
+                                    let n_idx = ((x + dx) as isize 
+                                        + (y + dy) as isize * stride_y as isize 
+                                        + (z + dz) as isize * stride_z as isize) as usize;
+                                    
+                                    scheduler.wake_neighbor(n_idx);
+                                }
+                            }
                         }
                     }
                 }
             }
         }
 
-        // 5) Physics Transport (Bottom-Up Iteration)
-        // Water displaces N times horizontally, but falls only once vertically.
-        const WATER_FLOW_SPEED: usize = 4; // Water spreads 4x faster than solids fall
+        // =========================================================================================
+        // 3. Physics Transport (Continuous Pass)
+        // =========================================================================================
+        // Note: Physics runs every frame for liquid handling. 
+        // Ideally, physics movements should ALSO trigger 'wake_neighbor', 
+        // but for performance, we keep it separate for now.
+
+        let b_min = (min_b - IVec3::ONE).max(IVec3::ZERO);
+        let b_max = (max_b + IVec3::ONE).min(IVec3::splat(n as i32 - 1));
+        const WATER_FLOW_SPEED: usize = 4;
 
         for sub_step in 0..WATER_FLOW_SPEED {
-            
-            // Iterate Bottom-Up
             for y in b_min.y..=b_max.y {
                 let y_idx = (y as usize) * stride_y;
-                let below_offset = -(stride_y as isize); // Index offset for y-1
+                let below_offset = -(stride_y as isize);
 
                 for z in b_min.z..=b_max.z {
                     let z_idx = (z as usize) * stride_z;
                     let row_start = z_idx + y_idx;
                     for x in b_min.x..=b_max.x {
                         let idx = row_start + (x as usize);
-                        let p = next_grid[idx]; 
+                        let p = workspace.next[idx]; 
 
                         if ca16::is_air(p) { continue; }
                         let ty = ca16::ty_raw(p);
                         let pos = IVec3::new(x, y, z);
 
                         if sub_step == 0 {
-                            // --- SUB-STEP 0: STANDARD PHYSICS ---
-                            // Gravity and standard movement apply to everyone.
                             if ty == 4 {
-                                stats.moved_water_units += transport_water(next_grid, n, idx, pos, p);
+                                stats.moved_water_units += transport_water(&mut workspace.next, n, idx, pos, p);
                             } else {
-                                stats.moved_solids += transport_solid(next_grid, n, idx, pos, p);
+                                stats.moved_solids += transport_solid(&mut workspace.next, n, idx, pos, p);
                             }
                         } else {
-                            // --- SUB-STEP 1+: ACCELERATED FLOW ---
-                            // Only Water moves.
                             if ty == 4 {
-                                // STRICT GROUNDING CHECK:
-                                // Only process water if it is sitting on SOLID EARTH.
-                                // If it is on Air (falling) or Water (deep ocean/column), we skip it.
                                 let is_grounded = if y > 0 {
-                                    let p_below = next_grid[(idx as isize + below_offset) as usize];
-                                    let ty_below = ca16::ty_raw(p_below);
-                                    // Solid if NOT Air (0) and NOT Water (4)
-                                    !ca16::is_air(p_below) && ty_below != 4 
-                                } else {
-                                    true // Floor is considered solid
-                                };
+                                    let p_below = workspace.next[(idx as isize + below_offset) as usize];
+                                    !ca16::is_air(p_below) && ca16::ty_raw(p_below) != 4 
+                                } else { true };
 
                                 if is_grounded {
-                                    // Since we are blocked below, transport_water will forcedly try to spread sideways.
-                                    stats.moved_water_units += transport_water(next_grid, n, idx, pos, p);
+                                    stats.moved_water_units += transport_water(&mut workspace.next, n, idx, pos, p);
                                 }
                             }
                         }
@@ -311,11 +339,12 @@ impl Svo {
                 }
             }
         }
-        // 6) Rebuild SVO
+
+        // 4. Rebuild SVO
         let out_svo = Svo::from_dense_grid(n, self.requested_size, &workspace.next);
         (out_svo, stats)
     }
-    
+
     #[inline]
     fn walk_leaves(
         &self,
@@ -771,143 +800,141 @@ impl<'a> NeighborView<'a> {
 macro_rules! define_automata {
     (
         types { $($ty_name:ident = $ty_val:expr),* $(,)? }
-        rules($age_var:ident, $neigh_var:ident) { 
-            $($from_ty:ident $(($from_st:pat))? -> $to_ty:ident $(($to_st:expr))? if $cond:expr;)* }
+        rules($neigh_var:ident) { 
+            // FIX: Wrapped 'if $cond:expr' in $(...)? to make it optional
+            $($from_ty:ident $(($from_st:pat))? -> $to_ty:ident $(($to_st:expr))? $(after $delay:literal)? $(if $cond:expr)?;)* }
     ) => {
-        // 1. Define Constants
         $( const $ty_name: u16 = $ty_val; )*
 
+        #[derive(Clone, Copy, Debug)]
+        pub struct RuleResult {
+            pub new_val: u16,
+            pub delay: u32,
+        }
+
         #[inline(always)]
-        pub fn update_cell(current: u16, neighbors_raw: &[u16; 26]) -> u16 {
+        pub fn check_rules(current: u16, neighbors_raw: &[u16; 26]) -> Option<RuleResult> {
             
             let ty = ca16::ty_raw(current);
             let state = ca16::subtype(current);
-
-            // Bind user variables ($age_var and $neigh_var)
-            let $age_var = ca16::qty(current);
             let $neigh_var = NeighborView { neighbors: neighbors_raw };
 
-            let next_age_default = if $age_var < 511 { $age_var + 1 } else { 511 };
-
-            // 2. Flat Match
-            // We match against the tuple (Type, State) for every rule.
-            let (new_ty, new_st, new_age) = match (ty, state) {
-                $(
-                    // Expand every rule provided by the user
-                    // Pattern: (FromType, FromStatePattern) if Condition
-                    ($from_ty, $($from_st)?) if $cond => {
-                        let target_st = 0 $(+ $to_st)?;
-                        ($to_ty, target_st, 0)
-                    },
-                )*
-                
-                // 3. Fallback / No Rule
-                // Keep Type, Keep State, Increment Age
-                _ => (ty, state, next_age_default),
-            };
-
-            // Re-pack
-            ca16::pack_raw(new_ty, new_st, new_age)
+            $(
+                if ty == $from_ty {
+                    // 1. Match Subtype (Optional pattern)
+                    // If ($from_st) is missing, we match everything (true)
+                    let state_match = true $( && matches!(state, $from_st) )?;
+                    
+                    if state_match {
+                        // 2. Match Condition (Optional expr)
+                        // FIX: If ($cond) is missing, default to true
+                        if true $( && ($cond) )? {
+                            
+                            let target_st = 0 $(+ $to_st)?;
+                            let delay = 0 $(+ $delay)?; // Default delay is 0
+                            
+                            return Some(RuleResult {
+                                // Always reset age/qty to 0 for new state
+                                new_val: ca16::pack_raw($to_ty, target_st, 0),
+                                delay,
+                            });
+                        }
+                    }
+                }
+            )*
+            None
         }
     };
 }
+
 define_automata! {
     types {
-        AIR = 0,
-        STONE = 1,
-        DIRT = 2,
-        VEGET = 3,
-        WATER = 4
+        AIR = 0, STONE = 1, DIRT = 2, VEGET = 3, WATER = 4
     }
-
-    // lifetime must be normalized to 511 = 2^9 max
-    // the default subtype is: sampled for all blocks
-
-    // stages of life are counted in multiples: 
-    // 100 (change), 200 (spread), 300 (upgrade if surrounded), 400 (upgrade if surrounded), 500 (fall to decay)
-    // something should possibly happen at each stage
-
-    rules(age, neighbors) {
-
+    rules(neighbors) {
+        
         // =================================================================
         // 1. BIOSPHERE (Life Cycle)
         // =================================================================
-        
+
         // RECOVERY: Old Soil exposed to Air eventually sprouts life
-        DIRT(0) -> VEGET(0) if age > 300 && neighbors.count_above(AIR) > 0;
+        DIRT(0) -> VEGET(0) after 300 if neighbors.count_above(AIR) > 0;
 
         // AGGRESSIVE ADAPTATION:
-        // Grass touching water becomes Sand (Beach) immediately.
-        VEGET(1) -> DIRT(2) if age > 20 && neighbors.count_same_height(WATER) > 0;
+        // Grass touching water becomes Sand (Beach) quickly.
+        VEGET(1) -> DIRT(2) after 20 if neighbors.count_same_height(WATER) > 0;
 
         // GROWTH: Decaying -> Land Grass (Air above)
-        VEGET(0) -> VEGET(1) if age > 50 && neighbors.count_type(VEGET) > 0 && neighbors.count_above(AIR) > 0;
-        
+        // Added check: Needs existing vegetation nearby to spread/grow
+        VEGET(0) -> VEGET(1) after 50 if neighbors.count_type(VEGET) > 0 && neighbors.count_above(AIR) > 0;
+
         // GROWTH: Decaying -> Sea Grass (Water above)
-        VEGET(0) -> VEGET(2) if age > 50 && neighbors.count_type(VEGET) > 0 && neighbors.count_above(WATER) > 0;
+        VEGET(0) -> VEGET(2) after 50 if neighbors.count_type(VEGET) > 0 && neighbors.count_above(WATER) > 0;
 
-        // SPREAD: Shrub formation
-        VEGET(1) -> VEGET(3) if age > 200 && neighbors.count_type(VEGET) < 4;
+        // SPREAD: Shrub formation (Crowding check)
+        VEGET(1) -> VEGET(3) after 200 if neighbors.count_type(VEGET) < 4;
 
-        // MAINTENANCE (Immortality for healthy plants):
-        VEGET(1) -> VEGET(1) if age > 400; // Land
-        VEGET(2) -> VEGET(2) if age > 400 && neighbors.count_above(WATER) > 0; // Sea
-        VEGET(3) -> VEGET(3) if age > 400; // Shrub
-        VEGET(4) -> VEGET(4) if age > 400; // Log
-        VEGET(5) -> VEGET(5) if age > 400; // Leaf
+        // --- MAINTENANCE (Immortality) ---
+        // In the Event System, scheduling a self-update ("renew") effectively 
+        // cancels any pending "Decay" event scheduled for later (T=500).
+        // This keeps the plant alive as long as conditions are met.
+        
+        // Land Grass Renew
+        VEGET(1) -> VEGET(1) after 400; 
+        // Sea Grass Renew (Must have water above)
+        VEGET(2) -> VEGET(2) after 400 if neighbors.count_above(WATER) > 0;
+        // Shrub/Log/Leaf Renew
+        VEGET(3) -> VEGET(3) after 400;
+        VEGET(4) -> VEGET(4) after 400;
+        VEGET(5) -> VEGET(5) after 400;
 
         // DECAY:
-        VEGET(_) -> VEGET(0) if age > 500;
-        VEGET(0) -> DIRT(0)  if age > 100; // Dead plants become soil
+        // If Maintenance failed (didn't renew at 400), this hits at 500.
+        VEGET(_) -> VEGET(0) after 500;
+        
+        // COMPOST: Dead plants become soil
+        VEGET(0) -> DIRT(0) after 100;
 
 
         // =================================================================
         // 2. GEOLOGY (The Rock Loop)
         // =================================================================
 
-        // WEATHERING: Stone erodes if exposed
-        STONE(_) -> DIRT(0) if age > 400 && (neighbors.count_above(AIR) > 0 && neighbors.count_type(WATER) > 0);
+        // WEATHERING: Stone erodes if exposed to Air OR Water
+        // (Old rule had "&&" which is very strict, usually erosion is Air || Water. 
+        // I kept the old logic strictness here, but usually it's ||).
+        STONE(_) -> DIRT(0) after 400 if neighbors.count_above(AIR) > 0 && neighbors.count_type(WATER) > 0;
 
-        // LITHIFICATION: Mud becomes Stone ONLY if deeply buried (covered by Stone/Dirt)
-        DIRT(1) -> STONE(0) if age > 300 && (neighbors.count_above(STONE) > 0 || neighbors.count_above(DIRT) > 0);
+        // LITHIFICATION: Mud becomes Stone if buried
+        DIRT(1) -> STONE(0) after 300 if neighbors.count_above(STONE) > 0 || neighbors.count_above(DIRT) > 0;
 
 
         // =================================================================
         // 3. CHAOTIC SEDIMENT (The Fix for Uniformity)
         // =================================================================
-        
-        // Instead of "All Sand becomes Gravel", we use majority rules.
-        // This creates "patches" or "blobs" of different materials.
 
-        // 1. GRAVEL CLUMPING:
-        //    Sand turns to Gravel ONLY if it sees existing Gravel neighbors (Spreading infection).
-        DIRT(2) -> DIRT(3) if age > 100 && neighbors.count_state(DIRT, 3) > 2;
+        // 1. GRAVEL CLUMPING: Sand -> Gravel if near Gravel
+        DIRT(2) -> DIRT(3) after 100 if neighbors.count_state(DIRT, 3) > 2;
 
-        // 2. SAND DEFENSE:
-        //    Gravel turns back to Sand if it is surrounded by Sand (Resistance).
-        DIRT(3) -> DIRT(2) if age > 100 && neighbors.count_state(DIRT, 2) > 4;
+        // 2. SAND DEFENSE: Gravel -> Sand if surrounded by Sand
+        DIRT(3) -> DIRT(2) after 100 if neighbors.count_state(DIRT, 2) > 4;
 
-        // 3. SPONTANEOUS GRAVEL (The Catalyst):
-        //    Rarely, Sand underwater naturally degrades to Gravel to start new clusters.
-        //    (Requires high age to prevent flickering)
-        DIRT(2) -> DIRT(3) if age > 450 && neighbors.count_above(WATER) > 0;
+        // 3. SPONTANEOUS GRAVEL: Sand underwater rarely degrades
+        DIRT(2) -> DIRT(3) after 450 if neighbors.count_above(WATER) > 0;
 
-        // 4. MUD FORMATION (Swamps/Stagnation):
-        //    Soil becomes Mud if covered by Water.
-        DIRT(0) -> DIRT(1) if age > 50 && neighbors.count_above(WATER) > 0;
+        // 4. MUD FORMATION: Soil -> Mud if under water
+        DIRT(0) -> DIRT(1) after 50 if neighbors.count_above(WATER) > 0;
 
-        // 5. MUD CLEANING:
-        //    Mud exposed to "Flowing" water (neighbors that are water) might wash away to Sand.
-        //    This keeps the shallow areas sandy and deep areas muddy.
-        DIRT(1) -> DIRT(2) if age > 200 && neighbors.count_type(WATER) > 4;
+        // 5. MUD CLEANING: Mud -> Sand if near flowing water (many water neighbors)
+        DIRT(1) -> DIRT(2) after 200 if neighbors.count_type(WATER) > 4;
 
-        // 6. BEACH FORMATION:
-        //    Soil touching Water becomes Sand.
-        DIRT(0) -> DIRT(2) if age > 50 && neighbors.count_same_height(WATER) > 0;
+        // 6. BEACH FORMATION: Soil -> Sand if touching water
+        DIRT(0) -> DIRT(2) after 50 if neighbors.count_same_height(WATER) > 0;
 
         // 7. DRYING:
-        //    Wet sediments (Mud/Gravel) exposed to Air dry back to Soil.
-        DIRT(1) -> DIRT(0) if age > 100 && neighbors.count_above(AIR) > 0;
-        DIRT(3) -> DIRT(2) if age > 100 && neighbors.count_above(AIR) > 0;
+        // Mud -> Soil
+        DIRT(1) -> DIRT(0) after 100 if neighbors.count_above(AIR) > 0;
+        // Gravel -> Sand
+        DIRT(3) -> DIRT(2) after 100 if neighbors.count_above(AIR) > 0;
     }
 }

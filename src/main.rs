@@ -1107,8 +1107,13 @@ fn main() {
     set_mouse_capture(&window, true);
 
     let mut last_frame = Instant::now();
+
+    let mut last_stat_update = Instant::now();
+    let mut frames_received_this_sec = 0;
+    let mut real_tps = 0;
+
     let mut sim_paused = cli.disable_simulation;
-    let mut tps = 5;
+    let mut target_tps = 150; 
 
     // Initial cam upload
     renderer.update_camera(pos, yaw, pitch, mode);
@@ -1121,19 +1126,35 @@ fn main() {
                         let _ = tx_cmd.send(SimCommand::Stop);
                         elwt.exit();
                     }
-                    //                    WindowEvent::Resized(size) => renderer.resize(size.width, size.height),
                     WindowEvent::RedrawRequested => {
-                        // Check for simulation updates
+                        // 1. Process Simulation Data & Count Actual Throughput
                         let mut latest_svo = None;
+                        
+                        // Drain channel to get latest state and count how many ticks arrived
                         while let Ok(frame) = rx_data.try_recv() {
                             latest_svo = Some(frame);
+                            frames_received_this_sec += 1;
                         }
 
                         if let Some(svo) = latest_svo {
                             renderer.update_svo(&svo);
                         }
 
-                        // Input / Movement
+                        // 2. Update Window Title with Stats (Every 1 Second)
+                        if last_stat_update.elapsed() >= Duration::from_secs(1) {
+                            real_tps = frames_received_this_sec;
+                            frames_received_this_sec = 0;
+                            last_stat_update = Instant::now();
+                            
+                            let status_str = if sim_paused { "PAUSED" } else { "RUNNING" };
+                            
+                            window.set_title(&format!(
+                                "SVO Raycaster | Target FPS: {} | Real FPS: {} | Status: {}",
+                                target_tps, real_tps, status_str
+                            ));
+                        }
+
+                        // 3. Input / Movement
                         let dt = last_frame.elapsed().as_secs_f32();
                         last_frame = Instant::now();
 
@@ -1184,7 +1205,7 @@ fn main() {
                             } else {
                                 renderer.sun_el += dt;
                             }
-                            // clamp to avoid flipping through zenith; allow negative if you want “night”
+                            // clamp to avoid flipping through zenith
                             renderer.sun_el = renderer.sun_el.clamp(-1.3, 1.3);
                             renderer.update_sun(dt);
                         }
@@ -1214,16 +1235,22 @@ fn main() {
                             KeyCode::KeyP => {
                                 sim_paused = !sim_paused;
                                 let _ = tx_cmd.send(SimCommand::SetPaused(sim_paused));
+                                // Force immediate title update so UI feels responsive
+                                window.set_title(&format!(
+                                    "SVO Raycaster | Target: {} | Real: {} | Status: {}",
+                                    target_tps, real_tps, if sim_paused { "PAUSED" } else { "RUNNING" }
+                                ));
                             }
                             KeyCode::BracketLeft => {
-                                tps = (tps - 1).max(1);
-                                let _ = tx_cmd.send(SimCommand::SetTps(tps));
-                                println!("TPS: {}", tps);
+                                target_tps = (target_tps - 1).max(1);
+                                let _ = tx_cmd.send(SimCommand::SetTps(target_tps));
+                                // Console log remains useful for history
+                                println!("Target TPS: {}", target_tps);
                             }
                             KeyCode::BracketRight => {
-                                tps = (tps + 1).min(240);
-                                let _ = tx_cmd.send(SimCommand::SetTps(tps));
-                                println!("TPS: {}", tps);
+                                target_tps = (target_tps + 1).min(999); // Higher cap to test max speed
+                                let _ = tx_cmd.send(SimCommand::SetTps(target_tps));
+                                println!("Target TPS: {}", target_tps);
                             }
                             KeyCode::KeyM => mode = (mode + 1) % 3,
                             KeyCode::KeyQ | KeyCode::Escape => elwt.exit(),

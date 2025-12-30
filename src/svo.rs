@@ -7,6 +7,7 @@ use rustc_hash::FxHashMap;
 use std::cell::RefCell;
 use std::hash::{Hash, Hasher};
 use std::time::Instant;
+use std::collections::{HashMap, HashSet};
 
 /* ==================================================================================
 SECTION 1: CORE DATA STRUCTURES (CPU & GPU)
@@ -161,7 +162,74 @@ impl Hash for NodeKey {
     }
 }
 
+#[derive(Default)]
+pub struct EventScheduler {
+    /// Maps [Tick -> Set of Addresses to Update]
+    timeline: HashMap<u64, HashSet<usize>>,
+    
+    /// Maps [Address -> Tick]. Used to verify if a block is already scheduled
+    /// and to efficiently "debounce" (remove pending) updates.
+    pending_lookup: HashMap<usize, u64>,
+    
+    pub current_tick: u64,
+}
+
+impl EventScheduler {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Schedules an update. If an update was already pending, it is overwritten (debounced).
+    pub fn schedule(&mut self, idx: usize, delay: u32) {
+        // Rule: Default is 0 (next tick) -> delay 0 means execute at current_tick + 1
+        let target_tick = self.current_tick + (delay as u64).max(1);
+
+        // 1. Cancel existing pending update for this block (Debounce)
+        if let Some(old_tick) = self.pending_lookup.remove(&idx) {
+            // Optimization: If it's the same tick, do nothing
+            if old_tick == target_tick {
+                self.pending_lookup.insert(idx, target_tick);
+                return;
+            }
+            // Remove from the old bucket
+            if let Some(bucket) = self.timeline.get_mut(&old_tick) {
+                bucket.remove(&idx);
+            }
+        }
+
+        // 2. Insert new update
+        self.pending_lookup.insert(idx, target_tick);
+        self.timeline.entry(target_tick).or_default().insert(idx);
+    }
+
+    /// Schedules immediate neighbor updates (delay = 1 tick).
+    /// Does NOT remove existing future updates (e.g. a long-term growth timer),
+    /// unless we decide neighbor updates should override everything.
+    pub fn wake_neighbor(&mut self, idx: usize) {
+        // We use schedule(idx, 0) effectively
+        self.schedule(idx, 0); 
+    }
+
+    /// Advances time and returns the set of unique indices to process this tick.
+    pub fn pop_batch(&mut self) -> Option<HashSet<usize>> {
+        self.current_tick += 1;
+        
+        if let Some(batch) = self.timeline.remove(&self.current_tick) {
+            // Cleanup lookup table
+            for &idx in &batch {
+                self.pending_lookup.remove(&idx);
+            }
+            Some(batch)
+        } else {
+            None
+        }
+    }
+}
+
 pub struct SimulationWorkspace {
+    // scheduler
+    pub scheduler: EventScheduler,
+
     // Buffers for Physics/CA
     pub current: Vec<u16>,
     pub next: Vec<u16>,
@@ -175,6 +243,7 @@ pub struct SimulationWorkspace {
 impl SimulationWorkspace {
     pub fn new() -> Self {
         Self {
+            scheduler: EventScheduler::new(),
             current: Vec::new(),
             next: Vec::new(),
             build_nodes: Vec::with_capacity(4096),
