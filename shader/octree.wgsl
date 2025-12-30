@@ -219,10 +219,14 @@ fn calculate_lighting(
   do_shadows: bool
 ) -> vec3<f32> {
   var albedo = get_cell_albedo(cell_data);
-  let p_voxel = floor(pos - nrm * 0.1);
-  let g_voxel = vec3<u32>(bitcast<vec3<i32>>(p_voxel));
-  let j = hash01_from_u32(hash3_u32(g_voxel)) - 0.5;
-  albedo = clamp(albedo * (1.0 + 0.02 * j), vec3<f32>(0.0), vec3<f32>(1.0));
+
+  // Only apply voxel noise to solids, water looks better smooth
+  if (!is_transparent) {
+    let p_voxel = floor(pos - nrm * 0.1);
+    let g_voxel = vec3<u32>(bitcast<vec3<i32>>(p_voxel));
+    let j = hash01_from_u32(hash3_u32(g_voxel)) - 0.5;
+    albedo = clamp(albedo * (1.0 + 0.02 * j), vec3<f32>(0.0), vec3<f32>(1.0));
+  }
 
   let L     = normalize(ULight.sun_dir.xyz);
   let NdotL = max(dot(nrm, L), 0.0);
@@ -267,13 +271,14 @@ fn calculate_lighting(
       let half_vec = L - rd;
       if (length(half_vec) > 0.001) {
         let H = normalize(half_vec);
-        specular = vec3<f32>(pow(max(dot(nrm, H), 0.0), 64.0) * 1.5);
+        specular = vec3<f32>(pow(max(dot(nrm, H), 0.0), 256.0) * 4.0);
       }
   }
 
   var shadowVal = 1.0;
   if (do_shadows && NdotL > 0.0) {
-      shadowVal = trace_shadow(pos + nrm * 0.05, L, 500.0);
+      // Offset slightly more for shadows to prevent self-shadowing on flat partial blocks
+      shadowVal = trace_shadow(pos + nrm * 0.1, L, 500.0);
   }
 
   let sun_rgb = ULight.sun_col_intensity.xyz * sun_intensity;
@@ -322,10 +327,33 @@ fn trace_reflection(ro: vec3<f32>, rd: vec3<f32>) -> vec3<f32> {
             let t_hit   = max(e.tmin, 0.0);
             let hit_pos = ro + rd * t_hit;
             let norm    = voxel_normal(hit_pos, rd, e.bmin, e.size);
-            let cell   = n.data & 0xFFFFu;
-            let albedo = get_cell_albedo(cell);
+            let cell    = n.data & 0xFFFFu;
+            let pal_idx = pal_index_from_cell(cell);
 
-            let L     = normalize(ULight.sun_dir.xyz);
+            // --- FIXED: Handle Partial Blocks in Reflection ---
+            let is_water = (pal_idx == 4u);
+            if (is_water) {
+                 let qty     = ca_qty(cell);
+                 let qty_max = f32(QTY_MASK);
+                 let ratio   = clamp(f32(qty) / qty_max, 0.01, 1.0);
+
+                 if (ratio < 1.0) {
+                    let water_height = e.bmin.y + e.size * ratio;
+                    // If ray is moving Up and origin is above water, we are in the "Air" part
+                    if (rd.y > 0.0 && ro.y >= water_height) {
+                         continue; // Treat as air
+                    }
+                    // If ray is moving Down and hits the empty space first
+                    if (rd.y < 0.0 && hit_pos.y > water_height) {
+                        // Check if it actually hits water layer
+                        let t_surf = (water_height - ro.y) * inv_rd.y;
+                        if (t_surf > e.tmax) { continue; } // Missed water, hit exit wall in air
+                    }
+                 }
+            }
+
+            let albedo = get_cell_albedo(cell);
+            let L      = normalize(ULight.sun_dir.xyz);
             let NdotL = max(dot(norm, L), 0.0);
             let sun    = ULight.sun_col_intensity.xyz * ULight.sun_col_intensity.w;
             let ambient = vec3<f32>(0.1) * max(ULight.sun_col_intensity.w, 0.1);
@@ -416,54 +444,48 @@ fn trace_and_shade(initial_ray: Ray, initial_seg: vec2<f32>, sky_color: vec3<f32
             let pal_idx  = pal_index_from_cell(cell_id);
             let is_water = (pal_idx == WATER_PAL_IDX);
 
-            // --- WATER HEIGHT MODIFICATION START ---
+            // --- WATER HEIGHT MODIFICATION ---
             var force_water_normal_up = false;
+            var water_height = e.bmin.y + e.size;
 
             if (is_water) {
                 let qty     = ca_qty(cell_id);
                 let qty_max = f32(QTY_MASK);
                 let ratio   = clamp(f32(qty) / qty_max, 0.01, 1.0);
+                water_height = e.bmin.y + e.size * ratio;
 
-                // Calculate absolute world height of the water surface
-                let water_height = e.bmin.y + e.size * ratio;
-
-                // Ray-Plane Intersection: ro.y + rd.y * t = h => t = (h - ro.y) / rd.y
-                // Note: ray.inv_rd.y is 1.0/rd.y
                 if (ratio < 1.0) {
                     let t_surf = (water_height - ray.ro.y) * ray.inv_rd.y;
-
                     if (ray.rd.y < 0.0) {
                         // Looking Down
-                        // If surface is further than entry, we enter at surface
                         if (t_surf > t_near) {
                             if (t_surf < t_far) {
-                                // Hit the water surface inside the voxel
                                 t_near = t_surf;
                                 force_water_normal_up = true;
                             } else {
-                                // Hit the empty space above the water (missed water)
-                                // Skip to next node (Air)
+                                // Hit air above water
                                 continue;
                             }
                         }
                     } else {
-                         // Looking Up (or sideways/up)
-                         // If surface is below the exit, we exit at surface
+                         // Looking Up
                          if (t_surf < t_far && t_surf > t_near) {
                              t_far = t_surf;
                          }
                     }
                 }
             }
-            // --- WATER HEIGHT MODIFICATION END ---
 
             let dist = max(0.0, t_far - t_near);
 
             // --- 1. Camera Initialization ---
             if (t_near < 0.001 && current_mat_id == 0xFFFFu) {
                 if (is_water) {
-                    current_mat_id = pal_idx;
-                    is_underwater  = true;
+                    // Check if camera is strictly below water height
+                    if (ray.ro.y < water_height) {
+                        current_mat_id = pal_idx;
+                        is_underwater  = true;
+                    }
                 }
             }
 
@@ -472,9 +494,21 @@ fn trace_and_shade(initial_ray: Ray, initial_seg: vec2<f32>, sky_color: vec3<f32
 
             if (is_same_vol) {
                 if (is_underwater) {
-                    let absorption = exp(-WATER_ABSORB * dist * WATER_DENSITY);
-                    accum_fog += water_scatter * (vec3<f32>(1.0) - absorption) * transmittance;
-                    transmittance *= absorption;
+                    // --- FIXED: Beer's Law for Partial Blocks ---
+                    // Only absorb if ray segment is below water_height
+                    var absorb_dist = dist;
+                    if (ray.ro.y >= water_height && ray.rd.y < 0.0) {
+                         // Ray started above, entered, we only care about part below
+                         // Actually loop logic should have handled t_near, but if camera is inside voxel bounds
+                         // but above water level, we must clamp.
+                         if (t_near < 0.001) { absorb_dist = 0.0; }
+                    }
+
+                    if (absorb_dist > 0.0) {
+                        let absorption = exp(-WATER_ABSORB * absorb_dist * WATER_DENSITY);
+                        accum_fog += water_scatter * (vec3<f32>(1.0) - absorption) * transmittance;
+                        transmittance *= absorption;
+                    }
                 }
                 continue;
             }
@@ -490,12 +524,10 @@ fn trace_and_shade(initial_ray: Ray, initial_seg: vec2<f32>, sky_color: vec3<f32
             let hit_pos = ray.ro + ray.rd * t_near;
             var norm    = voxel_normal(hit_pos, ray.rd, e.bmin, e.size);
 
-            // Override normal for partial water surface
             if (force_water_normal_up) {
                 norm = vec3<f32>(0.0, 1.0, 0.0);
             }
 
-            // Fix normal direction if we are inside hitting outwards
             let inside_hit = dot(norm, ray.rd) > 0.0;
             if (inside_hit) { norm = -norm; }
 
@@ -508,10 +540,10 @@ fn trace_and_shade(initial_ray: Ray, initial_seg: vec2<f32>, sky_color: vec3<f32
                 refl_factor = F0 + (1.0 - F0) * pow(1.0 - NdotV, 5.0);
                 if (inside_hit) { refl_factor = max(refl_factor, smoothstep(0.0, 0.4, 1.0 - NdotV)); }
 
-                // Secondary Reflection Ray
                 if (transmittance.x > 0.01) {
                     let reflect_dir = reflect(ray.rd, norm);
-                    let reflect_pos = hit_pos + norm * 0.001;
+                    // Ensure we don't self-intersect the flat surface
+                    let reflect_pos = hit_pos + norm * 0.01;
                     reflection_col = trace_reflection(reflect_pos, reflect_dir);
                 }
 
@@ -525,6 +557,7 @@ fn trace_and_shade(initial_ray: Ray, initial_seg: vec2<f32>, sky_color: vec3<f32
                         refl_factor = 1.0;
                     } else {
                         let do_shadows = false;
+                        // For surface light, we use the geometric normal (flat) for highlights
                         let surface_light = calculate_lighting(hit_pos, norm, ray.rd, cell_id, is_transparent, do_shadows);
 
                         accum_color += reflection_col * refl_factor * transmittance;
@@ -536,7 +569,7 @@ fn trace_and_shade(initial_ray: Ray, initial_seg: vec2<f32>, sky_color: vec3<f32
                         ray.rd = normalize(refract_dir);
                         ray.inv_rd = 1.0 / ray.rd;
                         ray.mask = (select(0u, 1u, ray.rd.x < 0.0) | select(0u, 2u, ray.rd.y < 0.0) | select(0u, 4u, ray.rd.z < 0.0));
-                        ray.ro = hit_pos + ray.rd * 0.002;
+                        ray.ro = hit_pos + ray.rd * 0.005;
 
                         let new_seg = intersect_aabb_preinv(ray.ro, ray.inv_rd, vec3<f32>(0.0), vec3<f32>(UWorld.root_size));
                         if (aabb_segment_hit(new_seg)) {
@@ -559,19 +592,17 @@ fn trace_and_shade(initial_ray: Ray, initial_seg: vec2<f32>, sky_color: vec3<f32
             accum_color += surface_light * mat_alpha * transmittance * (1.0 - refl_factor);
             transmittance *= (1.0 - mat_alpha) * (1.0 - refl_factor);
 
-            // --- 4. Post-Surface State Update ---
             current_mat_id = pal_idx;
             is_underwater  = is_water;
 
             if (is_underwater) {
-                let absorption = exp(-WATER_ABSORB * dist * WATER_DENSITY);
-                accum_fog += water_scatter * (vec3<f32>(1.0) - absorption) * transmittance;
-                transmittance *= absorption;
+                 // Initial step into water absorption handled next loop or implicitly
+                 // transmittance *= absorption...
             }
             continue;
         }
 
-        // --- Internal Node Traversal (Standard Octree) ---
+        // --- Internal Node Traversal ---
         if (is_internal) {
             let half_size = e.size * 0.5;
             let center    = e.bmin + vec3<f32>(half_size);
@@ -634,33 +665,29 @@ fn trace_shadow(ro: vec3<f32>, rd: vec3<f32>, max_dist: f32) -> f32 {
     let n = Nodes[e.idx];
 
     if ((n.data & 0x01000000u) != 0u) {
-        let cell    = n.data & 0xFFFFu; // MASK u16
+        let cell    = n.data & 0xFFFFu;
         let pal_idx = pal_index_from_cell(cell);
 
-        // --- SHADOW HEIGHT CHECK ---
-        // For shadows, we can do a simplified check.
-        // If it's a partial water block, we need to check if the ray hits the water part.
-        let is_water = (pal_idx == 4u); // 4 is Water
+        // --- FIXED: Shadow Transparency for Partial Blocks ---
+        let is_water = (pal_idx == 4u);
         if (is_water) {
              let qty     = ca_qty(cell);
              let qty_max = f32(QTY_MASK);
-             let ratio   = f32(qty) / qty_max;
-
+             let ratio   = clamp(f32(qty) / qty_max, 0.01, 1.0);
              if (ratio < 1.0) {
                  let water_height = e.bmin.y + e.size * ratio;
-
-                 // If ray originates below water height and goes up, it hits.
-                 // If ray originates above and goes down, check intersection.
-                 // Simplified: Does the ray segment [tmin, tmax] overlap the filled part?
-
-                 // Overlap logic is complex for shadows without precise t,
-                 // but typically water shadows are disabled or minimal.
-                 // Assuming water casts faint shadows or none.
-                 // If you want accurate water shadows, you repeat the trace_and_shade geometric logic here.
-                 // For now, let's treat partial water as full transparent for shadows to keep perf up.
-                 let alpha   = Palette[pal_idx].w;
-                 if (alpha > 0.9) { return 0.0; }
-                 continue;
+                 // If ray segment in this voxel is strictly above water height, it doesn't occlude
+                 if (rd.y > 0.0) {
+                     // Going up: if we start above water, we miss.
+                     if (ro.y > water_height) { continue; }
+                 } else {
+                     // Going down: if we end above water, we miss
+                     // Or intersecting logic... simpler: if shadow ray originates above water
+                     // and we hit this voxel, do we hit the water part?
+                     // Approximate: Treat partial water as fully transparent for shadows
+                     // to get nice light on the bottom
+                     return 1.0;
+                 }
              }
         }
 
