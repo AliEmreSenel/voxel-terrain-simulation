@@ -188,7 +188,8 @@ impl Svo {
         let stride_y = n_usize;
         let stride_z = n_usize * n_usize;
         let mut stats = StepStats::default();
-
+        let boundary_rock = ca16::pack(ca16::CellType::Stone, 0, 0);
+        
         // 4) Local Rules Pass (Update Attributes)
         // We iterate over the active bounds and apply the cellular automata rules
         for z in b_min.z..=b_max.z {
@@ -865,7 +866,7 @@ define_automata! {
         // =================================================================
 
         // WEATHERING: Stone erodes if exposed
-        STONE(_) -> DIRT(0) if age > 400 && (neighbors.count_above(AIR) > 0 || neighbors.count_type(WATER) > 0);
+        STONE(_) -> DIRT(0) if age > 400 && (neighbors.count_above(AIR) > 0 && neighbors.count_type(WATER) > 0);
 
         // LITHIFICATION: Mud becomes Stone ONLY if deeply buried (covered by Stone/Dirt)
         DIRT(1) -> STONE(0) if age > 300 && (neighbors.count_above(STONE) > 0 || neighbors.count_above(DIRT) > 0);

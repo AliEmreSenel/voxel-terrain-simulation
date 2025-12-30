@@ -150,7 +150,7 @@ impl PerlinWorld {
                         }
                     } else {
                         buffer[idx as usize] = if gy <= water_level {
-                            ca16::pack(CellType::Water, 0, 255)
+                            ca16::pack(CellType::Water, 0, ca16::QTY_MAX)
                         } else {
                             0
                         };
