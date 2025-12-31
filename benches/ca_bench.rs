@@ -8,8 +8,8 @@ use svo_gpu::svo::{EventScheduler, IVec3, SimulationWorkspace, Svo};
 // =========================================================================
 
 const SIZES: [u32; 2] = [64, 128];
-const SEEDS: [u64; 3] = [12345, 67890, 42];
-const STEPS_PER_ITER: usize = 10; // Measure a burst of 5 frames
+const SEED: u64 = 42;
+const STEPS_PER_ITER: usize = 100; // Measure a burst of 5 frames
 
 // =========================================================================
 // SETUP HELPER: Generate Unstable SVO State
@@ -78,76 +78,69 @@ fn setup_unstable_svo(size: u32, seed: u64) -> (Svo, SimulationWorkspace) {
 fn bench_svo_physics_burst(c: &mut Criterion) {
     let mut group = c.benchmark_group("ca_bench");
 
+    let seed = SEED;
+
     for &size in &SIZES {
         // Adjust sampling for large grids
         if size >= 128 {
             group.sample_size(10);
         }
+        let bench_id = BenchmarkId::new(
+            format!("grid_{}", size),
+            format!("iters_{}", STEPS_PER_ITER),
+        );
 
-        for &seed in &SEEDS {
-            let bench_id = BenchmarkId::new(format!("grid_{}", size), format!("seed_{}", seed));
+        // 1. SETUP & DRY RUN
+        // We calculate the TOTAL updates over the 5 steps to report accurate throughput.
+        let (start_svo, start_ws) = setup_unstable_svo(size, seed);
 
-            // 1. SETUP & DRY RUN
-            // We calculate the TOTAL updates over the 5 steps to report accurate throughput.
-            let (start_svo, start_ws) = setup_unstable_svo(size, seed);
+        let mut temp_svo = start_svo.clone();
+        let mut temp_ws = start_ws.clone(); // Clone buffers for dry run
+        let mut total_updates = 0u64;
 
-            let mut temp_svo = start_svo.clone();
-            let mut temp_ws = start_ws.clone(); // Clone buffers for dry run
-            let mut total_updates = 0u64;
-
-            // Perform Dry Run of 5 steps
-            for _ in 0..STEPS_PER_ITER {
-                let (next, stats) = temp_svo.step_terrain_with_stats(&mut temp_ws);
-                temp_svo = next;
-                total_updates += (stats.changed_cells + stats.moved_water_units) as u64;
-            }
-
-            if total_updates == 0 {
-                panic!("Invalid Benchmark: Seed {} resulted in 0 updates.", seed);
-            }
-
-            // Configure Throughput:
-            // "Elements" = Total distinct voxel updates performed in the 5-step sequence
-            group.throughput(Throughput::Elements(total_updates));
-
-            eprintln!(
-                "   [Setup] Grid: {} | Seed: {} | Total Updates (5 ticks): {}",
-                size, seed, total_updates
-            );
-
-            // 2. MEASURE
-            group.bench_with_input(bench_id, &(size, seed), |b, _| {
-                // Create a mutable workspace for the benchmark loop.
-                // We don't need to re-allocate buffers inside the loop, just reuse this one.
-                // The SVO step logic overwrites the buffers anyway.
-                let mut ws = SimulationWorkspace::new();
-                ws.ensure_size(size as usize);
-
-                b.iter(|| {
-                    // A. RESET STATE
-                    // We must start from the exact same initial SVO every iteration.
-                    let mut current_svo = start_svo.clone();
-
-                    // Reset scheduler to Time=0.
-                    // This ensures the first step scans the grid correctly,
-                    // and subsequent steps (1..5) use the schedule built up during this burst.
-                    ws.scheduler = EventScheduler::new();
-
-                    // B. RUN BURST
-                    for _ in 0..STEPS_PER_ITER {
-                        let (next_svo, _) = current_svo.step_terrain_with_stats(black_box(&mut ws));
-                        current_svo = next_svo;
-                    }
-
-                    // Prevent optimization
-                    black_box(current_svo);
-                })
-            });
+        // Perform Dry Run of 5 steps
+        for _ in 0..STEPS_PER_ITER {
+            let (next, stats) = temp_svo.step_terrain_with_stats(&mut temp_ws);
+            temp_svo = next;
+            total_updates += (stats.changed_cells + stats.moved_water_units) as u64;
         }
+
+        if total_updates == 0 {
+            panic!("Invalid Benchmark: Seed {} resulted in 0 updates.", seed);
+        }
+
+        // Configure Throughput:
+        // "Elements" = Total distinct voxel updates performed in the 5-step sequence
+        group.throughput(Throughput::Elements(total_updates));
+
+        eprintln!(
+            "   [Setup] Grid: {} | Seed: {} | Total Updates ({} ticks): {}",
+            size, seed, STEPS_PER_ITER, total_updates
+        );
+
+        // 2. MEASURE
+        group.bench_with_input(bench_id, &(size, seed), |b, _| {
+            b.iter(|| {
+                // A. RESET STATE
+                // We must start from the exact same initial SVO every iteration.
+                let mut current_svo = start_svo.clone();
+                let mut current_ws = start_ws.clone();
+
+                // B. RUN BURST
+                for _ in 0..STEPS_PER_ITER {
+                    let (next_svo, _) =
+                        current_svo.step_terrain_with_stats(black_box(&mut current_ws));
+                    current_svo = next_svo;
+                }
+
+                // Prevent optimization
+                black_box(current_svo);
+            })
+        });
     }
+
     group.finish();
 }
 
 criterion_group!(benches, bench_svo_physics_burst);
 criterion_main!(benches);
-
