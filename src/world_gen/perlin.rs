@@ -279,31 +279,3 @@ fn fbm2d(
         0.0
     }
 }
-
-#[inline]
-fn fbm3d(
-    n: &Perlin,
-    x: f64,
-    y: f64,
-    z: f64,
-    base_freq: f64,
-    octaves: u32,
-    lacunarity: f64,
-    gain: f64,
-) -> f64 {
-    let mut freq = base_freq.max(f64::EPSILON);
-    let mut amp = 1.0;
-    let mut sum = 0.0;
-    let mut norm = 0.0;
-    for _ in 0..octaves {
-        sum += amp * n.get([x * freq, y * freq, z * freq]);
-        norm += amp;
-        freq *= lacunarity;
-        amp *= gain;
-    }
-    if norm > 0.0 {
-        sum / norm
-    } else {
-        0.0
-    }
-}
