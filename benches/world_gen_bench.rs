@@ -33,10 +33,8 @@ fn bench_perlin_generation(c: &mut Criterion) {
             group.bench_with_input(bench_id, &(size, seed), |b, &(s, seed)| {
                 // Pre-calculate world config so we only measure SVO build time
                 let world = PerlinWorld::new(
-                    s, seed, 0.002, // Terrain scale
-                    0.5,   // Height fraction
-                    0.0,   // Cave scale (0.0 = solid terrain, consistent load)
-                    0.35,
+                    s, seed, 1.0,  // Terrain scale
+                    0.25, // Height fraction
                 );
 
                 b.iter(|| {

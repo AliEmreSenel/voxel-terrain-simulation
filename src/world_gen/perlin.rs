@@ -12,39 +12,22 @@ pub struct PerlinWorld {
     pub requested_size: u32,
     pub terrain_scale: f64,
     pub height_fraction: f64,
-    pub cave_scale: f64,
-    pub cave_threshold: f64,
     pub height_octaves: u32,
     pub height_persistence: f64,
     pub height_lacunarity: f64,
-    pub cave_octaves: u32,
-    pub cave_persistence: f64,
-    pub cave_lacunarity: f64,
     h2d: Perlin,
     c3d: Perlin,
 }
 
 impl PerlinWorld {
-    pub fn new(
-        requested_size: u32,
-        seed: u32,
-        terrain_scale: f64,
-        height_fraction: f64,
-        cave_scale: f64,
-        cave_threshold: f64,
-    ) -> Self {
+    pub fn new(requested_size: u32, seed: u32, terrain_scale: f64, height_fraction: f64) -> Self {
         Self {
             requested_size,
             terrain_scale,
             height_fraction,
-            cave_scale,
-            cave_threshold,
             height_octaves: 5,
             height_persistence: 0.5,
             height_lacunarity: 2.0,
-            cave_octaves: 4,
-            cave_persistence: 0.5,
-            cave_lacunarity: 2.0,
             h2d: Perlin::new(seed),
             c3d: Perlin::new(seed.wrapping_mul(1664525).wrapping_add(1013904223)),
         }
@@ -111,7 +94,7 @@ impl PerlinWorld {
                 for ly in 0..16 {
                     let gy = (y0 + ly) as f64;
                     // Optimization: Check quick reject before calculating Morton index
-                    if gy > h + 10.0 && gy > water_level && self.cave_scale <= 0.0 {
+                    if gy > h + 10.0 && gy > water_level {
                         // Default is 0, so if buffer was zeroed we can skip write,
                         // but careful if buffer is reused dirty.
                         // Assuming ws.ensure_size zeros it or we write 0:
@@ -121,23 +104,7 @@ impl PerlinWorld {
                     }
 
                     let idx = col_idx_base | (spread_bits(ly) << 1);
-                    let mut solid = gy <= h;
-
-                    if solid && self.cave_scale > 0.0 {
-                        let n3 = fbm3d(
-                            &self.c3d,
-                            (x0 + lx) as f64,
-                            gy,
-                            (z0 + lz) as f64,
-                            self.cave_scale / s,
-                            self.cave_octaves,
-                            2.0,
-                            0.5,
-                        );
-                        if n3 > self.cave_threshold {
-                            solid = false;
-                        }
-                    }
+                    let solid = gy <= h;
 
                     if solid {
                         let age = self.get_age((x0 + lx) as f64, gy, (z0 + lz) as f64);
@@ -190,23 +157,7 @@ impl VoxelSource for PerlinWorld {
         }
 
         let h = self.height_at(x as f64, z as f64);
-        let mut solid = yf <= h;
-
-        if solid && self.cave_scale > 0.0 {
-            let n3 = fbm3d(
-                &self.c3d,
-                x as f64,
-                yf,
-                z as f64,
-                self.cave_scale / s,
-                self.cave_octaves,
-                self.cave_lacunarity,
-                self.cave_persistence,
-            );
-            if n3 > self.cave_threshold {
-                solid = false;
-            }
-        }
+        let solid = yf <= h;
 
         if solid {
             let age = self.get_age(x as f64, yf, z as f64);
@@ -235,8 +186,6 @@ impl VoxelSource for PerlinWorld {
         z0: u32,
         size: u32,
     ) -> Option<Result<Option<u16>, ()>> {
-        let allow_solid = self.cave_scale == 0.0;
-
         // 1. Bounds Check
         if x0 >= self.requested_size || z0 >= self.requested_size {
             return Some(Ok(None));
@@ -294,14 +243,8 @@ impl VoxelSource for PerlinWorld {
             }
         }
 
-        // Entirely below lowest terrain point -> Solid Stone
-        // (Only safe if no caves are generated, OR if we accept caves might be missed in "Solid" hints.
-        // If caves are enabled, we technically can't promise Uniform Solid, only Uniform-ish.
-        // But usually, we only return Solid hint if caves are disabled or we are VERY deep).
-        if allow_solid {
-            if y_top < min_h - 10.0 {
-                return Some(Ok(Some(ca16::pack(CellType::Stone, 0, ca16::QTY_MAX))));
-            }
+        if y_top < min_h - 10.0 {
+            return Some(Ok(Some(ca16::pack(CellType::Stone, 0, ca16::QTY_MAX))));
         }
 
         // Mixed content

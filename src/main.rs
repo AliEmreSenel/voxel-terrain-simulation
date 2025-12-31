@@ -19,7 +19,7 @@ use winit::{
     keyboard::{KeyCode, PhysicalKey},
     window::{CursorGrabMode, Window, WindowBuilder},
 };
-use crate::ca::StepStats;
+use svo_gpu::ca::StepStats;
 
 // ==================================================================================
 //                                 CONSTANTS & TYPES
@@ -933,10 +933,6 @@ struct Cli {
     terrain_scale: f64,
     #[arg(long, default_value_t = 0.5)]
     height_fraction: f64,
-    #[arg(long, default_value_t = 0.0)]
-    cave_scale: f64,
-    #[arg(long, default_value_t = 0.35)]
-    cave_threshold: f64,
     #[arg(long, default_value_t = false)]
     disable_simulation: bool,
     #[arg(long, default_value_t = 1)]
@@ -986,8 +982,6 @@ fn main() {
                 cli.seed,
                 cli.terrain_scale,
                 cli.height_fraction,
-                cli.cave_scale,
-                cli.cave_threshold,
             ),
             cli.size,
             &mut prog,
