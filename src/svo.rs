@@ -6,7 +6,7 @@ use log::debug;
 use rayon::join;
 use rustc_hash::FxHashMap;
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::ops::{Add, Sub};
 use std::time::Instant;
@@ -554,10 +554,9 @@ impl Hash for NodeKey {
 #[derive(Default)]
 pub struct EventScheduler {
     /// Maps [Tick -> Set of Addresses to Update]
-    timeline: HashMap<u64, HashSet<usize>>,
+    timeline: BTreeMap<u64, HashSet<usize>>, 
 
     /// Maps [Address -> Tick]. Used to verify if a block is already scheduled
-    /// and to efficiently "debounce" (remove pending) updates.
     pending_lookup: HashMap<usize, u64>,
 
     pub current_tick: u64,
@@ -583,6 +582,11 @@ impl EventScheduler {
             // Remove from the old bucket
             if let Some(bucket) = self.timeline.get_mut(&old_tick) {
                 bucket.remove(&idx);
+                // [Optimization] If bucket is empty, remove the tick entry 
+                // to keep BTreeMap clean and pop_batch fast
+                if bucket.is_empty() {
+                    self.timeline.remove(&old_tick);
+                }
             }
         }
 
@@ -601,8 +605,15 @@ impl EventScheduler {
 
     /// Advances time and returns the set of unique indices to process this tick.
     pub fn pop_batch(&mut self) -> Option<HashSet<usize>> {
-        self.current_tick += 1;
+        // 1. Get the smallest tick number currently in the timeline
+        // Since BTreeMap is sorted, the first key is the earliest scheduled event.
+        let next_tick = *self.timeline.keys().next()?;
 
+        // 2. Ensure we don't go backwards (sanity check), then jump time forward
+        if next_tick > self.current_tick {
+            self.current_tick = next_tick;
+        }
+        // 3. Remove and return that batch
         if let Some(batch) = self.timeline.remove(&self.current_tick) {
             // Cleanup lookup table
             for &idx in &batch {
