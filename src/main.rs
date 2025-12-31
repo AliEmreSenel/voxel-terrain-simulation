@@ -25,6 +25,7 @@ use winit::{
     keyboard::{KeyCode, PhysicalKey},
     window::{CursorGrabMode, Window, WindowBuilder},
 };
+use crate::ca::StepStats;
 
 // ==================================================================================
 //                                 CONSTANTS & TYPES
@@ -1021,7 +1022,7 @@ fn main() {
 
     let gpu_svo: GpuSvo = (&svo).into();
     let (tx_cmd, rx_cmd) = mpsc::channel::<SimCommand>();
-    let (tx_data, rx_data) = mpsc::channel::<GpuSvo>();
+    let (tx_data, rx_data) = mpsc::channel::<(GpuSvo, StepStats)>();
 
     // 2. Start Simulation Thread
     if !cli.disable_simulation {
@@ -1053,10 +1054,10 @@ fn main() {
                 if !paused {
                     let now = Instant::now();
                     if now >= next_tick {
-                        let next_svo = svo_sim.step_terrain(&mut sim_workspace);
+                        let (next_svo, stats) = svo_sim.step_terrain_with_stats(&mut sim_workspace);
                         let frame: GpuSvo = (&next_svo).into();
                         svo_sim = next_svo;
-                        if tx_data.send(frame).is_err() {
+                        if tx_data.send((frame, stats)).is_err() {
                             return;
                         } // Receiver closed
                         next_tick += tick_dt;
@@ -1066,9 +1067,7 @@ fn main() {
                     } else {
                         std::thread::sleep((next_tick - now).min(Duration::from_millis(5)));
                     }
-                } else {
-                    std::thread::sleep(Duration::from_millis(50));
-                }
+                }           
             }
         });
     }
@@ -1110,7 +1109,8 @@ fn main() {
     let mut frame_times = VecDeque::new(); // Stores timestamps of frames
     let start_time = Instant::now();       // Used to handle the ramp-up period correctly
     let mut last_stat_update = Instant::now();
-    let mut real_tps = 0.0;                // Float for precision
+    let mut real_tps = 0.0;                
+    let mut current_stats = StepStats::default();
 
     let mut sim_paused = cli.disable_simulation;
     
@@ -1130,17 +1130,17 @@ fn main() {
                     }
                     WindowEvent::RedrawRequested => {
                         // 1. Process Simulation Data & Count Actual Throughput
-                        let mut latest_svo = None;
+                        let mut latest_svo = None;                        
                         let now = Instant::now();
                         
-                        // Drain channel to get latest state and count how many ticks arrived
-                        while let Ok(frame) = rx_data.try_recv() {
+                        while let Ok((frame, stats)) = rx_data.try_recv() {
                             latest_svo = Some(frame);
+                            current_stats = stats; 
                             // Record the arrival time of this tick
                             frame_times.push_back(now);
                         }
 
-                        while frame_times.front().map_or(false, |&t| now.duration_since(t).as_secs_f32() > 10.0) {
+                        while frame_times.front().is_some_and(|&t| now.duration_since(t).as_secs_f32() > 10.0) {
                             frame_times.pop_front();
                         }
 
@@ -1166,10 +1166,19 @@ fn main() {
                             last_stat_update = now;
                             
                             let status_str = if sim_paused { "PAUSED" } else { "RUNNING" };
-                            
+                            let fraction = if current_stats.total_non_air > 0 {
+                                (current_stats.scheduled_count as f32 / current_stats.total_non_air as f32) * 100.0
+                            } else {
+                                0.0
+                            };
+
                             window.set_title(&format!(
-                                "SVO Raycaster | FPS MA: {:.2} | Status: {}",
-                                real_tps, status_str
+                                "SVO Raycaster | FPS MA: {:.2} | Active: {}/{} ({:.2}%) | Status: {}",
+                                real_tps, 
+                                current_stats.scheduled_count, 
+                                current_stats.total_non_air, 
+                                fraction, 
+                                status_str
                             ));
                         }
 

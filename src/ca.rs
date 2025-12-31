@@ -67,20 +67,20 @@ pub mod ca16 {
 pub struct StepStats {
     pub changed_cells: u32,
     pub moved_water_units: u32,
+    pub scheduled_count: u32,
+    pub total_non_air: u32,
 }
-
 /* ==================== Simulation Implementation ==================== */
 
 impl Svo {
-    pub fn step_terrain(&self, workspace: &mut SimulationWorkspace) -> Svo {
-        self.step_terrain_with_stats(workspace).0
-    }
-
     pub fn step_terrain_with_stats(&self, workspace: &mut SimulationWorkspace) -> (Svo, StepStats) {
         let n = self.padded_size;
         if n == 0 { return (self.clone(), StepStats::default()); }
 
         workspace.ensure_size(n as usize);
+
+        let mut stats = StepStats::default();
+        let mut total_volume = 0;
         
         // --- 1. Preparation & Reconstruction ---
         // (This remains mostly the same, ensuring we start with a clean state)
@@ -98,6 +98,7 @@ impl Svo {
             self.walk_leaves(root, 0, 0, 0, n, &mut |x0, y0, z0, sz, v| {
                 if ca16::is_air(v) { return; }
                 has_content = true;
+                total_volume += (sz * sz * sz) as u32;
                 
                 min_b.x = min_b.x.min(x0 as i32); min_b.y = min_b.y.min(y0 as i32); min_b.z = min_b.z.min(z0 as i32);
                 max_b.x = max_b.x.max((x0 + sz) as i32); max_b.y = max_b.y.max((y0 + sz) as i32); max_b.z = max_b.z.max((z0 + sz) as i32);
@@ -116,6 +117,7 @@ impl Svo {
                 }
             });
         }
+        stats.total_non_air = total_volume;
 
         if !has_content { return (self.clone(), StepStats::default()); }
 
@@ -124,7 +126,6 @@ impl Svo {
         let n_usize = n as usize;
         let stride_y = n_usize;
         let stride_z = n_usize * n_usize;
-        let mut stats = StepStats::default();
 
         // --- DIRTY TRACKING INIT ---
         // Initialize inverted bounds so the first update sets them correctly
@@ -151,6 +152,10 @@ impl Svo {
 
         // --- 2. Event Processing ---
         if let Some(batch) = scheduler.pop_batch() {
+            stats.scheduled_count = batch.iter()
+                .filter(|&&idx| !ca16::is_air(workspace.next[idx]))
+                .count() as u32;
+
             for idx in batch {
                 let p = workspace.next[idx]; 
                 if ca16::is_air(p) { continue; }
