@@ -10,6 +10,7 @@ use std::{
 use svo_gpu::{
     svo::{build_svo_par, BuildProgress, GpuSvo, SimulationWorkspace},
     world_gen::{debug::DebugWorld, perlin::PerlinWorld},
+ca::StepStats
 };
 use wgpu::{util::DeviceExt, Backends, InstanceDescriptor, InstanceFlags, StoreOp};
 use winit::{
@@ -17,9 +18,8 @@ use winit::{
     event::*,
     event_loop::EventLoop,
     keyboard::{KeyCode, PhysicalKey},
-    window::{CursorGrabMode, Window, WindowBuilder},
+    window::{CursorGrabMode, Window},
 };
-use svo_gpu::ca::StepStats;
 
 // ==================================================================================
 //                                 CONSTANTS & TYPES
@@ -207,7 +207,7 @@ struct Renderer {
 
 impl Renderer {
     async fn new(window: Arc<Window>, width: u32, height: u32, gpu_svo: &GpuSvo) -> Self {
-        let instance = wgpu::Instance::new(InstanceDescriptor {
+        let instance = wgpu::Instance::new(&InstanceDescriptor {
             backends: Backends::VULKAN | Backends::DX12 | Backends::METAL,
             flags: InstanceFlags::default(), // Removed DEBUG for perf, add back if needed
             ..Default::default()
@@ -225,8 +225,8 @@ impl Renderer {
 
         let mut limits = wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits());
         // Max out SSBO limits for large octrees
-        limits.max_buffer_size = 2147483648;
-        limits.max_storage_buffer_binding_size = 2147483648;
+        limits.max_buffer_size = 2147483649;
+        limits.max_storage_buffer_binding_size = 2147483644;
 
         let (device, queue) = adapter
             .request_device(
@@ -234,8 +234,10 @@ impl Renderer {
                     label: None,
                     required_features: wgpu::Features::default(),
                     required_limits: limits,
+                    experimental_features: wgpu::ExperimentalFeatures::disabled(),
+                    memory_hints: wgpu::MemoryHints::Performance,
+                    trace: wgpu::Trace::Off
                 },
-                None,
             )
             .await
             .unwrap();
@@ -636,6 +638,7 @@ impl Renderer {
                         load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
                         store: StoreOp::Store,
                     },
+                    depth_slice: None
                 })],
                 ..Default::default()
             });
@@ -772,13 +775,15 @@ fn make_compute_pipeline(
     let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
         label: None,
         bind_group_layouts: &[bgl],
-        push_constant_ranges: &[],
+        immediate_size: 0
     });
     device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
         label: Some(entry),
         layout: Some(&layout),
         module,
-        entry_point: entry,
+        entry_point: Some(entry),
+        cache: None,
+        compilation_options: wgpu::PipelineCompilationOptions::default()
     })
 }
 
@@ -814,24 +819,26 @@ fn make_present_pipeline(
     let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
         label: None,
         bind_group_layouts: &[&bgl],
-        push_constant_ranges: &[],
+        immediate_size: 0
     });
     let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: Some("present_pipeline"),
         layout: Some(&layout),
         vertex: wgpu::VertexState {
             module: &shader,
-            entry_point: "vs_fullscreen",
+            entry_point: Some("vs_fullscreen"),
+        compilation_options: wgpu::PipelineCompilationOptions::default(),
             buffers: &[],
         },
         fragment: Some(wgpu::FragmentState {
             module: &shader,
-            entry_point: "fs_present",
+            entry_point: Some("fs_present"),
             targets: &[Some(wgpu::ColorTargetState {
                 format,
                 blend: Some(wgpu::BlendState::REPLACE),
                 write_mask: wgpu::ColorWrites::ALL,
             })],
+        compilation_options: wgpu::PipelineCompilationOptions::default()
         }),
         primitive: wgpu::PrimitiveState {
             topology: wgpu::PrimitiveTopology::TriangleList,
@@ -839,7 +846,8 @@ fn make_present_pipeline(
         },
         depth_stencil: None,
         multisample: wgpu::MultisampleState::default(),
-        multiview: None,
+        multiview_mask: None,
+        cache: None
     });
     (pipeline, bgl)
 }
@@ -1062,14 +1070,14 @@ fn main() {
 
     // 3. WGPU Setup
     let event_loop = EventLoop::new().unwrap();
-    let window = Arc::new(
-        WindowBuilder::new()
+    let window_attr = Window::default_attributes()
             .with_title("SVO Raycaster")
-            .with_inner_size(LogicalSize::new(cli.width, cli.height))
-            .build(&event_loop)
-            .unwrap(),
-    );
+            .with_inner_size(LogicalSize::new(cli.width, cli.height));
 
+    let window = Arc::new(
+        event_loop.create_window(window_attr).unwrap()
+    );
+            
     // Block on async init to keep main sync
     let mut renderer = block_on(Renderer::new(
         window.clone(),
