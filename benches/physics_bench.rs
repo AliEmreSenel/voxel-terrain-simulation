@@ -8,7 +8,7 @@ use svo_gpu::svo::{EventScheduler, SimulationWorkspace, Svo};
 // CONFIGURATION
 // =========================================================================
 
-const SIZES: [u32; 2] = [64, 128];
+const SIZES: [u32; 5] = [16, 32, 64, 128, 256];
 const SEED: u64 = 42;
 const STEPS_PER_ITER: usize = 100; // Measure a burst of 5 frames
 
