@@ -25,6 +25,10 @@ log = "0.4.29"
 criterion = { version = "0.8.1", features = ["html_reports"] }
 
 [[bench]]
+name = "a_other_benches"
+harness = false  # Disable default harness so Criterion manages it
+
+[[bench]]
 name = "conversion_bench"
 harness = false  # Disable default harness so Criterion manages it
 
