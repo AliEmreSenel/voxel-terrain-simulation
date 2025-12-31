@@ -19,6 +19,18 @@ bytemuck = "1.24"
 rayon = "1.11.0"
 smallvec = "1.15.1"
 rustc-hash = "2.1.1"
+log = "0.4.29"
+
+[dev-dependencies]
+criterion = { version = "0.8.1", features = ["html_reports"] }
+
+[[bench]]
+name = "ca_bench"
+harness = false  # Disable default harness so Criterion manages it
+
+[[bench]]
+name = "world_gen_bench"
+harness = false  # Disable default harness so Criterion manages it
 
 
 [profile.release]

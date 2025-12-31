@@ -1,12 +1,3 @@
-mod ca;
-mod svo;
-mod utils;
-mod world_gen;
-
-use crate::{
-    svo::{build_svo_par, SimulationWorkspace},
-    world_gen::{debug::DebugWorld, perlin::PerlinWorld},
-};
 use clap::Parser;
 use glam::{Mat4, Vec3};
 use indicatif::{ProgressBar, ProgressStyle};
@@ -16,7 +7,10 @@ use std::{
     sync::{mpsc, Arc},
     time::{Duration, Instant},
 };
-use svo::{BuildProgress, GpuSvo};
+use svo_gpu::{
+    svo::{build_svo_par, BuildProgress, GpuSvo, SimulationWorkspace},
+    world_gen::{debug::DebugWorld, perlin::PerlinWorld},
+};
 use wgpu::{util::DeviceExt, Backends, InstanceDescriptor, InstanceFlags, StoreOp};
 use winit::{
     dpi::LogicalSize,
@@ -1107,15 +1101,15 @@ fn main() {
     let mut last_frame = Instant::now();
 
     let mut frame_times = VecDeque::new(); // Stores timestamps of frames
-    let start_time = Instant::now();       // Used to handle the ramp-up period correctly
+    let start_time = Instant::now(); // Used to handle the ramp-up period correctly
     let mut last_stat_update = Instant::now();
     let mut real_tps = 0.0;                
     let mut current_stats = StepStats::default();
 
     let mut sim_paused = cli.disable_simulation;
-    
+
     // Using float for target_tps as established previously
-    let mut target_tps: f64 = 150.0; 
+    let mut target_tps: f64 = 150.0;
 
     // Initial cam upload
     renderer.update_camera(pos, yaw, pitch, mode);
@@ -1151,12 +1145,11 @@ fn main() {
                         // 2. Update Window Title with Stats (Every 0.25s for responsiveness)
                         // We update the text frequently, but the average is always over the last 10s (or less if starting up).
                         if last_stat_update.elapsed() >= Duration::from_millis(250) {
-                            
                             // Calculate effective window size:
                             // If we just started 2 seconds ago, we divide by 2s.
                             // If we ran for 1 hour, we divide by 10s (the max window).
                             let window_secs = start_time.elapsed().as_secs_f32().min(10.0);
-                            
+
                             if window_secs > 0.001 {
                                 real_tps = frame_times.len() as f32 / window_secs;
                             } else {
@@ -1164,7 +1157,7 @@ fn main() {
                             }
 
                             last_stat_update = now;
-                            
+
                             let status_str = if sim_paused { "PAUSED" } else { "RUNNING" };
                             let fraction = if current_stats.total_non_air > 0 {
                                 (current_stats.scheduled_count as f32 / current_stats.total_non_air as f32) * 100.0
@@ -1266,7 +1259,8 @@ fn main() {
                                 // Force immediate title update
                                 window.set_title(&format!(
                                     "SVO Raycaster | FPS MA: {:.2} | Status: {}",
-                                    real_tps, if sim_paused { "PAUSED" } else { "RUNNING" }
+                                    real_tps,
+                                    if sim_paused { "PAUSED" } else { "RUNNING" }
                                 ));
                             }
                             KeyCode::BracketLeft => {
@@ -1276,7 +1270,7 @@ fn main() {
                                 println!("Target TPS: {:.1}", target_tps);
                             }
                             KeyCode::BracketRight => {
-                                target_tps = (target_tps + 1.0).min(999.0); 
+                                target_tps = (target_tps + 1.0).min(999.0);
                                 let _ = tx_cmd.send(SimCommand::SetTps(target_tps));
                                 println!("Target TPS: {:.1}", target_tps);
                             }

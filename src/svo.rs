@@ -2,13 +2,14 @@
 use crate::ca::ca16::{self, CellType};
 use crate::utils::decode_morton_32;
 use crate::world_gen::perlin::PerlinWorld;
+use log::debug;
 use rayon::join;
 use rustc_hash::FxHashMap;
 use std::cell::RefCell;
-use std::hash::{Hash, Hasher};
-use std::time::Instant;
 use std::collections::{HashMap, HashSet};
+use std::hash::{Hash, Hasher};
 use std::ops::{Add, Sub};
+use std::time::Instant;
 
 /* ==================================================================================
 SECTION 1: CORE DATA STRUCTURES (CPU & GPU)
@@ -94,7 +95,7 @@ pub struct Svo {
     pub requested_size: u32,
 }
 
-impl Svo{
+impl Svo {
     /// Partially rebuilds the SVO.
     /// - Areas OUTSIDE `dirty_min`..`dirty_max` are copied from `self` (fast).
     /// - Areas INSIDE are rebuilt from `grid`.
@@ -127,7 +128,7 @@ impl Svo{
         let new_svo = Svo {
             nodes: std::mem::take(&mut builder.nodes),
             children: std::mem::take(&mut builder.children),
-            root: new_root.node_idx(), 
+            root: new_root.node_idx(),
             padded_size,
             requested_size: self.requested_size,
         };
@@ -158,7 +159,7 @@ impl RecResult {
     fn node_idx(self) -> Option<u32> {
         match self {
             RecResult::Node(idx) => Some(idx),
-            _ => None, 
+            _ => None,
         }
     }
 }
@@ -194,14 +195,16 @@ impl<'a> UpdateContext<'a> {
             }
             // If we are in a "virtual leaf" (inherited value), preserve it.
             if let Some(val) = inherited_val {
-                if ca16::is_air(val) { return RecResult::Empty; }
+                if ca16::is_air(val) {
+                    return RecResult::Empty;
+                }
                 return RecResult::Leaf(val);
             }
             return RecResult::Empty;
         }
 
         // 3. DIRTY CASE: Rebuild from Grid
-        
+
         // Base Case: Switch to direct grid sampling at 16^3 (matches chunk size)
         // or keep recursing. Switching at 16 is efficient.
         if size == 16 {
@@ -211,7 +214,7 @@ impl<'a> UpdateContext<'a> {
         let h = size / 2;
         let mut child_results = [RecResult::Empty; 8];
         let mut all_empty = true;
-        
+
         // Prepare to look up children in the old SVO
         let mut old_node_data = None;
         if let Some(idx) = old_node_idx {
@@ -224,7 +227,8 @@ impl<'a> UpdateContext<'a> {
             let cz = z + (if (i & 4) != 0 { h } else { 0 });
 
             // Resolve what the "old" node for this child was.
-            let (child_old_idx, child_inherited) = self.resolve_child_ptr(old_node_data, inherited_val, i);
+            let (child_old_idx, child_inherited) =
+                self.resolve_child_ptr(old_node_data, inherited_val, i);
 
             child_results[i] = self.rebuild_rec(cx, cy, cz, h, child_old_idx, child_inherited);
 
@@ -243,7 +247,10 @@ impl<'a> UpdateContext<'a> {
             for i in 1..8 {
                 match child_results[i] {
                     RecResult::Leaf(v) if v == first_val => {}
-                    _ => { all_same = false; break; }
+                    _ => {
+                        all_same = false;
+                        break;
+                    }
                 }
             }
             if all_same {
@@ -257,7 +264,7 @@ impl<'a> UpdateContext<'a> {
 
         for (i, res) in child_results.iter().enumerate() {
             match res {
-                RecResult::Empty => {},
+                RecResult::Empty => {}
                 RecResult::Leaf(val) => {
                     child_mask |= 1 << i;
                     let idx = self.builder.insert_dedup(NodeKey::Leaf(*val), None);
@@ -270,7 +277,9 @@ impl<'a> UpdateContext<'a> {
             }
         }
 
-        let node_idx = self.builder.insert_dedup(NodeKey::Internal(child_mask, child_indices), None);
+        let node_idx = self
+            .builder
+            .insert_dedup(NodeKey::Internal(child_mask, child_indices), None);
         RecResult::Node(node_idx)
     }
 
@@ -292,7 +301,7 @@ impl<'a> UpdateContext<'a> {
             if (mask & (1 << i)) != 0 {
                 let old_child_idx = self.old_svo.children[current_child_ptr as usize];
                 current_child_ptr += 1;
-                
+
                 let res = self.copy_subtree(old_child_idx);
                 match res {
                     RecResult::Node(idx) => new_child_indices.push(idx),
@@ -306,10 +315,15 @@ impl<'a> UpdateContext<'a> {
                 }
             }
         }
-        
-        if mask == 0 { return RecResult::Empty; }
 
-        let new_idx = self.builder.insert_dedup(NodeKey::Internal(mask, new_child_indices), Some(old_node.value));
+        if mask == 0 {
+            return RecResult::Empty;
+        }
+
+        let new_idx = self.builder.insert_dedup(
+            NodeKey::Internal(mask, new_child_indices),
+            Some(old_node.value),
+        );
         RecResult::Node(new_idx)
     }
 
@@ -358,32 +372,39 @@ impl<'a> UpdateContext<'a> {
             let cx = x + (if (i & 1) != 0 { h } else { 0 });
             let cy = y + (if (i & 2) != 0 { h } else { 0 });
             let cz = z + (if (i & 4) != 0 { h } else { 0 });
-            
+
             results[i] = self.build_grid_rec(cx, cy, cz, h);
             if !matches!(results[i], RecResult::Empty) {
                 all_empty = false;
             }
         }
 
-        if all_empty { return RecResult::Empty; }
+        if all_empty {
+            return RecResult::Empty;
+        }
 
         // Merge logic
         if let RecResult::Leaf(v0) = results[0] {
             let mut all_same = true;
             for i in 1..8 {
                 match results[i] {
-                    RecResult::Leaf(v) if v == v0 => {},
-                    _ => { all_same = false; break; }
+                    RecResult::Leaf(v) if v == v0 => {}
+                    _ => {
+                        all_same = false;
+                        break;
+                    }
                 }
             }
-            if all_same { return RecResult::Leaf(v0); }
+            if all_same {
+                return RecResult::Leaf(v0);
+            }
         }
 
         let mut mask = 0;
         let mut children = Vec::with_capacity(8);
         for (i, res) in results.iter().enumerate() {
             match res {
-                RecResult::Empty => {},
+                RecResult::Empty => {}
                 RecResult::Leaf(val) => {
                     mask |= 1 << i;
                     children.push(self.builder.insert_dedup(NodeKey::Leaf(*val), None));
@@ -394,7 +415,10 @@ impl<'a> UpdateContext<'a> {
                 }
             }
         }
-        RecResult::Node(self.builder.insert_dedup(NodeKey::Internal(mask, children), None))
+        RecResult::Node(
+            self.builder
+                .insert_dedup(NodeKey::Internal(mask, children), None),
+        )
     }
 }
 
@@ -487,7 +511,7 @@ impl BuildProgress {
     pub fn finish(&self) {
         let bytes = self.nodes as usize * std::mem::size_of::<Node>()
             + self.child_ptrs as usize * std::mem::size_of::<u32>();
-        eprint!(
+        debug!(
             "[build] DONE nodes={} (leaf={}, int={}), childs={}, ~{:.2} MB, elapsed {:.2?}",
             self.nodes,
             self.leaves,
@@ -531,11 +555,11 @@ impl Hash for NodeKey {
 pub struct EventScheduler {
     /// Maps [Tick -> Set of Addresses to Update]
     timeline: HashMap<u64, HashSet<usize>>,
-    
+
     /// Maps [Address -> Tick]. Used to verify if a block is already scheduled
     /// and to efficiently "debounce" (remove pending) updates.
     pending_lookup: HashMap<usize, u64>,
-    
+
     pub current_tick: u64,
 }
 
@@ -572,13 +596,13 @@ impl EventScheduler {
     /// unless we decide neighbor updates should override everything.
     pub fn wake_neighbor(&mut self, idx: usize) {
         // We use schedule(idx, 0) effectively
-        self.schedule(idx, 0); 
+        self.schedule(idx, 0);
     }
 
     /// Advances time and returns the set of unique indices to process this tick.
     pub fn pop_batch(&mut self) -> Option<HashSet<usize>> {
         self.current_tick += 1;
-        
+
         if let Some(batch) = self.timeline.remove(&self.current_tick) {
             // Cleanup lookup table
             for &idx in &batch {
@@ -811,7 +835,7 @@ pub fn build_svo_par<S: VoxelSource + Sync + 'static>(
         }
     }
 
-    eprintln!(
+    debug!(
         "SVDAG(par) built in {:.2?}: nodes={} (unique), childs={}, ~{:.2} MB",
         t0.elapsed(),
         svo.nodes.len(),
