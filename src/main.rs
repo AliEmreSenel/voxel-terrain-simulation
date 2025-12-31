@@ -9,16 +9,17 @@ use std::{
 };
 use svo_gpu::{
     ca::StepStats,
-    svo::{build_svo_par, BuildProgress, GpuSvo, SimulationWorkspace},
+    svo::{build_svo_par, BuildProgress, SimulationWorkspace, Svo},
     world_gen::{debug::DebugWorld, perlin::PerlinWorld},
 };
 use wgpu::{util::DeviceExt, Backends, InstanceDescriptor, InstanceFlags, StoreOp};
 use winit::{
+    application::ApplicationHandler,
     dpi::LogicalSize,
     event::*,
-    event_loop::EventLoop,
+    event_loop::{ActiveEventLoop, EventLoop},
     keyboard::{KeyCode, PhysicalKey},
-    window::{CursorGrabMode, Window},
+    window::{CursorGrabMode, Window, WindowId},
 };
 
 // ==================================================================================
@@ -29,87 +30,119 @@ const RAY_TEX_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 
 #[repr(C, align(16))]
 #[derive(Clone, Copy, Debug)]
-
 struct CameraUbo {
     inv_view_proj: [[f32; 4]; 4],
-
     cam_pos: [f32; 3], // xyz + pad
-
     render_mode: u32,
 }
 
 unsafe impl bytemuck::Pod for CameraUbo {}
-
 unsafe impl bytemuck::Zeroable for CameraUbo {}
 
 #[repr(C, align(16))]
 #[derive(Clone, Copy, Debug)]
-
 struct WorldUbo {
     root_size: f32,
-
     root_index: u32,
-
     node_count: u32,
-
     child_count: u32,
 }
 
 unsafe impl bytemuck::Pod for WorldUbo {}
-
 unsafe impl bytemuck::Zeroable for WorldUbo {}
 
 #[repr(C, align(16))]
 #[derive(Clone, Copy, Debug)]
-
 struct LightingUbo {
     sun_dir: [f32; 4],
-
     sun_col_intensity: [f32; 4],
 }
 
 unsafe impl bytemuck::Pod for LightingUbo {}
-
 unsafe impl bytemuck::Zeroable for LightingUbo {}
 
 #[repr(C, align(16))]
 #[derive(Clone, Copy, Debug)]
-
 struct PostUbo {
     fog_color: [f32; 4],
-
     params0: [f32; 4],
-
     params1: [f32; 4],
 }
 
 unsafe impl bytemuck::Pod for PostUbo {}
-
 unsafe impl bytemuck::Zeroable for PostUbo {}
 
 #[repr(C, align(16))]
 #[derive(Clone, Copy, Debug)]
-
 struct ScreenUbo {
     resolution: [u32; 2],
-
     _pad: [u32; 2],
 }
 
 unsafe impl bytemuck::Pod for ScreenUbo {}
-
 unsafe impl bytemuck::Zeroable for ScreenUbo {}
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
-
 struct Palette {
     color: [f32; 4],
 }
 
 unsafe impl bytemuck::Pod for Palette {}
-
 unsafe impl bytemuck::Zeroable for Palette {}
+
+/// GPU-friendly node (16 bytes). WGSL layout compatible.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct GpuNode {
+    pub first_child: u32,
+    pub data: u32, // Packed: Tag(8) | Mask(8) | Value(16)
+}
+unsafe impl bytemuck::Zeroable for GpuNode {}
+unsafe impl bytemuck::Pod for GpuNode {}
+
+#[repr(C)]
+pub struct GpuSvo {
+    pub nodes: Vec<GpuNode>,
+    pub children: Vec<u32>,
+    pub root_index: u32,
+    pub padded_size: u32,
+    pub requested_size: u32,
+}
+
+impl From<&Svo> for GpuSvo {
+    fn from(s: &Svo) -> Self {
+        if s.root.is_none() {
+            return Self {
+                nodes: vec![GpuNode {
+                    data: (1u32 << 24), // Tag=1 (Leaf), Value=0 (Air)
+                    first_child: 0,
+                }],
+                children: Vec::new(),
+                root_index: 0,
+                padded_size: s.padded_size,
+                requested_size: s.requested_size,
+            };
+        }
+
+        let nodes: Vec<GpuNode> = s
+            .nodes
+            .iter()
+            .map(|n| GpuNode {
+                data: (n.tag as u32) << 24 | (n.child_mask as u32) << 16 | (n.value as u32),
+                first_child: n.first_child,
+            })
+            .collect();
+
+        Self {
+            nodes,
+            children: s.children.clone(),
+            root_index: s.root.unwrap(),
+            padded_size: s.padded_size,
+            requested_size: s.requested_size,
+        }
+    }
+}
 
 // ==================================================================================
 //                                RESOURCE MANAGEMENT
@@ -138,7 +171,6 @@ impl ResizeableBuffer {
         }
     }
 
-    /// Uploads data. Returns true if the internal buffer was recreated (requiring BindGroup rebuild).
     fn upload(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, data: &[u8]) -> bool {
         let req_size = data.len() as u64;
         if req_size == 0 {
@@ -149,7 +181,6 @@ impl ResizeableBuffer {
             queue.write_buffer(&self.buffer, 0, data);
             false
         } else {
-            // Grow with a factor of 1.5x or next power of 2 to reduce allocation churn
             let new_capacity = req_size.next_power_of_two().max(self.capacity_bytes * 2);
             self.buffer = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some(&self.label),
@@ -209,7 +240,7 @@ impl Renderer {
     async fn new(window: Arc<Window>, width: u32, height: u32, gpu_svo: &GpuSvo) -> Self {
         let instance = wgpu::Instance::new(&InstanceDescriptor {
             backends: Backends::VULKAN | Backends::DX12 | Backends::METAL,
-            flags: InstanceFlags::default(), // Removed DEBUG for perf, add back if needed
+            flags: InstanceFlags::default(),
             ..Default::default()
         });
 
@@ -224,7 +255,6 @@ impl Renderer {
             .expect("No GPU found");
 
         let mut limits = wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits());
-        // Max out SSBO limits for large octrees
         limits.max_buffer_size = 2147483648 * 2;
         limits.max_storage_buffer_binding_size = 2147483644;
 
@@ -253,14 +283,13 @@ impl Renderer {
             format,
             width,
             height,
-            present_mode: wgpu::PresentMode::AutoVsync, // vsync on
+            present_mode: wgpu::PresentMode::AutoVsync,
             alpha_mode: caps.alpha_modes[0],
             view_formats: vec![],
             desired_maximum_frame_latency: 2,
         };
         surface.configure(&device, &config);
 
-        // --- Resources ---
         let (_, ray_tex_view) = create_ray_tex(&device, width, height);
 
         let buf_nodes = ResizeableBuffer::new(
@@ -300,7 +329,6 @@ impl Renderer {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
 
-        // Palette init (simplified for brevity)
         let palette = vec![
             Palette {
                 color: [0.0, 0.0, 0.0, 0.0],
@@ -351,7 +379,6 @@ impl Renderer {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
 
-        // --- Pipelines ---
         let bgl_compute = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("compute_bgl"),
             entries: &[
@@ -519,11 +546,9 @@ impl Renderer {
             self.config.height = height;
             self.surface.configure(&self.device, &self.config);
 
-            // Recreate Ray Texture
             let (_, view) = create_ray_tex(&self.device, width, height);
             self.ray_tex_view = view;
 
-            // Update Resolution Uniform
             self.queue.write_buffer(
                 &self.buf_screen,
                 0,
@@ -533,7 +558,6 @@ impl Renderer {
                 }]),
             );
 
-            // Recreate both BindGroups (they both depend on ray texture view)
             self.recreate_bindings();
         }
     }
@@ -572,7 +596,6 @@ impl Renderer {
         };
         let r2 = self.buf_children.upload(&self.device, &self.queue, c_slice);
 
-        // Update World Uniforms
         self.queue.write_buffer(
             &self.buf_world,
             0,
@@ -584,7 +607,6 @@ impl Renderer {
             }]),
         );
 
-        // Only rebuild bind group if buffers were reallocated
         if r1 || r2 {
             self.recreate_bindings();
         }
@@ -734,11 +756,6 @@ fn create_present_bg(
     })
 }
 
-// ... (Existing helpers: create_ray_tex, make_compute_pipeline, make_present_pipeline, upload_cam, get_sun) ...
-// NOTE: Include previous implementation of these helpers here.
-// I am omitting them to keep the response length manageable, but they are required.
-// ...
-
 fn create_ray_tex(
     device: &wgpu::Device,
     width: u32,
@@ -866,10 +883,7 @@ fn upload_cam(
     )
     .normalize();
 
-    // FIX: Render from (0,0,0) to maintain floating point precision.
-    // The shader will apply the actual 'pos' translation separately.
     let view = Mat4::look_at_rh(Vec3::ZERO, dir, Vec3::Y);
-
     let proj = Mat4::perspective_rh_gl(60f32.to_radians(), aspect, 1.0, 40000.0);
 
     queue.write_buffer(
@@ -958,8 +972,332 @@ struct Cli {
 }
 
 // ==================================================================================
-//                                 MAIN ENTRY
+//                                APPLICATION & ENTRY
 // ==================================================================================
+
+struct SvoApp {
+    // Communication & SVO
+    init_svo: Option<GpuSvo>,
+    tx_cmd: mpsc::Sender<SimCommand>,
+    rx_data: mpsc::Receiver<(GpuSvo, StepStats)>,
+
+    // Config
+    width: u32,
+    height: u32,
+
+    // Runtime
+    window: Option<Arc<Window>>,
+    renderer: Option<Renderer>,
+
+    // Camera / Input
+    pos: Vec3,
+    yaw: f32,
+    pitch: f32,
+    mode: u32,
+    keys: HashSet<KeyCode>,
+    mouse_captured: bool,
+
+    // Simulation State
+    sim_paused: bool,
+    target_tps: f64,
+    current_stats: StepStats,
+
+    // Timing
+    last_frame: Instant,
+    frame_times: VecDeque<Instant>,
+    start_time: Instant,
+    last_stat_update: Instant,
+    real_tps: f32,
+}
+
+impl ApplicationHandler for SvoApp {
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        if self.window.is_none() {
+            let attr = Window::default_attributes()
+                .with_title("SVO Raycaster")
+                .with_inner_size(LogicalSize::new(self.width, self.height));
+
+            let window = Arc::new(event_loop.create_window(attr).unwrap());
+
+            // Initialize Renderer (blocking async)
+            // We use init_svo here, then drop it to avoid holding duplicate memory (Renderer copies to GPU)
+            let svo_ref = self.init_svo.as_ref().expect("SVO not initialized");
+            // Fixed: removed `mut` here
+            let renderer = block_on(Renderer::new(
+                window.clone(),
+                self.width,
+                self.height,
+                svo_ref,
+            ));
+
+            // Initial Camera Upload
+            renderer.update_camera(self.pos, self.yaw, self.pitch, self.mode);
+
+            // Setup Mouse
+            set_mouse_capture(&window, self.mouse_captured);
+
+            self.window = Some(window);
+            self.renderer = Some(renderer);
+            self.last_frame = Instant::now();
+            self.start_time = Instant::now();
+            self.last_stat_update = Instant::now();
+
+            // Clear init_svo to free host memory if desired (optional)
+            self.init_svo = None;
+        }
+    }
+
+    fn window_event(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        _window_id: WindowId,
+        event: WindowEvent,
+    ) {
+        match event {
+            WindowEvent::CloseRequested => {
+                let _ = self.tx_cmd.send(SimCommand::Stop);
+                event_loop.exit();
+            }
+            WindowEvent::RedrawRequested => {
+                self.update_and_render(event_loop);
+            }
+            WindowEvent::KeyboardInput {
+                event:
+                    KeyEvent {
+                        state: ElementState::Pressed,
+                        physical_key: PhysicalKey::Code(k),
+                        ..
+                    },
+                ..
+            } => {
+                self.keys.insert(k);
+                match k {
+                    KeyCode::KeyP => {
+                        self.sim_paused = !self.sim_paused;
+                        let _ = self.tx_cmd.send(SimCommand::SetPaused(self.sim_paused));
+                        self.force_update_title();
+                    }
+                    KeyCode::BracketLeft => {
+                        self.target_tps = (self.target_tps - 1.0).max(1.0);
+                        let _ = self.tx_cmd.send(SimCommand::SetTps(self.target_tps));
+                        println!("Target TPS: {:.1}", self.target_tps);
+                    }
+                    KeyCode::BracketRight => {
+                        self.target_tps = (self.target_tps + 1.0).min(999.0);
+                        let _ = self.tx_cmd.send(SimCommand::SetTps(self.target_tps));
+                        println!("Target TPS: {:.1}", self.target_tps);
+                    }
+                    KeyCode::KeyM => self.mode = (self.mode + 1) % 3,
+                    KeyCode::KeyQ | KeyCode::Escape => event_loop.exit(),
+                    KeyCode::F1 => {
+                        if let Some(window) = &self.window {
+                            self.mouse_captured = !self.mouse_captured;
+                            set_mouse_capture(window, self.mouse_captured);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            WindowEvent::KeyboardInput {
+                event:
+                    KeyEvent {
+                        state: ElementState::Released,
+                        physical_key: PhysicalKey::Code(k),
+                        ..
+                    },
+                ..
+            } => {
+                self.keys.remove(&k);
+            }
+            WindowEvent::Resized(new_size) => {
+                if let Some(renderer) = &mut self.renderer {
+                    renderer.resize(new_size.width, new_size.height);
+                    self.width = new_size.width;
+                    self.height = new_size.height;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn device_event(
+        &mut self,
+        _event_loop: &ActiveEventLoop,
+        _device_id: winit::event::DeviceId,
+        event: DeviceEvent,
+    ) {
+        if let DeviceEvent::MouseMotion { delta } = event {
+            if self.mouse_captured {
+                self.yaw -= delta.0 as f32 * 0.002;
+                self.pitch -= delta.1 as f32 * 0.002;
+                self.pitch = self.pitch.clamp(-1.5, 1.5);
+            }
+        }
+    }
+
+    fn about_to_wait(&mut self, _event_loop: &ActiveEventLoop) {
+        if let Some(window) = &self.window {
+            window.request_redraw();
+        }
+    }
+}
+
+impl SvoApp {
+    fn update_and_render(&mut self, event_loop: &ActiveEventLoop) {
+        // Quick check to exit if resources aren't ready
+        if self.renderer.is_none() || self.window.is_none() {
+            return;
+        }
+
+        // 1. Process Data & Borrows
+        // We do this BEFORE creating the mutable borrow of renderer to calculate stats
+        // However, `renderer.update_svo` requires mutable renderer.
+        // So we split the borrowing carefully.
+
+        let renderer = self.renderer.as_mut().unwrap();
+        // Fixed: Use local window variable and allow disjoint borrow
+        let window = self.window.as_ref().unwrap();
+
+        let now = Instant::now();
+        let mut latest_svo = None;
+
+        while let Ok((frame, stats)) = self.rx_data.try_recv() {
+            latest_svo = Some(frame);
+            self.current_stats = stats;
+            self.frame_times.push_back(now);
+        }
+
+        while self
+            .frame_times
+            .front()
+            .is_some_and(|&t| now.duration_since(t).as_secs_f32() > 10.0)
+        {
+            self.frame_times.pop_front();
+        }
+
+        if let Some(svo) = latest_svo {
+            renderer.update_svo(&svo);
+        }
+
+        // 2. Update Stats & Title (Inlined to avoid conflicting borrows)
+        if self.last_stat_update.elapsed() >= Duration::from_millis(250) {
+            let window_secs = self.start_time.elapsed().as_secs_f32().min(10.0);
+            if window_secs > 0.001 {
+                self.real_tps = self.frame_times.len() as f32 / window_secs;
+            } else {
+                self.real_tps = 0.0;
+            }
+            self.last_stat_update = now;
+
+            // INLINED logic using local 'window' and 'self.fields'
+            let status_str = if self.sim_paused { "PAUSED" } else { "RUNNING" };
+            let fraction = if self.current_stats.total_non_air > 0 {
+                (self.current_stats.scheduled_count as f32
+                    / self.current_stats.total_non_air as f32)
+                    * 100.0
+            } else {
+                0.0
+            };
+
+            window.set_title(&format!(
+                "SVO Raycaster | TPS 10s MA: {:.2} | Active: {}/{} ({:.2}%) | Status: {}",
+                self.real_tps,
+                self.current_stats.scheduled_count,
+                self.current_stats.total_non_air,
+                fraction,
+                status_str
+            ));
+        }
+
+        // 3. Input & Movement
+        let dt = self.last_frame.elapsed().as_secs_f32();
+        self.last_frame = Instant::now();
+
+        let (dir_sin_y, dir_cos_y) = self.yaw.sin_cos();
+        let (dir_sin_p, dir_cos_p) = self.pitch.sin_cos();
+        let dir = Vec3::new(dir_cos_p * dir_sin_y, dir_sin_p, dir_cos_p * dir_cos_y).normalize();
+        let right = dir.cross(Vec3::Y).normalize();
+
+        let speed = if self.keys.contains(&KeyCode::ControlLeft) {
+            500.0
+        } else {
+            100.0
+        } * dt;
+
+        if self.keys.contains(&KeyCode::KeyW) {
+            self.pos += dir * speed;
+        }
+        if self.keys.contains(&KeyCode::KeyS) {
+            self.pos -= dir * speed;
+        }
+        if self.keys.contains(&KeyCode::KeyA) {
+            self.pos -= right * speed;
+        }
+        if self.keys.contains(&KeyCode::KeyD) {
+            self.pos += right * speed;
+        }
+        if self.keys.contains(&KeyCode::Space) {
+            self.pos += Vec3::Y * speed;
+        }
+        if self.keys.contains(&KeyCode::ShiftLeft) {
+            self.pos -= Vec3::Y * speed;
+        }
+
+        if self.keys.contains(&KeyCode::KeyZ) {
+            renderer.sun_az -= dt;
+            renderer.update_sun();
+        }
+        if self.keys.contains(&KeyCode::KeyX) {
+            renderer.sun_az += dt;
+            renderer.update_sun();
+        }
+
+        if self.keys.contains(&KeyCode::KeyC) {
+            if self.keys.contains(&KeyCode::ControlLeft) {
+                renderer.sun_el -= dt;
+            } else {
+                renderer.sun_el += dt;
+            }
+            renderer.sun_el = renderer.sun_el.clamp(-1.3, 1.3);
+            renderer.update_sun();
+        }
+
+        renderer.update_camera(self.pos, self.yaw, self.pitch, self.mode);
+
+        match renderer.render(self.mode) {
+            Ok(_) => {}
+            Err(wgpu::SurfaceError::Lost) => {
+                renderer.resize(self.width, self.height);
+            }
+            Err(wgpu::SurfaceError::OutOfMemory) => event_loop.exit(),
+            Err(e) => eprintln!("{:?}", e),
+        }
+    }
+
+    // Helper for non-render-loop updates (e.g. key press)
+    // This one is fine to take &self because it doesn't borrow renderer
+    fn force_update_title(&self) {
+        if let Some(window) = &self.window {
+            let status_str = if self.sim_paused { "PAUSED" } else { "RUNNING" };
+            let fraction = if self.current_stats.total_non_air > 0 {
+                (self.current_stats.scheduled_count as f32
+                    / self.current_stats.total_non_air as f32)
+                    * 100.0
+            } else {
+                0.0
+            };
+
+            window.set_title(&format!(
+                "SVO Raycaster | TPS 10s MA: {:.2} | Active: {}/{} ({:.2}%) | Status: {}",
+                self.real_tps,
+                self.current_stats.scheduled_count,
+                self.current_stats.total_non_air,
+                fraction,
+                status_str
+            ));
+        }
+    }
+}
 
 fn main() {
     let cli = Cli::parse();
@@ -1019,8 +1357,7 @@ fn main() {
         std::thread::spawn(move || {
             let mut paused = false;
             let mut sim_workspace = SimulationWorkspace::new();
-            let target_tps: f64 = 150.0;
-            let mut tick_dt = Duration::from_secs_f64(1.0 / target_tps as f64);
+            let mut tick_dt = Duration::from_secs_f64(1.0 / 150.0);
             let mut next_tick = Instant::now();
 
             loop {
@@ -1033,7 +1370,7 @@ fn main() {
                         }
                         SimCommand::SetTps(t) => {
                             if t > 0.0 {
-                                tick_dt = Duration::from_secs_f64(1.0 / t as f64);
+                                tick_dt = Duration::from_secs_f64(1.0 / t);
                                 next_tick = Instant::now();
                             }
                         }
@@ -1048,11 +1385,11 @@ fn main() {
                         svo_sim = next_svo;
                         if tx_data.send((frame, stats)).is_err() {
                             return;
-                        } // Receiver closed
+                        }
                         next_tick += tick_dt;
                         if next_tick < now {
                             next_tick = now + tick_dt;
-                        } // Prevent spiral of death
+                        }
                     } else {
                         std::thread::sleep((next_tick - now).min(Duration::from_millis(5)));
                     }
@@ -1061,247 +1398,40 @@ fn main() {
         });
     }
 
-    // 3. WGPU Setup
+    // 3. Prepare Application
     let event_loop = EventLoop::new().unwrap();
-    let window_attr = Window::default_attributes()
-        .with_title("SVO Raycaster")
-        .with_inner_size(LogicalSize::new(cli.width, cli.height));
 
-    let window = Arc::new(event_loop.create_window(window_attr).unwrap());
-
-    // Block on async init to keep main sync
-    let mut renderer = block_on(Renderer::new(
-        window.clone(),
-        cli.width,
-        cli.height,
-        &gpu_svo,
-    ));
-
-    // 4. Run Loop
-    let mut pos = Vec3::new(
+    let start_pos = Vec3::new(
         gpu_svo.padded_size as f32 * 0.5,
         gpu_svo.padded_size as f32 * 0.8,
         -(gpu_svo.padded_size as f32) * 0.8,
     );
-    let mut yaw = 0.0f32;
-    let mut pitch = 0.3f32;
-    let mut mode = 0;
 
-    let mut keys = HashSet::new();
-    let mut mouse_captured = true;
-    set_mouse_capture(&window, true);
+    let mut app = SvoApp {
+        init_svo: Some(gpu_svo),
+        tx_cmd,
+        rx_data,
+        width: cli.width,
+        height: cli.height,
+        window: None,
+        renderer: None,
+        pos: start_pos,
+        yaw: 0.0,
+        pitch: 0.3,
+        mode: 0,
+        keys: HashSet::new(),
+        mouse_captured: true,
+        sim_paused: cli.disable_simulation,
+        target_tps: 150.0,
+        current_stats: StepStats::default(),
+        last_frame: Instant::now(),
+        frame_times: VecDeque::new(),
+        start_time: Instant::now(),
+        last_stat_update: Instant::now(),
+        real_tps: 0.0,
+    };
 
-    let mut last_frame = Instant::now();
-
-    let mut frame_times = VecDeque::new(); // Stores timestamps of frames
-    let start_time = Instant::now(); // Used to handle the ramp-up period correctly
-    let mut last_stat_update = Instant::now();
-    let mut real_tps = 0.0;
-    let mut current_stats = StepStats::default();
-
-    let mut sim_paused = cli.disable_simulation;
-
-    // Using float for target_tps as established previously
-    let mut target_tps: f64 = 150.0;
-
-    // Initial cam upload
-    renderer.update_camera(pos, yaw, pitch, mode);
-
-    event_loop
-        .run(move |event, elwt| {
-            match event {
-                Event::WindowEvent { event, .. } => match event {
-                    WindowEvent::CloseRequested => {
-                        let _ = tx_cmd.send(SimCommand::Stop);
-                        elwt.exit();
-                    }
-                    WindowEvent::RedrawRequested => {
-                        // 1. Process Simulation Data & Count Actual Throughput
-                        let mut latest_svo = None;
-                        let now = Instant::now();
-
-                        while let Ok((frame, stats)) = rx_data.try_recv() {
-                            latest_svo = Some(frame);
-                            current_stats = stats;
-                            // Record the arrival time of this tick
-                            frame_times.push_back(now);
-                        }
-
-                        while frame_times.front().is_some_and(|&t| now.duration_since(t).as_secs_f32() > 10.0) {
-                            frame_times.pop_front();
-                        }
-
-                        if let Some(svo) = latest_svo {
-                            renderer.update_svo(&svo);
-                        }
-
-                        // 2. Update Window Title with Stats (Every 0.25s for responsiveness)
-                        // We update the text frequently, but the average is always over the last 10s (or less if starting up).
-                        if last_stat_update.elapsed() >= Duration::from_millis(250) {
-                            // Calculate effective window size:
-                            // If we just started 2 seconds ago, we divide by 2s.
-                            // If we ran for 1 hour, we divide by 10s (the max window).
-                            let window_secs = start_time.elapsed().as_secs_f32().min(10.0);
-
-                            if window_secs > 0.001 {
-                                real_tps = frame_times.len() as f32 / window_secs;
-                            } else {
-                                real_tps = 0.0;
-                            }
-
-                            last_stat_update = now;
-
-                            let status_str = if sim_paused { "PAUSED" } else { "RUNNING" };
-                            let fraction = if current_stats.total_non_air > 0 {
-                                (current_stats.scheduled_count as f32 / current_stats.total_non_air as f32) * 100.0
-                            } else {
-                                0.0
-                            };
-
-                            window.set_title(&format!(
-                                "SVO Raycaster | TPS 10s MA: {:.2} | Active: {}/{} ({:.2}%) | Status: {}",
-                                real_tps,
-                                current_stats.scheduled_count,
-                                current_stats.total_non_air,
-                                fraction,
-                                status_str
-                            ));
-                        }
-
-                        // 3. Input / Movement
-                        let dt = last_frame.elapsed().as_secs_f32();
-                        last_frame = Instant::now();
-
-                        let (dir_sin_y, dir_cos_y) = yaw.sin_cos();
-                        let (dir_sin_p, dir_cos_p) = pitch.sin_cos();
-                        let dir =
-                            Vec3::new(dir_cos_p * dir_sin_y, dir_sin_p, dir_cos_p * dir_cos_y)
-                                .normalize();
-                        let right = dir.cross(Vec3::Y).normalize();
-
-                        let speed = if keys.contains(&KeyCode::ControlLeft) {
-                            500.0
-                        } else {
-                            100.0
-                        } * dt;
-
-                        if keys.contains(&KeyCode::KeyW) {
-                            pos += dir * speed;
-                        }
-                        if keys.contains(&KeyCode::KeyS) {
-                            pos -= dir * speed;
-                        }
-                        if keys.contains(&KeyCode::KeyA) {
-                            pos -= right * speed;
-                        }
-                        if keys.contains(&KeyCode::KeyD) {
-                            pos += right * speed;
-                        }
-                        if keys.contains(&KeyCode::Space) {
-                            pos += Vec3::Y * speed;
-                        }
-                        if keys.contains(&KeyCode::ShiftLeft) {
-                            pos -= Vec3::Y * speed;
-                        }
-
-                        if keys.contains(&KeyCode::KeyZ) {
-                            renderer.sun_az -= dt;
-                            renderer.update_sun();
-                        }
-                        if keys.contains(&KeyCode::KeyX) {
-                            renderer.sun_az += dt;
-                            renderer.update_sun();
-                        }
-
-                        if keys.contains(&KeyCode::KeyC) {
-                            if keys.contains(&KeyCode::ControlLeft) {
-                                renderer.sun_el -= dt;
-                            } else {
-                                renderer.sun_el += dt;
-                            }
-                            // clamp to avoid flipping through zenith
-                            renderer.sun_el = renderer.sun_el.clamp(-1.3, 1.3);
-                            renderer.update_sun();
-                        }
-
-                        renderer.update_camera(pos, yaw, pitch, mode);
-
-                        match renderer.render(mode) {
-                            Ok(_) => {}
-                            Err(wgpu::SurfaceError::Lost) => {
-                                renderer.resize(renderer.config.width, renderer.config.height)
-                            }
-                            Err(wgpu::SurfaceError::OutOfMemory) => elwt.exit(),
-                            Err(e) => eprintln!("{:?}", e),
-                        }
-                    }
-                    WindowEvent::KeyboardInput {
-                        event:
-                            KeyEvent {
-                                state: ElementState::Pressed,
-                                physical_key: PhysicalKey::Code(k),
-                                ..
-                            },
-                        ..
-                    } => {
-                        keys.insert(k);
-                        match k {
-                            KeyCode::KeyP => {
-                                sim_paused = !sim_paused;
-                                let _ = tx_cmd.send(SimCommand::SetPaused(sim_paused));
-                                // Force immediate title update
-                                window.set_title(&format!(
-                                    "SVO Raycaster | TPS 10s MA: {:.2} | Status: {}",
-                                    real_tps,
-                                    if sim_paused { "PAUSED" } else { "RUNNING" }
-                                ));
-                            }
-                            KeyCode::BracketLeft => {
-                                // Decrease target TPS
-                                target_tps = (target_tps - 1.0).max(1.0);
-                                let _ = tx_cmd.send(SimCommand::SetTps(target_tps));
-                                println!("Target TPS: {:.1}", target_tps);
-                            }
-                            KeyCode::BracketRight => {
-                                target_tps = (target_tps + 1.0).min(999.0);
-                                let _ = tx_cmd.send(SimCommand::SetTps(target_tps));
-                                println!("Target TPS: {:.1}", target_tps);
-                            }
-                            KeyCode::KeyM => mode = (mode + 1) % 3,
-                            KeyCode::KeyQ | KeyCode::Escape => elwt.exit(),
-                            KeyCode::F1 => {
-                                mouse_captured = !mouse_captured;
-                                set_mouse_capture(&window, mouse_captured);
-                            }
-                            _ => {}
-                        }
-                    }
-                    WindowEvent::KeyboardInput {
-                        event:
-                            KeyEvent {
-                                state: ElementState::Released,
-                                physical_key: PhysicalKey::Code(k),
-                                ..
-                            },
-                        ..
-                    } => {
-                        keys.remove(&k);
-                    }
-                    _ => {}
-                },
-                Event::DeviceEvent {
-                    event: DeviceEvent::MouseMotion { delta },
-                    ..
-                } => {
-                    if mouse_captured {
-                        yaw -= delta.0 as f32 * 0.002;
-                        pitch -= delta.1 as f32 * 0.002;
-                        pitch = pitch.clamp(-1.5, 1.5);
-                    }
-                }
-                Event::AboutToWait => window.request_redraw(),
-                _ => {}
-            }
-        })
-        .unwrap();
+    // 4. Run Loop
+    event_loop.run_app(&mut app).unwrap();
 }
+

@@ -362,59 +362,6 @@ impl<'a> UpdateContext<'a> {
     }
 }
 
-/// GPU-friendly node (16 bytes). WGSL layout compatible.
-#[repr(C)]
-#[derive(Clone, Copy, Debug)]
-pub struct GpuNode {
-    pub first_child: u32,
-    pub data: u32, // Packed: Tag(8) | Mask(8) | Value(16)
-}
-unsafe impl bytemuck::Zeroable for GpuNode {}
-unsafe impl bytemuck::Pod for GpuNode {}
-
-#[repr(C)]
-pub struct GpuSvo {
-    pub nodes: Vec<GpuNode>,
-    pub children: Vec<u32>,
-    pub root_index: u32,
-    pub padded_size: u32,
-    pub requested_size: u32,
-}
-
-impl From<&Svo> for GpuSvo {
-    fn from(s: &Svo) -> Self {
-        if s.root.is_none() {
-            return Self {
-                nodes: vec![GpuNode {
-                    data: (1u32 << 24), // Tag=1 (Leaf), Value=0 (Air)
-                    first_child: 0,
-                }],
-                children: Vec::new(),
-                root_index: 0,
-                padded_size: s.padded_size,
-                requested_size: s.requested_size,
-            };
-        }
-
-        let nodes: Vec<GpuNode> = s
-            .nodes
-            .iter()
-            .map(|n| GpuNode {
-                data: (n.tag as u32) << 24 | (n.child_mask as u32) << 16 | (n.value as u32),
-                first_child: n.first_child,
-            })
-            .collect();
-
-        Self {
-            nodes,
-            children: s.children.clone(),
-            root_index: s.root.unwrap(),
-            padded_size: s.padded_size,
-            requested_size: s.requested_size,
-        }
-    }
-}
-
 /// Build progress tracker.
 pub struct BuildProgress {
     start: Instant,
