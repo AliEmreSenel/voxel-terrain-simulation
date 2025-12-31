@@ -1,5 +1,6 @@
 use crate::svo::SimulationWorkspace;
 use crate::svo::{Svo, IVec3};
+use crate::svo::EventScheduler;
 
 /* ==================== CA payload (u16) ==================== */
 
@@ -81,32 +82,32 @@ impl Svo {
 
         let mut stats = StepStats::default();
         let mut total_volume = 0;
-        
+
         // --- 1. Preparation & Reconstruction ---
         // (This remains mostly the same, ensuring we start with a clean state)
-        workspace.current.fill(0); 
+        workspace.current.fill(0);
 
         let cur = &mut workspace.current;
         let mut min_b = IVec3::splat(n as i32);
         let mut max_b = IVec3::splat(-1);
         let mut has_content = false;
 
-        // [OPTIMIZATION TIP] 
-        // If we are doing partial updates, we might eventually skip this full 'walk_leaves' 
+        // [OPTIMIZATION TIP]
+        // If we are doing partial updates, we might eventually skip this full 'walk_leaves'
         // and only decode the dirty chunks, but for now, we keep full decode to ensure safety.
         if let Some(root) = self.root {
             self.walk_leaves(root, 0, 0, 0, n, &mut |x0, y0, z0, sz, v| {
                 if ca16::is_air(v) { return; }
                 has_content = true;
                 total_volume += (sz * sz * sz) as u32;
-                
+
                 min_b.x = min_b.x.min(x0 as i32); min_b.y = min_b.y.min(y0 as i32); min_b.z = min_b.z.min(z0 as i32);
                 max_b.x = max_b.x.max((x0 + sz) as i32); max_b.y = max_b.y.max((y0 + sz) as i32); max_b.z = max_b.z.max((z0 + sz) as i32);
-                
+
                 let stride_y = n as usize;
                 let stride_z = (n * n) as usize;
                 let base_idx = x0 as usize + y0 as usize * stride_y + z0 as usize * stride_z;
-                
+
                 // Optimized Fill
                 for dz in 0..sz as usize {
                     let z_offset = base_idx + dz * stride_z;
@@ -131,7 +132,7 @@ impl Svo {
         // Initialize inverted bounds so the first update sets them correctly
         let mut dirty_min = IVec3::splat(n as i32);
         let mut dirty_max = IVec3::splat(-1);
-        
+
         // Helper to mark a coordinate as dirty
         let mut mark_dirty = |x: i32, y: i32, z: i32| {
             dirty_min.x = dirty_min.x.min(x); dirty_min.y = dirty_min.y.min(y); dirty_min.z = dirty_min.z.min(z);
@@ -139,6 +140,7 @@ impl Svo {
         };
         // ---------------------------
 
+    
         let scheduler = &mut workspace.scheduler;
 
         // [INIT] T=0 Schedule
@@ -157,7 +159,7 @@ impl Svo {
                 .count() as u32;
 
             for idx in batch {
-                let p = workspace.next[idx]; 
+                let p = workspace.next[idx];
                 if ca16::is_air(p) { continue; }
                 let ty = ca16::ty_raw(p);
                 if ty == 4 { continue; }
@@ -168,7 +170,7 @@ impl Svo {
                 let x = (rem % stride_y) as i32;
 
                 // (Neighbor Gathering Omitted for Brevity - Keep your existing code here)
-                let neighs = [0u16; 26]; 
+                let neighs = [0u16; 26];
                 // ... fill neighs ... (Use your existing loop)
 
                 // Check Rules
@@ -205,6 +207,9 @@ impl Svo {
         let b_max = (max_b + IVec3::ONE).min(IVec3::splat(n as i32 - 1));
         const WATER_FLOW_SPEED: usize = 10;
 
+        // [CHANGE] Split workspace borrows here
+        let SimulationWorkspace { ref mut next, ref mut scheduler, .. } = workspace;
+
         for sub_step in 0..WATER_FLOW_SPEED {
             // [OPTIMIZATION] Alternating Sweep Directions
             // Even steps: 0..N (Facilitates flow towards +X, +Z, +Y)
@@ -231,7 +236,6 @@ impl Svo {
                 for z in z_iter {
                     let z_idx = (z as usize) * stride_z;
                     let row_start = z_idx + y_idx;
-                    
                     let x_iter: Box<dyn Iterator<Item = i32>> = if forward {
                         Box::new(b_min.x..=b_max.x)
                     } else {
@@ -240,7 +244,7 @@ impl Svo {
 
                     for x in x_iter {
                         let idx = row_start + (x as usize);
-                        let p = workspace.next[idx]; 
+                        let p = next[idx]; // [CHANGE] Use 'next' instead of workspace.next
 
                         if ca16::is_air(p) { continue; }
                         let ty = ca16::ty_raw(p);
@@ -249,19 +253,22 @@ impl Svo {
                         let mut moved = 0;
                         if sub_step == 0 {
                             if ty == 4 {
-                                moved = transport_water(&mut workspace.next, n, idx, pos, p);
+                                // [CHANGE] Pass scheduler
+                                moved = transport_water(next, scheduler, n, idx, pos, p);
                             } else {
-                                moved = transport_solid(&mut workspace.next, n, idx, pos, p);
+                                // [CHANGE] Pass scheduler
+                                moved = transport_solid(next, scheduler, n, idx, pos, p);
                             }
                         } else {
                             if ty == 4 {
                                 let is_grounded = if y > 0 {
-                                    let p_below = workspace.next[(idx as isize + below_offset) as usize];
-                                    !ca16::is_air(p_below) && ca16::ty_raw(p_below) != 4 
+                                    let p_below = next[(idx as isize + below_offset) as usize];
+                                    !ca16::is_air(p_below) && ca16::ty_raw(p_below) != 4
                                 } else { true };
 
                                 if is_grounded {
-                                    moved = transport_water(&mut workspace.next, n, idx, pos, p);
+                                    // [CHANGE] Pass scheduler
+                                    moved = transport_water(next, scheduler, n, idx, pos, p);
                                 }
                             }
                         }
@@ -269,7 +276,6 @@ impl Svo {
                         // [TRACKING] If mass moved, the neighborhood is dirty
                         if moved > 0 {
                             stats.moved_water_units += moved; // (Simplification for stats)
-                            
                             // Conservative Dirtying:
                             // Since we don't know exactly where 'transport' put the mass (it returns u32),
                             // we must mark the 3x3x3 area around the source as dirty to be safe.
@@ -285,7 +291,7 @@ impl Svo {
         // --- 4. Partial Reconstruction ---
         // If nothing changed, we can just return a clone of self (fastest path).
         if dirty_min.x > dirty_max.x {
-             return (self.clone(), stats);
+            return (self.clone(), stats);
         }
 
         // Clamp dirty bounds to world limits
@@ -347,23 +353,57 @@ fn splitmix32(mut x: u32) -> u32 {
 
 /* ==================== Transport Logic ==================== */
 #[inline]
-fn transport_solid(grid: &mut [u16], n: u32, idx: usize, pos: IVec3, p: u16) -> u32 {
+fn wake_neighborhood(scheduler: &mut EventScheduler, n: u32, x: i32, y: i32, z: i32) {
+    let stride_y = n as usize;
+    let stride_z = (n * n) as usize;
+    let ni = n as i32;
+
+    for dy in -1..=1 {
+        if y + dy < 0 || y + dy >= ni { continue; }
+        for dz in -1..=1 {
+            if z + dz < 0 || z + dz >= ni { continue; }
+            for dx in -1..=1 {
+                if x + dx < 0 || x + dx >= ni { continue; }
+                let n_idx = ((x + dx) as usize)
+                    + ((y + dy) as usize * stride_y)
+                    + ((z + dz) as usize * stride_z);
+                scheduler.wake_neighbor(n_idx);
+            }
+        }
+    }
+}
+
+#[inline]
+fn transport_solid(
+    grid: &mut [u16],
+    scheduler: &mut EventScheduler,
+    n: u32,
+    idx: usize,
+    pos: IVec3,
+    p: u16,
+) -> u32 {
     let stride_y = n as usize;
 
     // 1. Fall Down (Gravity) - Priority #1
     if pos.y > 0 {
         let down_idx = idx - stride_y;
         let target = grid[down_idx];
-        let target_ty = ca16::ty_raw(target); 
+        let target_ty = ca16::ty_raw(target);
 
         if target_ty == 0 {
             grid[down_idx] = p;
             grid[idx] = 0;
+
+            wake_neighborhood(scheduler, n, pos.x, pos.y - 1, pos.z);
+            wake_neighborhood(scheduler, n, pos.x, pos.y, pos.z);
             return 1;
         } else if target_ty == 4 {
             // Swap with water
             grid[down_idx] = p;
-            grid[idx] = target; 
+            grid[idx] = target;
+
+            wake_neighborhood(scheduler, n, pos.x, pos.y - 1, pos.z);
+            wake_neighborhood(scheduler, n, pos.x, pos.y, pos.z);
             return 1;
         }
     } else {
@@ -403,10 +443,16 @@ fn transport_solid(grid: &mut [u16], n: u32, idx: usize, pos: IVec3, p: u16) -> 
         if target_ty == 0 {
             grid[dest_idx] = p;
             grid[idx] = 0;
+
+            wake_neighborhood(scheduler, n, nx, pos.y - 1, nz);
+            wake_neighborhood(scheduler, n, pos.x, pos.y, pos.z);
             return 1;
         } else if target_ty == 4 {
             grid[dest_idx] = p;
             grid[idx] = target;
+
+            wake_neighborhood(scheduler, n, nx, pos.y - 1, nz);
+            wake_neighborhood(scheduler, n, pos.x, pos.y, pos.z);
             return 1;
         }
     }
@@ -414,7 +460,14 @@ fn transport_solid(grid: &mut [u16], n: u32, idx: usize, pos: IVec3, p: u16) -> 
 }
 
 #[inline]
-fn transport_water(grid: &mut [u16], n: u32, idx: usize, pos: IVec3, p: u16) -> u32 {
+fn transport_water(
+    grid: &mut [u16],
+    scheduler: &mut EventScheduler,
+    n: u32,
+    idx: usize,
+    pos: IVec3,
+    p: u16,
+) -> u32 {
     let mut q = ca16::qty(p) as i32;
     if q <= 0 { return 0; }
     
@@ -437,9 +490,12 @@ fn transport_water(grid: &mut [u16], n: u32, idx: usize, pos: IVec3, p: u16) -> 
                 q -= move_amt;
                 let target_st = if target_ty == 0 { subtype } else { ca16::subtype(target_p) };
                 grid[down_idx] = ca16::pack(ca16::CellType::Water, target_st, (bq + move_amt) as u16);
-                
+
+                wake_neighborhood(scheduler, n, pos.x, pos.y - 1, pos.z);
+
                 if q <= 0 {
                     grid[idx] = 0;
+                    wake_neighborhood(scheduler, n, pos.x, pos.y, pos.z);
                     return (initial_q - q) as u32;
                 }
             }
@@ -477,7 +533,10 @@ fn transport_water(grid: &mut [u16], n: u32, idx: usize, pos: IVec3, p: u16) -> 
                     let move_amt = q.min(cap);
                     q -= move_amt;
                     let target_st = if target_ty == 0 { subtype } else { ca16::subtype(target_p) };
-                    grid[diag_idx] = ca16::pack(ca16::CellType::Water, target_st, (bq + move_amt) as u16);
+                    grid[diag_idx] =
+                        ca16::pack(ca16::CellType::Water, target_st, (bq + move_amt) as u16);
+
+                    wake_neighborhood(scheduler, n, nx, pos.y - 1, nz);
                 }
             }
         }
@@ -499,14 +558,19 @@ fn transport_water(grid: &mut [u16], n: u32, idx: usize, pos: IVec3, p: u16) -> 
         // Helper for 8 directions
         let offsets = [
             1, -1, stride_z_isize, -stride_z_isize, // Cardinals
-            1 + stride_z_isize, 1 - stride_z_isize, -1 + stride_z_isize, -1 - stride_z_isize // Diagonals
+            1 + stride_z_isize, 1 - stride_z_isize, -1 + stride_z_isize, -1 - stride_z_isize, // Diagonals
         ];
 
         // Bounds Check Helper (since offsets are relative, we need coordinate checks)
         let check_coords = [
-            (pos.x < ni - 1), (pos.x > 0), (pos.z < ni - 1), (pos.z > 0),
-            (pos.x < ni - 1 && pos.z < ni - 1), (pos.x < ni - 1 && pos.z > 0),
-            (pos.x > 0 && pos.z < ni - 1),      (pos.x > 0 && pos.z > 0)
+            (pos.x < ni - 1),
+            (pos.x > 0),
+            (pos.z < ni - 1),
+            (pos.z > 0),
+            (pos.x < ni - 1 && pos.z < ni - 1),
+            (pos.x < ni - 1 && pos.z > 0),
+            (pos.x > 0 && pos.z < ni - 1),
+            (pos.x > 0 && pos.z > 0),
         ];
 
         for i in 0..8 {
@@ -558,12 +622,25 @@ fn transport_water(grid: &mut [u16], n: u32, idx: usize, pos: IVec3, p: u16) -> 
                         if move_amt > 0 {
                             q -= move_amt;
                             let target_st = if is_air { subtype } else { ca16::subtype(grid[nidx]) };
-                            grid[nidx] = ca16::pack(ca16::CellType::Water, target_st, (nq + move_amt) as u16);
+                            grid[nidx] = ca16::pack(
+                                ca16::CellType::Water,
+                                target_st,
+                                (nq + move_amt) as u16,
+                            );
+
+                            let rem = nidx % stride_z;
+                            let nx = (rem % stride_y) as i32;
+                            let nz = (nidx / stride_z) as i32;
+                            wake_neighborhood(scheduler, n, nx, pos.y, nz);
                         }
                     }
                 }
             }
         }
+    }
+
+    if q != initial_q {
+        wake_neighborhood(scheduler, n, pos.x, pos.y, pos.z);
     }
 
     if q > 0 {

@@ -1168,7 +1168,7 @@ fn main() {
                             };
 
                             window.set_title(&format!(
-                                "SVO Raycaster | FPS MA: {:.2} | Active: {}/{} ({:.2}%) | Status: {}",
+                                "SVO Raycaster | TPS 10s MA: {:.2} | Active: {}/{} ({:.2}%) | Status: {}",
                                 real_tps, 
                                 current_stats.scheduled_count, 
                                 current_stats.total_non_air, 
@@ -1260,7 +1260,7 @@ fn main() {
                                 let _ = tx_cmd.send(SimCommand::SetPaused(sim_paused));
                                 // Force immediate title update
                                 window.set_title(&format!(
-                                    "SVO Raycaster | FPS MA: {:.2} | Status: {}",
+                                    "SVO Raycaster | TPS 10s MA: {:.2} | Status: {}",
                                     real_tps,
                                     if sim_paused { "PAUSED" } else { "RUNNING" }
                                 ));
