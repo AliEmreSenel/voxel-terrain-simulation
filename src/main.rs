@@ -4,14 +4,13 @@ use clap::Parser;
 use glam::Vec3;
 use indicatif::{ProgressBar, ProgressStyle};
 use std::{
-    collections::{HashSet, VecDeque},
     sync::mpsc,
     time::{Duration, Instant},
 };
 use svo_gpu::{
     ca::StepStats,
     svo::{build_svo_par, BuildProgress, SimulationWorkspace},
-    world_gen::{debug::DebugWorld, perlin::PerlinWorld},
+    world_gen::{debug::DebugWorld, perlin::PerlinWorld, tectonic::RiverValleyWorld},
 };
 use winit::event_loop::EventLoop;
 
@@ -25,6 +24,7 @@ enum SimCommand {
 
 #[derive(clap::ValueEnum, Clone, Debug)]
 enum WorldKind {
+    Tectonic,
     Perlin,
     Debug,
 }
@@ -102,6 +102,11 @@ fn main() {
                 cli.debug_min_radius,
                 cli.debug_max_radius,
             ),
+            cli.size,
+            &mut prog,
+        ),
+        WorldKind::Tectonic => build_svo_par(
+            &RiverValleyWorld::new(cli.size, cli.seed),
             cli.size,
             &mut prog,
         ),
@@ -188,3 +193,4 @@ fn main() {
     // 4. Run Loop
     event_loop.run_app(&mut app).unwrap();
 }
+
