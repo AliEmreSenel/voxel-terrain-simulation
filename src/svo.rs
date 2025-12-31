@@ -2,78 +2,18 @@
 use crate::ca::ca16::{self, CellType};
 use crate::utils::decode_morton_32;
 use crate::world_gen::perlin::PerlinWorld;
+use glam::IVec3;
 use log::debug;
 use rayon::join;
 use rustc_hash::FxHashMap;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::{Hash, Hasher};
-use std::ops::{Add, Sub};
 use std::time::Instant;
 
 /* ==================================================================================
 SECTION 1: CORE DATA STRUCTURES (CPU & GPU)
 ================================================================================== */
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct IVec3 {
-    pub x: i32,
-    pub y: i32,
-    pub z: i32,
-}
-impl IVec3 {
-    pub const ZERO: Self = Self { x: 0, y: 0, z: 0 };
-    pub const ONE: Self = Self { x: 1, y: 1, z: 1 };
-
-    #[inline(always)]
-    pub fn new(x: i32, y: i32, z: i32) -> Self {
-        Self { x, y, z }
-    }
-    #[inline(always)]
-    pub fn splat(v: i32) -> Self {
-        Self { x: v, y: v, z: v }
-    }
-    #[inline(always)]
-    pub fn min(self, other: Self) -> Self {
-        Self {
-            x: self.x.min(other.x),
-            y: self.y.min(other.y),
-            z: self.z.min(other.z),
-        }
-    }
-    #[inline(always)]
-    pub fn max(self, other: Self) -> Self {
-        Self {
-            x: self.x.max(other.x),
-            y: self.y.max(other.y),
-            z: self.z.max(other.z),
-        }
-    }
-}
-
-impl Add for IVec3 {
-    type Output = Self;
-    #[inline(always)]
-    fn add(self, other: Self) -> Self {
-        Self {
-            x: self.x + other.x,
-            y: self.y + other.y,
-            z: self.z + other.z,
-        }
-    }
-}
-
-impl Sub for IVec3 {
-    type Output = Self;
-    #[inline(always)]
-    fn sub(self, other: Self) -> Self {
-        Self {
-            x: self.x - other.x,
-            y: self.y - other.y,
-            z: self.z - other.z,
-        }
-    }
-}
 
 /// Compact SVDAG node (CPU). 8 bytes.
 /// - tag: 1 = Leaf(value), 2 = Internal(child_mask, first_child)
@@ -554,7 +494,7 @@ impl Hash for NodeKey {
 #[derive(Default, Clone)]
 pub struct EventScheduler {
     /// Maps [Tick -> Set of Addresses to Update]
-    timeline: BTreeMap<u64, HashSet<usize>>, 
+    timeline: BTreeMap<u64, HashSet<usize>>,
 
     /// Maps [Address -> Tick]. Used to verify if a block is already scheduled
     pending_lookup: HashMap<usize, u64>,
@@ -582,7 +522,7 @@ impl EventScheduler {
             // Remove from the old bucket
             if let Some(bucket) = self.timeline.get_mut(&old_tick) {
                 bucket.remove(&idx);
-                // [Optimization] If bucket is empty, remove the tick entry 
+                // [Optimization] If bucket is empty, remove the tick entry
                 // to keep BTreeMap clean and pop_batch fast
                 if bucket.is_empty() {
                     self.timeline.remove(&old_tick);

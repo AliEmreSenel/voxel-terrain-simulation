@@ -1,6 +1,8 @@
-use crate::svo::SimulationWorkspace;
-use crate::svo::{Svo, IVec3};
+use glam::IVec3;
+
 use crate::svo::EventScheduler;
+use crate::svo::SimulationWorkspace;
+use crate::svo::Svo;
 
 /* ==================== CA payload (u16) ==================== */
 
@@ -56,9 +58,9 @@ pub mod ca16 {
     /// Helper for the macro to pack using raw u16 type IDs
     #[inline(always)]
     pub fn pack_raw(ty: u16, subtype: u16, qty: u16) -> u16 {
-        ((ty & TYPE_MASK) << TYPE_SHIFT) | 
-        ((subtype & SUBTYPE_MASK) << SUBTYPE_SHIFT) | 
-        (qty & QTY_MASK)
+        ((ty & TYPE_MASK) << TYPE_SHIFT)
+            | ((subtype & SUBTYPE_MASK) << SUBTYPE_SHIFT)
+            | (qty & QTY_MASK)
     }
 }
 
@@ -76,7 +78,9 @@ pub struct StepStats {
 impl Svo {
     pub fn step_terrain_with_stats(&self, workspace: &mut SimulationWorkspace) -> (Svo, StepStats) {
         let n = self.padded_size;
-        if n == 0 { return (self.clone(), StepStats::default()); }
+        if n == 0 {
+            return (self.clone(), StepStats::default());
+        }
 
         workspace.ensure_size(n as usize);
 
@@ -97,12 +101,18 @@ impl Svo {
         // and only decode the dirty chunks, but for now, we keep full decode to ensure safety.
         if let Some(root) = self.root {
             self.walk_leaves(root, 0, 0, 0, n, &mut |x0, y0, z0, sz, v| {
-                if ca16::is_air(v) { return; }
+                if ca16::is_air(v) {
+                    return;
+                }
                 has_content = true;
                 total_volume += (sz * sz * sz) as u32;
 
-                min_b.x = min_b.x.min(x0 as i32); min_b.y = min_b.y.min(y0 as i32); min_b.z = min_b.z.min(z0 as i32);
-                max_b.x = max_b.x.max((x0 + sz) as i32); max_b.y = max_b.y.max((y0 + sz) as i32); max_b.z = max_b.z.max((z0 + sz) as i32);
+                min_b.x = min_b.x.min(x0 as i32);
+                min_b.y = min_b.y.min(y0 as i32);
+                min_b.z = min_b.z.min(z0 as i32);
+                max_b.x = max_b.x.max((x0 + sz) as i32);
+                max_b.y = max_b.y.max((y0 + sz) as i32);
+                max_b.z = max_b.z.max((z0 + sz) as i32);
 
                 let stride_y = n as usize;
                 let stride_z = (n * n) as usize;
@@ -120,7 +130,9 @@ impl Svo {
         }
         stats.total_non_air = total_volume;
 
-        if !has_content { return (self.clone(), StepStats::default()); }
+        if !has_content {
+            return (self.clone(), StepStats::default());
+        }
 
         workspace.next.copy_from_slice(cur);
 
@@ -135,12 +147,15 @@ impl Svo {
 
         // Helper to mark a coordinate as dirty
         let mut mark_dirty = |x: i32, y: i32, z: i32| {
-            dirty_min.x = dirty_min.x.min(x); dirty_min.y = dirty_min.y.min(y); dirty_min.z = dirty_min.z.min(z);
-            dirty_max.x = dirty_max.x.max(x); dirty_max.y = dirty_max.y.max(y); dirty_max.z = dirty_max.z.max(z);
+            dirty_min.x = dirty_min.x.min(x);
+            dirty_min.y = dirty_min.y.min(y);
+            dirty_min.z = dirty_min.z.min(z);
+            dirty_max.x = dirty_max.x.max(x);
+            dirty_max.y = dirty_max.y.max(y);
+            dirty_max.z = dirty_max.z.max(z);
         };
         // ---------------------------
 
-    
         let scheduler = &mut workspace.scheduler;
 
         // [INIT] T=0 Schedule
@@ -154,15 +169,20 @@ impl Svo {
 
         // --- 2. Event Processing ---
         if let Some(batch) = scheduler.pop_batch() {
-            stats.scheduled_count = batch.iter()
+            stats.scheduled_count = batch
+                .iter()
                 .filter(|&&idx| !ca16::is_air(workspace.next[idx]))
                 .count() as u32;
 
             for idx in batch {
                 let p = workspace.next[idx];
-                if ca16::is_air(p) { continue; }
+                if ca16::is_air(p) {
+                    continue;
+                }
                 let ty = ca16::ty_raw(p);
-                if ty == 4 { continue; }
+                if ty == 4 {
+                    continue;
+                }
 
                 let z = (idx / stride_z) as i32;
                 let rem = idx % stride_z;
@@ -182,17 +202,29 @@ impl Svo {
                         // [TRACKING] Mark this cell as dirty
                         mark_dirty(x, y, z);
 
-                        if res.delay > 0 { scheduler.schedule(idx, res.delay); }
+                        if res.delay > 0 {
+                            scheduler.schedule(idx, res.delay);
+                        }
 
                         // Wake Neighbors
                         for dy in -1..=1 {
-                            if y + dy < 0 || y + dy >= n as i32 { continue; }
+                            if y + dy < 0 || y + dy >= n as i32 {
+                                continue;
+                            }
                             for dz in -1..=1 {
-                                if z + dz < 0 || z + dz >= n as i32 { continue; }
+                                if z + dz < 0 || z + dz >= n as i32 {
+                                    continue;
+                                }
                                 for dx in -1..=1 {
-                                    if x + dx < 0 || x + dx >= n as i32 { continue; }
-                                    if dx == 0 && dy == 0 && dz == 0 { continue; }
-                                    let n_idx = ((x + dx) as usize) + ((y + dy) as usize * stride_y) + ((z + dz) as usize * stride_z);
+                                    if x + dx < 0 || x + dx >= n as i32 {
+                                        continue;
+                                    }
+                                    if dx == 0 && dy == 0 && dz == 0 {
+                                        continue;
+                                    }
+                                    let n_idx = ((x + dx) as usize)
+                                        + ((y + dy) as usize * stride_y)
+                                        + ((z + dz) as usize * stride_z);
                                     scheduler.wake_neighbor(n_idx);
                                 }
                             }
@@ -208,7 +240,11 @@ impl Svo {
         const WATER_FLOW_SPEED: usize = 10;
 
         // [CHANGE] Split workspace borrows here
-        let SimulationWorkspace { ref mut next, ref mut scheduler, .. } = workspace;
+        let SimulationWorkspace {
+            ref mut next,
+            ref mut scheduler,
+            ..
+        } = workspace;
 
         for sub_step in 0..WATER_FLOW_SPEED {
             // [OPTIMIZATION] Alternating Sweep Directions
@@ -246,7 +282,9 @@ impl Svo {
                         let idx = row_start + (x as usize);
                         let p = next[idx]; // [CHANGE] Use 'next' instead of workspace.next
 
-                        if ca16::is_air(p) { continue; }
+                        if ca16::is_air(p) {
+                            continue;
+                        }
                         let ty = ca16::ty_raw(p);
                         let pos = IVec3::new(x, y, z);
 
@@ -264,7 +302,9 @@ impl Svo {
                                 let is_grounded = if y > 0 {
                                     let p_below = next[(idx as isize + below_offset) as usize];
                                     !ca16::is_air(p_below) && ca16::ty_raw(p_below) != 4
-                                } else { true };
+                                } else {
+                                    true
+                                };
 
                                 if is_grounded {
                                     // [CHANGE] Pass scheduler
@@ -276,12 +316,16 @@ impl Svo {
                         // [TRACKING] If mass moved, the neighborhood is dirty
                         if moved > 0 {
                             stats.moved_water_units += moved; // (Simplification for stats)
-                            // Conservative Dirtying:
-                            // Since we don't know exactly where 'transport' put the mass (it returns u32),
-                            // we must mark the 3x3x3 area around the source as dirty to be safe.
-                            // This ensures the SVO rebuilds both the 'source' (now emptier) and 'target' (now fuller).
-                            dirty_min.x = dirty_min.x.min(x - 1); dirty_min.y = dirty_min.y.min(y - 1); dirty_min.z = dirty_min.z.min(z - 1);
-                            dirty_max.x = dirty_max.x.max(x + 1); dirty_max.y = dirty_max.y.max(y + 1); dirty_max.z = dirty_max.z.max(z + 1);
+                                                              // Conservative Dirtying:
+                                                              // Since we don't know exactly where 'transport' put the mass (it returns u32),
+                                                              // we must mark the 3x3x3 area around the source as dirty to be safe.
+                                                              // This ensures the SVO rebuilds both the 'source' (now emptier) and 'target' (now fuller).
+                            dirty_min.x = dirty_min.x.min(x - 1);
+                            dirty_min.y = dirty_min.y.min(y - 1);
+                            dirty_min.z = dirty_min.z.min(z - 1);
+                            dirty_max.x = dirty_max.x.max(x + 1);
+                            dirty_max.y = dirty_max.y.max(y + 1);
+                            dirty_max.z = dirty_max.z.max(z + 1);
                         }
                     }
                 }
@@ -301,7 +345,7 @@ impl Svo {
         // Create the new SVO using the specific Dirty Bounds
         // Note: You need to implement 'update_from_dense_grid' on Svo.
         let out_svo = self.update_from_dense_grid(n, &workspace.next, dirty_min, dirty_max);
-        
+
         (out_svo, stats)
     }
 
@@ -359,11 +403,17 @@ fn wake_neighborhood(scheduler: &mut EventScheduler, n: u32, x: i32, y: i32, z: 
     let ni = n as i32;
 
     for dy in -1..=1 {
-        if y + dy < 0 || y + dy >= ni { continue; }
+        if y + dy < 0 || y + dy >= ni {
+            continue;
+        }
         for dz in -1..=1 {
-            if z + dz < 0 || z + dz >= ni { continue; }
+            if z + dz < 0 || z + dz >= ni {
+                continue;
+            }
             for dx in -1..=1 {
-                if x + dx < 0 || x + dx >= ni { continue; }
+                if x + dx < 0 || x + dx >= ni {
+                    continue;
+                }
                 let n_idx = ((x + dx) as usize)
                     + ((y + dy) as usize * stride_y)
                     + ((z + dz) as usize * stride_z);
@@ -416,8 +466,8 @@ fn transport_solid(
     let rot = (hash & 7) as usize; // Modulo 8
 
     // 8 Directions: N, S, E, W, NE, NW, SE, SW
-    let dirs_x = [1, -1, 0, 0,  1, -1,  1, -1];
-    let dirs_z = [0, 0, 1, -1,  1,  1, -1, -1];
+    let dirs_x = [1, -1, 0, 0, 1, -1, 1, -1];
+    let dirs_z = [0, 0, 1, -1, 1, 1, -1, -1];
 
     let ni = n as i32;
     let stride_z = (n * n) as isize;
@@ -431,7 +481,9 @@ fn transport_solid(
         let nz = pos.z + dz;
 
         // Bounds check
-        if nx < 0 || nx >= ni || nz < 0 || nz >= ni { continue; }
+        if nx < 0 || nx >= ni || nz < 0 || nz >= ni {
+            continue;
+        }
 
         // Offset = Down 1 + Direction Offset
         let offset = -(stride_y as isize) + (dx as isize) + (dz as isize * stride_z);
@@ -469,8 +521,10 @@ fn transport_water(
     p: u16,
 ) -> u32 {
     let mut q = ca16::qty(p) as i32;
-    if q <= 0 { return 0; }
-    
+    if q <= 0 {
+        return 0;
+    }
+
     let initial_q = q;
     let subtype = ca16::subtype(p);
     let stride_y = n as usize;
@@ -483,13 +537,22 @@ fn transport_water(
         let target_ty = ca16::ty_raw(target_p);
 
         if target_ty == 0 || target_ty == 4 {
-            let bq = if target_ty == 0 { 0 } else { ca16::qty(target_p) as i32 };
+            let bq = if target_ty == 0 {
+                0
+            } else {
+                ca16::qty(target_p) as i32
+            };
             let cap = 511 - bq;
             if cap > 0 {
                 let move_amt = q.min(cap);
                 q -= move_amt;
-                let target_st = if target_ty == 0 { subtype } else { ca16::subtype(target_p) };
-                grid[down_idx] = ca16::pack(ca16::CellType::Water, target_st, (bq + move_amt) as u16);
+                let target_st = if target_ty == 0 {
+                    subtype
+                } else {
+                    ca16::subtype(target_p)
+                };
+                grid[down_idx] =
+                    ca16::pack(ca16::CellType::Water, target_st, (bq + move_amt) as u16);
 
                 wake_neighborhood(scheduler, n, pos.x, pos.y - 1, pos.z);
 
@@ -507,18 +570,22 @@ fn transport_water(
     if pos.y > 0 && q > 0 {
         let hash = splitmix32(idx as u32);
         let rot = (hash & 7) as usize;
-        let dirs_x = [1, -1, 0, 0,  1, -1,  1, -1];
-        let dirs_z = [0, 0, 1, -1,  1,  1, -1, -1];
+        let dirs_x = [1, -1, 0, 0, 1, -1, 1, -1];
+        let dirs_z = [0, 0, 1, -1, 1, 1, -1, -1];
         let ni = n as i32;
 
         for k in 0..8 {
-            if q <= 0 { break; }
+            if q <= 0 {
+                break;
+            }
             let i = (k + rot) & 7;
-            
+
             let nx = pos.x + dirs_x[i];
             let nz = pos.z + dirs_z[i];
 
-            if nx < 0 || nx >= ni || nz < 0 || nz >= ni { continue; }
+            if nx < 0 || nx >= ni || nz < 0 || nz >= ni {
+                continue;
+            }
 
             let dir_offset = (dirs_x[i] as isize) + (dirs_z[i] as isize * stride_z as isize);
             let diag_idx = (idx as isize - stride_y as isize + dir_offset) as usize;
@@ -527,12 +594,20 @@ fn transport_water(
             let target_ty = ca16::ty_raw(target_p);
 
             if target_ty == 0 || target_ty == 4 {
-                let bq = if target_ty == 0 { 0 } else { ca16::qty(target_p) as i32 };
+                let bq = if target_ty == 0 {
+                    0
+                } else {
+                    ca16::qty(target_p) as i32
+                };
                 let cap = 511 - bq;
                 if cap > 0 {
                     let move_amt = q.min(cap);
                     q -= move_amt;
-                    let target_st = if target_ty == 0 { subtype } else { ca16::subtype(target_p) };
+                    let target_st = if target_ty == 0 {
+                        subtype
+                    } else {
+                        ca16::subtype(target_p)
+                    };
                     grid[diag_idx] =
                         ca16::pack(ca16::CellType::Water, target_st, (bq + move_amt) as u16);
 
@@ -547,7 +622,7 @@ fn transport_water(
     if q > 0 {
         let ni = n as i32;
         let stride_z_isize = stride_z as isize;
-        
+
         let mut n_indices = [0usize; 8];
         let mut n_qtys = [0i32; 8];
         let mut n_is_air = [false; 8];
@@ -557,8 +632,14 @@ fn transport_water(
 
         // Helper for 8 directions
         let offsets = [
-            1, -1, stride_z_isize, -stride_z_isize, // Cardinals
-            1 + stride_z_isize, 1 - stride_z_isize, -1 + stride_z_isize, -1 - stride_z_isize, // Diagonals
+            1,
+            -1,
+            stride_z_isize,
+            -stride_z_isize, // Cardinals
+            1 + stride_z_isize,
+            1 - stride_z_isize,
+            -1 + stride_z_isize,
+            -1 - stride_z_isize, // Diagonals
         ];
 
         // Bounds Check Helper (since offsets are relative, we need coordinate checks)
@@ -574,8 +655,10 @@ fn transport_water(
         ];
 
         for i in 0..8 {
-            if !check_coords[i] { continue; }
-            
+            if !check_coords[i] {
+                continue;
+            }
+
             let off = offsets[i];
             let tidx = (idx as isize + off) as usize;
             let tp = grid[tidx];
@@ -607,7 +690,9 @@ fn transport_water(
                 let start_offset = (hash as usize) % count;
 
                 for i in 0..count {
-                    if q <= average { break; }
+                    if q <= average {
+                        break;
+                    }
                     let idx_in_list = (start_offset + i) % count;
                     let nidx = n_indices[idx_in_list];
                     let nq = n_qtys[idx_in_list];
@@ -618,10 +703,14 @@ fn transport_water(
                         let my_excess = q - average;
                         let cap = 511 - nq;
                         let move_amt = wanted.min(cap).min(my_excess);
-                        
+
                         if move_amt > 0 {
                             q -= move_amt;
-                            let target_st = if is_air { subtype } else { ca16::subtype(grid[nidx]) };
+                            let target_st = if is_air {
+                                subtype
+                            } else {
+                                ca16::subtype(grid[nidx])
+                            };
                             grid[nidx] = ca16::pack(
                                 ca16::CellType::Water,
                                 target_st,
@@ -654,14 +743,15 @@ fn transport_water(
 
 /// A view into the 3x3x3 neighborhood (26 neighbors).
 pub struct NeighborView<'a> {
-    pub neighbors: &'a [u16; 26], 
+    pub neighbors: &'a [u16; 26],
 }
 
 impl<'a> NeighborView<'a> {
     /// Count neighbors of a specific material type (ignoring state/age)
     #[inline(always)]
     pub fn count_type(&self, ty_id: u16) -> usize {
-        self.neighbors.iter()
+        self.neighbors
+            .iter()
             .filter(|&&v| ca16::ty_raw(v) == ty_id)
             .count()
     }
@@ -671,7 +761,8 @@ impl<'a> NeighborView<'a> {
     pub fn count_above(&self, ty_id: u16) -> usize {
         // Based on the iteration order in step_terrain:
         // k=0..8 (Below), k=9..16 (Same), k=17..25 (Above)
-        self.neighbors[17..26].iter()
+        self.neighbors[17..26]
+            .iter()
             .filter(|&&v| ca16::ty_raw(v) == ty_id)
             .count()
     }
@@ -681,15 +772,17 @@ impl<'a> NeighborView<'a> {
     pub fn count_same_height(&self, ty_id: u16) -> usize {
         // Based on iteration order: k=0..9 (Below), k=9..17 (Same), k=17..26 (Above)
         // Note: Ranges in Rust [a..b] are exclusive at the end, so 9..17 covers indices 9 through 16.
-        self.neighbors[9..17].iter()
+        self.neighbors[9..17]
+            .iter()
             .filter(|&&v| ca16::ty_raw(v) == ty_id)
             .count()
     }
-    
+
     /// Count neighbors of a specific type AND state (subtype)
     #[inline(always)]
     pub fn count_state(&self, ty_id: u16, state: u16) -> usize {
-        self.neighbors.iter()
+        self.neighbors
+            .iter()
             .filter(|&&v| ca16::ty_raw(v) == ty_id && ca16::subtype(v) == state)
             .count()
     }
@@ -699,7 +792,7 @@ impl<'a> NeighborView<'a> {
 macro_rules! define_automata {
     (
         types { $($ty_name:ident = $ty_val:expr),* $(,)? }
-        rules($neigh_var:ident) { 
+        rules($neigh_var:ident) {
             // FIX: Wrapped 'if $cond:expr' in $(...)? to make it optional
             $($from_ty:ident $(($from_st:pat))? -> $to_ty:ident $(($to_st:expr))? $(after $delay:literal)? $(if $cond:expr)?;)* }
     ) => {
@@ -713,7 +806,7 @@ macro_rules! define_automata {
 
         #[inline(always)]
         pub fn check_rules(current: u16, neighbors_raw: &[u16; 26]) -> Option<RuleResult> {
-            
+
             let ty = ca16::ty_raw(current);
             let state = ca16::subtype(current);
             let $neigh_var = NeighborView { neighbors: neighbors_raw };
@@ -723,15 +816,15 @@ macro_rules! define_automata {
                     // 1. Match Subtype (Optional pattern)
                     // If ($from_st) is missing, we match everything (true)
                     let state_match = true $( && matches!(state, $from_st) )?;
-                    
+
                     if state_match {
                         // 2. Match Condition (Optional expr)
                         // FIX: If ($cond) is missing, default to true
                         if true $( && ($cond) )? {
-                            
+
                             let target_st = 0 $(+ $to_st)?;
                             let delay = 0 $(+ $delay)?; // Default delay is 0
-                            
+
                             return Some(RuleResult {
                                 // Always reset age/qty to 0 for new state
                                 new_val: ca16::pack_raw($to_ty, target_st, 0),
@@ -751,7 +844,7 @@ define_automata! {
         AIR = 0, STONE = 1, DIRT = 2, VEGET = 3, WATER = 4
     }
     rules(neighbors) {
-        
+
         // =================================================================
         // 1. BIOSPHERE (Life Cycle)
         // =================================================================
@@ -774,12 +867,12 @@ define_automata! {
         VEGET(1) -> VEGET(3) after 20 if neighbors.count_type(VEGET) < 4;
 
         // --- MAINTENANCE (Immortality) ---
-        // In the Event System, scheduling a self-update ("renew") effectively 
+        // In the Event System, scheduling a self-update ("renew") effectively
         // cancels any pending "Decay" event scheduled for later (T=500).
         // This keeps the plant alive as long as conditions are met.
-        
+
         // Land Grass Renew
-        VEGET(1) -> VEGET(1) after 40; 
+        VEGET(1) -> VEGET(1) after 40;
         // Sea Grass Renew (Must have water above)
         VEGET(2) -> VEGET(2) after 40 if neighbors.count_above(WATER) > 0;
         // Shrub/Log/Leaf Renew
@@ -790,7 +883,7 @@ define_automata! {
         // DECAY:
         // If Maintenance failed (didn't renew at 40), this hits at 50.
         VEGET(_) -> VEGET(0) after 50;
-        
+
         // COMPOST: Dead plants become soil
         VEGET(0) -> DIRT(0) after 10;
 
@@ -800,7 +893,7 @@ define_automata! {
         // =================================================================
 
         // WEATHERING: Stone erodes if exposed to Air OR Water
-        // (Old rule had "&&" which is very strict, usually erosion is Air || Water. 
+        // (Old rule had "&&" which is very strict, usually erosion is Air || Water.
         // I kept the old logic strictness here, but usually it's ||).
         STONE(_) -> DIRT(0) after 40 if neighbors.count_above(AIR) > 0 && neighbors.count_type(WATER) > 0;
 

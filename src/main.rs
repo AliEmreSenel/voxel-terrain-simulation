@@ -8,9 +8,9 @@ use std::{
     time::{Duration, Instant},
 };
 use svo_gpu::{
+    ca::StepStats,
     svo::{build_svo_par, BuildProgress, GpuSvo, SimulationWorkspace},
     world_gen::{debug::DebugWorld, perlin::PerlinWorld},
-ca::StepStats
 };
 use wgpu::{util::DeviceExt, Backends, InstanceDescriptor, InstanceFlags, StoreOp};
 use winit::{
@@ -229,16 +229,14 @@ impl Renderer {
         limits.max_storage_buffer_binding_size = 2147483644;
 
         let (device, queue) = adapter
-            .request_device(
-                &wgpu::DeviceDescriptor {
-                    label: None,
-                    required_features: wgpu::Features::default(),
-                    required_limits: limits,
-                    experimental_features: wgpu::ExperimentalFeatures::disabled(),
-                    memory_hints: wgpu::MemoryHints::Performance,
-                    trace: wgpu::Trace::Off
-                },
-            )
+            .request_device(&wgpu::DeviceDescriptor {
+                label: None,
+                required_features: wgpu::Features::default(),
+                required_limits: limits,
+                experimental_features: wgpu::ExperimentalFeatures::disabled(),
+                memory_hints: wgpu::MemoryHints::Performance,
+                trace: wgpu::Trace::Off,
+            })
             .await
             .unwrap();
 
@@ -638,7 +636,7 @@ impl Renderer {
                         load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
                         store: StoreOp::Store,
                     },
-                    depth_slice: None
+                    depth_slice: None,
                 })],
                 ..Default::default()
             });
@@ -775,7 +773,7 @@ fn make_compute_pipeline(
     let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
         label: None,
         bind_group_layouts: &[bgl],
-        immediate_size: 0
+        immediate_size: 0,
     });
     device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
         label: Some(entry),
@@ -783,7 +781,7 @@ fn make_compute_pipeline(
         module,
         entry_point: Some(entry),
         cache: None,
-        compilation_options: wgpu::PipelineCompilationOptions::default()
+        compilation_options: wgpu::PipelineCompilationOptions::default(),
     })
 }
 
@@ -819,7 +817,7 @@ fn make_present_pipeline(
     let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
         label: None,
         bind_group_layouts: &[&bgl],
-        immediate_size: 0
+        immediate_size: 0,
     });
     let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: Some("present_pipeline"),
@@ -827,7 +825,7 @@ fn make_present_pipeline(
         vertex: wgpu::VertexState {
             module: &shader,
             entry_point: Some("vs_fullscreen"),
-        compilation_options: wgpu::PipelineCompilationOptions::default(),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
             buffers: &[],
         },
         fragment: Some(wgpu::FragmentState {
@@ -838,7 +836,7 @@ fn make_present_pipeline(
                 blend: Some(wgpu::BlendState::REPLACE),
                 write_mask: wgpu::ColorWrites::ALL,
             })],
-        compilation_options: wgpu::PipelineCompilationOptions::default()
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
         }),
         primitive: wgpu::PrimitiveState {
             topology: wgpu::PrimitiveTopology::TriangleList,
@@ -847,7 +845,7 @@ fn make_present_pipeline(
         depth_stencil: None,
         multisample: wgpu::MultisampleState::default(),
         multiview_mask: None,
-        cache: None
+        cache: None,
     });
     (pipeline, bgl)
 }
@@ -985,12 +983,7 @@ fn main() {
     let t0 = Instant::now();
     let svo = match cli.world {
         WorldKind::Perlin => build_svo_par(
-            &PerlinWorld::new(
-                cli.size,
-                cli.seed,
-                cli.terrain_scale,
-                cli.height_fraction,
-            ),
+            &PerlinWorld::new(cli.size, cli.seed, cli.terrain_scale, cli.height_fraction),
             cli.size,
             &mut prog,
         ),
@@ -1063,7 +1056,7 @@ fn main() {
                     } else {
                         std::thread::sleep((next_tick - now).min(Duration::from_millis(5)));
                     }
-                }           
+                }
             }
         });
     }
@@ -1071,13 +1064,11 @@ fn main() {
     // 3. WGPU Setup
     let event_loop = EventLoop::new().unwrap();
     let window_attr = Window::default_attributes()
-            .with_title("SVO Raycaster")
-            .with_inner_size(LogicalSize::new(cli.width, cli.height));
+        .with_title("SVO Raycaster")
+        .with_inner_size(LogicalSize::new(cli.width, cli.height));
 
-    let window = Arc::new(
-        event_loop.create_window(window_attr).unwrap()
-    );
-            
+    let window = Arc::new(event_loop.create_window(window_attr).unwrap());
+
     // Block on async init to keep main sync
     let mut renderer = block_on(Renderer::new(
         window.clone(),
@@ -1105,7 +1096,7 @@ fn main() {
     let mut frame_times = VecDeque::new(); // Stores timestamps of frames
     let start_time = Instant::now(); // Used to handle the ramp-up period correctly
     let mut last_stat_update = Instant::now();
-    let mut real_tps = 0.0;                
+    let mut real_tps = 0.0;
     let mut current_stats = StepStats::default();
 
     let mut sim_paused = cli.disable_simulation;
@@ -1126,12 +1117,12 @@ fn main() {
                     }
                     WindowEvent::RedrawRequested => {
                         // 1. Process Simulation Data & Count Actual Throughput
-                        let mut latest_svo = None;                        
+                        let mut latest_svo = None;
                         let now = Instant::now();
-                        
+
                         while let Ok((frame, stats)) = rx_data.try_recv() {
                             latest_svo = Some(frame);
-                            current_stats = stats; 
+                            current_stats = stats;
                             // Record the arrival time of this tick
                             frame_times.push_back(now);
                         }
@@ -1169,10 +1160,10 @@ fn main() {
 
                             window.set_title(&format!(
                                 "SVO Raycaster | TPS 10s MA: {:.2} | Active: {}/{} ({:.2}%) | Status: {}",
-                                real_tps, 
-                                current_stats.scheduled_count, 
-                                current_stats.total_non_air, 
-                                fraction, 
+                                real_tps,
+                                current_stats.scheduled_count,
+                                current_stats.total_non_air,
+                                fraction,
                                 status_str
                             ));
                         }

@@ -1,7 +1,8 @@
 use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion, Throughput};
+use glam::IVec3;
 use std::hint::black_box;
 use svo_gpu::ca::ca16::{self, CellType};
-use svo_gpu::svo::{EventScheduler, IVec3, SimulationWorkspace, Svo};
+use svo_gpu::svo::{EventScheduler, SimulationWorkspace, Svo};
 
 // =========================================================================
 // CONFIGURATION
