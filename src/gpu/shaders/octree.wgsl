@@ -463,7 +463,9 @@ fn trace_and_shade(initial_ray: Ray, initial_seg: vec2<f32>, sky_color: vec3<f32
 
                 if (ratio < 1.0) {
                     let t_surf = (water_height - ray.ro.y) * ray.inv_rd.y;
+
                     if (ray.rd.y < 0.0) {
+                        // Looking DOWN
                         if (t_surf > t_near) {
                             if (t_surf < t_far) {
                                 t_near = t_surf;
@@ -473,9 +475,17 @@ fn trace_and_shade(initial_ray: Ray, initial_seg: vec2<f32>, sky_color: vec3<f32
                             }
                         }
                     } else {
-                          if (t_surf < t_far && t_surf > t_near) {
-                              t_far = t_surf;
-                          }
+                        // Looking UP or Horizontal
+                        if (t_surf < t_far && t_surf > t_near) {
+                            // We are UNDERWATER hitting the surface from below
+                            t_far = t_surf;
+                        } else if (t_surf <= t_near) {
+                            // ** FIXED **
+                            // The water surface is behind us or below us (t_surf negative or small).
+                            // We are in the "air part" of the voxel looking up/away.
+                            // Treat this node as empty air.
+                            continue;
+                        }
                     }
                 }
             }
