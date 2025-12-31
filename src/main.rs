@@ -225,7 +225,7 @@ impl Renderer {
 
         let mut limits = wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits());
         // Max out SSBO limits for large octrees
-        limits.max_buffer_size = 2147483649;
+        limits.max_buffer_size = 2147483648 * 2;
         limits.max_storage_buffer_binding_size = 2147483644;
 
         let (device, queue) = adapter

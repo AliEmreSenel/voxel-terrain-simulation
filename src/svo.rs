@@ -551,7 +551,7 @@ impl Hash for NodeKey {
     }
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct EventScheduler {
     /// Maps [Tick -> Set of Addresses to Update]
     timeline: BTreeMap<u64, HashSet<usize>>, 
@@ -626,6 +626,7 @@ impl EventScheduler {
     }
 }
 
+#[derive(Clone)]
 pub struct SimulationWorkspace {
     // scheduler
     pub scheduler: EventScheduler,
