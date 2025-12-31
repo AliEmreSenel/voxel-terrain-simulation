@@ -5,9 +5,9 @@ use crate::world_gen::perlin::PerlinWorld;
 use glam::IVec3;
 use log::debug;
 use rayon::join;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::BTreeMap;
 use std::hash::{Hash, Hasher};
 use std::time::Instant;
 
@@ -441,10 +441,10 @@ impl Hash for NodeKey {
 #[derive(Default, Clone)]
 pub struct EventScheduler {
     /// Maps [Tick -> Set of Addresses to Update]
-    timeline: BTreeMap<u64, HashSet<usize>>,
+    timeline: BTreeMap<u64, FxHashSet<usize>>,
 
     /// Maps [Address -> Tick]. Used to verify if a block is already scheduled
-    pending_lookup: HashMap<usize, u64>,
+    pending_lookup: FxHashMap<usize, u64>,
 
     pub current_tick: u64,
 }
@@ -491,7 +491,7 @@ impl EventScheduler {
     }
 
     /// Advances time and returns the set of unique indices to process this tick.
-    pub fn pop_batch(&mut self) -> Option<HashSet<usize>> {
+    pub fn pop_batch(&mut self) -> Option<FxHashSet<usize>> {
         // 1. Get the smallest tick number currently in the timeline
         // Since BTreeMap is sorted, the first key is the earliest scheduled event.
         let next_tick = *self.timeline.keys().next()?;
