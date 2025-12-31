@@ -77,7 +77,7 @@ fn setup_unstable_svo(size: u32, seed: u64) -> (Svo, SimulationWorkspace) {
 // =========================================================================
 
 fn bench_svo_physics_burst(c: &mut Criterion) {
-    let mut group = c.benchmark_group("ca_bench");
+    let mut group = c.benchmark_group("physics_bench");
 
     let seed = SEED;
 

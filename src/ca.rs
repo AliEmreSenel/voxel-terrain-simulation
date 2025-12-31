@@ -350,7 +350,7 @@ impl Svo {
     }
 
     #[inline]
-    fn walk_leaves(
+    pub fn walk_leaves(
         &self,
         node_idx: u32,
         x0: u32,
