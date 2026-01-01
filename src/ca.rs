@@ -188,11 +188,11 @@ impl Svo {
 
                 if is_safe_inner {
                     let mut n_ptr = 0;
-                    for dy in -1..=1 {
+                    for dy in -1..2 {
                         let y_off = idx as isize + (dy * stride_y as isize);
-                        for dz in -1..=1 {
+                        for dz in -1..2 {
                             let z_off = y_off + (dz * stride_z as isize);
-                            for dx in -1..=1 {
+                            for dx in -1..2 {
                                 if dx == 0 && dy == 0 && dz == 0 {
                                     continue;
                                 }
@@ -204,11 +204,11 @@ impl Svo {
                 } else {
                     // Fallback for boundaries
                     let mut n_ptr = 0;
-                    for dy in -1..=1 {
+                    for dy in -1..2 {
                         let ny = y + dy as i32;
-                        for dz in -1..=1 {
+                        for dz in -1..2 {
                             let nz = z + dz as i32;
-                            for dx in -1..=1 {
+                            for dx in -1..2 {
                                 if dx == 0 && dy == 0 && dz == 0 {
                                     continue;
                                 }
@@ -248,10 +248,21 @@ impl Svo {
         }
 
         // --- 3. Physics Transport ---
-        // Expand bounds slightly to ensure we catch everything, clamped to grid
+        // OPTIMIZATION: Convert Inclusive Ranges to Exclusive by adding 1.
+        // This removes the "RangeInclusive" iterator overhead.
         let b_min = (min_b - IVec3::ONE).max(IVec3::ZERO);
         let b_max = (max_b + IVec3::ONE).min(IVec3::splat(n as i32 - 1));
+
+        // Exclusive upper bounds for iteration
+        let start_x = b_min.x;
+        let end_x = b_max.x + 1;
+        let start_y = b_min.y;
+        let end_y = b_max.y + 1;
+        let start_z = b_min.z;
+        let end_z = b_max.z + 1;
+
         const WATER_FLOW_SPEED: usize = 10;
+        let below_idx_offset = -(stride_y as isize);
 
         let SimulationWorkspace {
             ref mut next,
@@ -262,63 +273,35 @@ impl Svo {
         for sub_step in 0..WATER_FLOW_SPEED {
             let forward = sub_step % 2 == 0;
 
-            // Calculate iteration ranges once per sub-step
-            let y_range = b_min.y..=b_max.y;
-            let z_range = b_min.z..=b_max.z;
-            let x_range = b_min.x..=b_max.x;
+            // OPTIMIZATION: Hoisted the 'forward' check outside the loops.
+            // This prevents the CPU from mispredicting the branch 1000s of times per frame.
+            if forward {
+                for y in start_y..end_y {
+                    let y_idx = (y as usize) * stride_y;
+                    for z in start_z..end_z {
+                        let z_idx = (z as usize) * stride_z;
+                        let row_start = z_idx + y_idx;
 
-            // Loop Y
-            for yi in y_range {
-                // If backward, invert the coordinate: y = max - (yi - min)
-                let y = if forward {
-                    yi
-                } else {
-                    b_max.y - (yi - b_min.y)
-                };
+                        // X is innermost for cache locality
+                        for x in start_x..end_x {
+                            let idx = row_start + (x as usize);
+                            let p = next[idx];
 
-                let y_idx = (y as usize) * stride_y;
-                let below_idx_offset = -(stride_y as isize);
-
-                // Loop Z
-                for zi in z_range.clone() {
-                    let z = if forward {
-                        zi
-                    } else {
-                        b_max.z - (zi - b_min.z)
-                    };
-
-                    let z_idx = (z as usize) * stride_z;
-                    let row_start = z_idx + y_idx;
-
-                    // Loop X
-                    for xi in x_range.clone() {
-                        let x = if forward {
-                            xi
-                        } else {
-                            b_max.x - (xi - b_min.x)
-                        };
-
-                        let idx = row_start + (x as usize);
-                        let p = next[idx];
-
-                        if ca16::is_air(p) {
-                            continue;
-                        }
-
-                        let ty = ca16::ty_raw(p);
-                        let pos = IVec3::new(x, y, z);
-
-                        let mut moved = 0;
-
-                        // Physics Logic
-                        if sub_step == 0 {
-                            if ty == 4 {
-                                moved = transport_water(next, scheduler, n, idx, pos, p);
-                            } else {
-                                moved = transport_solid(next, scheduler, n, idx, pos, p);
+                            if ca16::is_air(p) {
+                                continue;
                             }
-                        } else {
-                            if ty == 4 {
+
+                            let ty = ca16::ty_raw(p);
+                            let pos = IVec3::new(x, y, z);
+                            let mut moved = 0;
+
+                            if sub_step == 0 {
+                                if ty == 4 {
+                                    moved = transport_water(next, scheduler, n, idx, pos, p);
+                                } else {
+                                    moved = transport_solid(next, scheduler, n, idx, pos, p);
+                                }
+                            } else if ty == 4 {
                                 // Grounded check optimization
                                 let is_grounded = if y > 0 {
                                     let p_below = next[(idx as isize + below_idx_offset) as usize];
@@ -331,12 +314,59 @@ impl Svo {
                                     moved = transport_water(next, scheduler, n, idx, pos, p);
                                 }
                             }
-                        }
 
-                        if moved > 0 {
-                            stats.moved_water_units += moved;
-                            dirty_min = dirty_min.min(pos - IVec3::ONE);
-                            dirty_max = dirty_max.max(pos + IVec3::ONE);
+                            if moved > 0 {
+                                stats.moved_water_units += moved;
+                                dirty_min = dirty_min.min(pos - IVec3::ONE);
+                                dirty_max = dirty_max.max(pos + IVec3::ONE);
+                            }
+                        }
+                    }
+                }
+            } else {
+                // BACKWARD PASS: Using .rev() on standard Range is zero-cost
+                for y in (start_y..end_y).rev() {
+                    let y_idx = (y as usize) * stride_y;
+                    for z in (start_z..end_z).rev() {
+                        let z_idx = (z as usize) * stride_z;
+                        let row_start = z_idx + y_idx;
+
+                        for x in (start_x..end_x).rev() {
+                            let idx = row_start + (x as usize);
+                            let p = next[idx];
+
+                            if ca16::is_air(p) {
+                                continue;
+                            }
+
+                            let ty = ca16::ty_raw(p);
+                            let pos = IVec3::new(x, y, z);
+                            let mut moved = 0;
+
+                            if sub_step == 0 {
+                                if ty == 4 {
+                                    moved = transport_water(next, scheduler, n, idx, pos, p);
+                                } else {
+                                    moved = transport_solid(next, scheduler, n, idx, pos, p);
+                                }
+                            } else if ty == 4 {
+                                let is_grounded = if y > 0 {
+                                    let p_below = next[(idx as isize + below_idx_offset) as usize];
+                                    !ca16::is_air(p_below) && ca16::ty_raw(p_below) != 4
+                                } else {
+                                    true
+                                };
+
+                                if is_grounded {
+                                    moved = transport_water(next, scheduler, n, idx, pos, p);
+                                }
+                            }
+
+                            if moved > 0 {
+                                stats.moved_water_units += moved;
+                                dirty_min = dirty_min.min(pos - IVec3::ONE);
+                                dirty_max = dirty_max.max(pos + IVec3::ONE);
+                            }
                         }
                     }
                 }
@@ -413,11 +443,11 @@ fn wake_neighborhood(scheduler: &mut EventScheduler, n: u32, x: i32, y: i32, z: 
     if x > 0 && x < ni - 1 && y > 0 && y < ni - 1 && z > 0 && z < ni - 1 {
         // Safe inner volume path
         let base = (x as usize) + (y as usize * stride_y) + (z as usize * stride_z);
-        for dy in -1..=1 {
+        for dy in -1..2 {
             let y_off = dy * stride_y as isize;
-            for dz in -1..=1 {
+            for dz in -1..2 {
                 let z_off = dz * stride_z as isize;
-                for dx in -1..=1 {
+                for dx in -1..2 {
                     let off = dx + y_off + z_off;
                     scheduler.wake_neighbor((base as isize + off) as usize);
                 }
@@ -425,17 +455,17 @@ fn wake_neighborhood(scheduler: &mut EventScheduler, n: u32, x: i32, y: i32, z: 
         }
     } else {
         // Boundary path
-        for dy in -1..=1 {
+        for dy in -1..2 {
             let ny = y + dy;
             if ny < 0 || ny >= ni {
                 continue;
             }
-            for dz in -1..=1 {
+            for dz in -1..2 {
                 let nz = z + dz;
                 if nz < 0 || nz >= ni {
                     continue;
                 }
-                for dx in -1..=1 {
+                for dx in -1..2 {
                     let nx = x + dx;
                     if nx < 0 || nx >= ni {
                         continue;
