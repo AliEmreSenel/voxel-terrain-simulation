@@ -10,9 +10,12 @@ use wgpu::{util::DeviceExt, Backends, InstanceDescriptor, InstanceFlags, StoreOp
 use winit::window::Window;
 
 use crate::gpu::{
-    buffers::{CameraUbo, GpuSvo, PostUbo, ResizeableBuffer, ScreenUbo, WorldUbo, RAY_TEX_FORMAT},
+    buffers::{
+        CameraUbo, GpuSvo, LightingUbo, PostUbo, ResizeableBuffer, ScreenUbo, WorldUbo,
+        RAY_TEX_FORMAT,
+    },
     utils::{
-        create_compute_bg, create_present_bg, create_ray_tex, get_sun, make_compute_pipeline,
+        create_compute_bg, create_present_bg, create_ray_tex, make_compute_pipeline,
         make_present_pipeline, upload_cam,
     },
 };
@@ -157,7 +160,7 @@ impl Renderer {
         let sun_el = 0.35f32;
         let buf_light = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("light"),
-            contents: bytemuck::cast_slice(&[get_sun(sun_az, sun_el)]),
+            contents: bytemuck::cast_slice(&[LightingUbo::new(sun_az, sun_el)]),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
 
@@ -429,7 +432,7 @@ impl Renderer {
         self.queue.write_buffer(
             &self.buf_light,
             0,
-            bytemuck::cast_slice(&[get_sun(self.sun_az, self.sun_el)]),
+            bytemuck::cast_slice(&[LightingUbo::new(self.sun_az, self.sun_el)]),
         );
     }
 

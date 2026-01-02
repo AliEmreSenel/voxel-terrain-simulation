@@ -1,6 +1,6 @@
 use glam::{Mat4, Vec3};
 
-use crate::gpu::buffers::{CameraUbo, LightingUbo, RAY_TEX_FORMAT};
+use crate::gpu::buffers::{CameraUbo, RAY_TEX_FORMAT};
 
 pub fn create_compute_bg(
     device: &wgpu::Device,
@@ -220,14 +220,4 @@ pub fn upload_cam(
             render_mode: mode,
         }]),
     );
-}
-
-pub fn get_sun(az: f32, el: f32) -> LightingUbo {
-    let (sa, ca) = az.sin_cos();
-    let (se, ce) = el.sin_cos();
-    let dir = Vec3::new(sa * ce, se, ca * ce).normalize();
-    LightingUbo {
-        sun_dir: [dir.x, dir.y, dir.z, 0.0],
-        sun_col_intensity: [1.0, 0.97, 0.90, 1.0],
-    }
 }

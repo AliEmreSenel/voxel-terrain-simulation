@@ -50,7 +50,7 @@ macro_rules! define_voxel_registry {
                     pub const ID: u16 = $id;
                     $( $( pub const $sub_name: u16 = $sub_val; )* )?
 
-                    #[inline(always)] pub fn matches(v: u16) -> bool { ty_raw(v) == $id }
+                    #[inline(always)] pub fn matches(v: u16) -> bool { ty_raw(v) == ID }
 
                     #[inline(always)] pub fn new(subtype: u16, qty: u16) -> u16 { pack(CellType::$name, subtype, qty) }
 
@@ -107,7 +107,6 @@ macro_rules! expand_subtype_val {
 macro_rules! define_automata {
     (
         registry: $registry:path,
-        // FIXED: Added `as $neigh_var` to let user name the variable, fixing hygiene issues
         neighborhood: $neigh_struct:ident as $neigh_var:ident,
         summary { $( $field_name:ident : $field_type:ty ),* $(,)? }
         rules {
@@ -145,14 +144,10 @@ macro_rules! define_automata {
         pub struct RuleResult { pub new_val: u16, pub delay: u32 }
 
         #[inline(always)]
-        pub fn check_rules(current_val: u16, $neigh_var: &$neigh_struct, rng_seed: u32) -> Option<RuleResult> {
+        pub fn check_rules(current_val: u16, $neigh_var: &$neigh_struct, _rng_seed: u32) -> Option<RuleResult> {
             let ty = mat::ty_raw(current_val);
             let st = mat::subtype(current_val);
 
-            // FIXED: Replaced `match` with sequential `if`s.
-            // Using match generated duplicate arms for the same Type ID, making
-            // subsequent rules for the same Material unreachable or creating compile errors.
-            // Sequential `if`s ensure that if a specific subtype rule fails, we continue checking.
             $(
                 if ty == mat::$src_ty::ID {
                     // Check Subtype Match
@@ -164,9 +159,7 @@ macro_rules! define_automata {
 
                         if condition_met {
                              // Check Chance
-                             // Note: Original logic was `if (seed % chance) != 0 return None`.
-                             // We invert this for positive flow control.
-                             let chance_met = true $( && ((rng_seed % $chance) == 0) )?;
+                             let chance_met = true $( && ((_rng_seed % $chance) == 0) )?;
 
                              if chance_met {
                                 let new_st = 0 $( + expand_subtype_val!($dst_ty, $dst_st) )?;
@@ -222,7 +215,6 @@ define_voxel_registry! {
 
 define_automata! {
     registry: ca16,
-    // FIXED: Explicitly aliasing Neighborhood as 'n' for use in rules
     neighborhood: Neighborhood as n,
     summary {
         dirt_s2_count: u8,
@@ -345,7 +337,6 @@ impl Svo {
         }
 
         // Collect events into the workspace's separate buffer.
-        // This ends the mutable borrow on `scheduler` immediately after.
         workspace.processing_queue.clear();
         let has_events = workspace
             .scheduler
@@ -377,7 +368,8 @@ impl Svo {
                 if ca16::is_air(p) {
                     continue;
                 }
-                if ca16::ty_raw(p) == 4 {
+
+                if ca16::Water::matches(p) {
                     continue;
                 }
 
@@ -405,7 +397,6 @@ impl Svo {
                                 let val = current_grid[(z_off + dx) as usize];
                                 neigh_summary.add(val, dy);
 
-                                // FIXED: using is_subtype helper
                                 if ca16::Dirt::is_subtype(val, ca16::Dirt::SAND) {
                                     neigh_summary.dirt_s2_count += 1;
                                 } else if ca16::Dirt::is_subtype(val, ca16::Dirt::GRAVEL) {
@@ -501,15 +492,15 @@ impl Svo {
                             let mut moved = 0;
 
                             if sub_step == 0 {
-                                if ty == 4 {
+                                if ty == ca16::Water::ID {
                                     moved = transport_water(next, scheduler, n, idx, pos, p);
                                 } else {
                                     moved = transport_solid(next, scheduler, n, idx, pos, p);
                                 }
-                            } else if ty == 4 {
+                            } else if ty == ca16::Water::ID {
                                 let is_grounded = if y > 0 {
                                     let p_below = next[(idx as isize + below_idx_offset) as usize];
-                                    !ca16::is_air(p_below) && ca16::ty_raw(p_below) != 4
+                                    !ca16::is_air(p_below) && !ca16::Water::matches(p_below)
                                 } else {
                                     true
                                 };
@@ -543,15 +534,15 @@ impl Svo {
                             let mut moved = 0;
 
                             if sub_step == 0 {
-                                if ty == 4 {
+                                if ty == ca16::Water::ID {
                                     moved = transport_water(next, scheduler, n, idx, pos, p);
                                 } else {
                                     moved = transport_solid(next, scheduler, n, idx, pos, p);
                                 }
-                            } else if ty == 4 {
+                            } else if ty == ca16::Water::ID {
                                 let is_grounded = if y > 0 {
                                     let p_below = next[(idx as isize + below_idx_offset) as usize];
-                                    !ca16::is_air(p_below) && ca16::ty_raw(p_below) != 4
+                                    !ca16::is_air(p_below) && !ca16::Water::matches(p_below)
                                 } else {
                                     true
                                 };
@@ -645,7 +636,7 @@ fn transport_solid(
         let target = grid[down_idx];
         let target_ty = ca16::ty_raw(target);
 
-        if target_ty == 0 || target_ty == 4 {
+        if target_ty == ca16::Air::ID || target_ty == ca16::Water::ID {
             grid[down_idx] = p;
             grid[idx] = target;
 
@@ -684,7 +675,7 @@ fn transport_solid(
         let target = grid[dest_idx];
         let target_ty = ca16::ty_raw(target);
 
-        if target_ty == 0 || target_ty == 4 {
+        if target_ty == ca16::Air::ID || target_ty == ca16::Water::ID {
             grid[dest_idx] = p;
             grid[idx] = target;
 
@@ -721,8 +712,8 @@ fn transport_water(
         let target_p = grid[down_idx];
         let target_ty = ca16::ty_raw(target_p);
 
-        if target_ty == 0 || target_ty == 4 {
-            let bq = if target_ty == 0 {
+        if target_ty == ca16::Air::ID || target_ty == ca16::Water::ID {
+            let bq = if target_ty == ca16::Air::ID {
                 0
             } else {
                 ca16::qty(target_p) as i32
@@ -731,7 +722,7 @@ fn transport_water(
             if cap > 0 {
                 let move_amt = q.min(cap);
                 q -= move_amt;
-                let target_st = if target_ty == 0 {
+                let target_st = if target_ty == ca16::Air::ID {
                     subtype
                 } else {
                     ca16::subtype(target_p)
@@ -776,8 +767,8 @@ fn transport_water(
             let target_p = grid[diag_idx];
             let target_ty = ca16::ty_raw(target_p);
 
-            if target_ty == 0 || target_ty == 4 {
-                let bq = if target_ty == 0 {
+            if target_ty == ca16::Air::ID || target_ty == ca16::Water::ID {
+                let bq = if target_ty == ca16::Air::ID {
                     0
                 } else {
                     ca16::qty(target_p) as i32
@@ -786,7 +777,7 @@ fn transport_water(
                 if cap > 0 {
                     let move_amt = q.min(cap);
                     q -= move_amt;
-                    let target_st = if target_ty == 0 {
+                    let target_st = if target_ty == ca16::Air::ID {
                         subtype
                     } else {
                         ca16::subtype(target_p)
@@ -850,13 +841,13 @@ fn transport_water(
             let tp = grid[tidx];
             let tty = ca16::ty_raw(tp);
 
-            if tty == 0 {
+            if tty == ca16::Air::ID {
                 n_indices[count] = tidx;
                 n_qtys[count] = 0;
                 n_is_air[count] = true;
                 count += 1;
                 participants += 1;
-            } else if tty == 4 {
+            } else if tty == ca16::Water::ID {
                 let tq = ca16::qty(tp) as i32;
                 if tq < 511 {
                     n_indices[count] = tidx;
