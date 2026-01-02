@@ -1,5 +1,5 @@
 // svo.rs
-use crate::ca::ca16::{self, CellType};
+use crate::ca::ca16;
 use crate::utils::decode_morton_32;
 use crate::world_gen::perlin::PerlinWorld;
 use glam::IVec3;
@@ -391,7 +391,7 @@ impl<'a> UpdateContext<'a> {
         let mut child_mask = 0u8;
         let mut child_indices = [0u32; 8];
         let mut ptr = 0;
-        let mut type_count = [0u8; 8];
+        let mut type_count = [0u8; ca16::MAX_TYPES];
 
         for (i, res) in results.iter().enumerate() {
             match res {
@@ -863,7 +863,7 @@ fn merge_subtrees_dag(kids: [OutPar; 8]) -> OutPar {
     let mut all_leaf_same = true;
     let mut first_leaf: Option<u16> = None;
     let mut total_empties = 0;
-    let mut type_count = [0u8; 8];
+    let mut type_count = [0u8; ca16::MAX_TYPES];
 
     // 1. Analyze Children
     for (i, k) in kids.iter().enumerate() {
@@ -1006,7 +1006,7 @@ fn build_iterative_16_dag<S: VoxelSource + 'static>(
         let mut mask: u8 = 0;
         let mut all_same = true;
         let first = chunk[0];
-        let mut type_count = [0u8; 8];
+        let mut type_count = [0u8; ca16::MAX_TYPES];
 
         for (j, &val) in chunk.iter().enumerate() {
             if val != 0 {
@@ -1057,7 +1057,7 @@ fn build_iterative_16_dag<S: VoxelSource + 'static>(
             let mut all_leaf_same = true;
             let mut first_leaf_val = None;
             let mut combined_empties = 0;
-            let mut type_count = [0u8; 8];
+            let mut type_count = [0u8; ca16::MAX_TYPES];
 
             for (j, res) in chunk.iter().enumerate() {
                 match res {
@@ -1121,30 +1121,29 @@ SECTION 6: UTILS
 ================================================================================== */
 
 #[inline(always)]
-fn bump_type(v: u16, type_count: &mut [u8; 8]) {
-    let ty = (ca16::ty_raw(v) & 0x7) as usize;
-    type_count[ty] = type_count[ty].wrapping_add(1);
+fn bump_type(v: u16, type_count: &mut [u8; ca16::MAX_TYPES]) {
+    let ty = ca16::ty_raw(v) as usize;
+    if ty < type_count.len() {
+        type_count[ty] = type_count[ty].wrapping_add(1);
+    }
 }
 
 #[inline(always)]
-fn calculate_parent_value(type_count: &[u8; 8]) -> u16 {
-    if type_count[3] > 0 {
-        return ca16::pack(CellType::Veget, 0, ca16::QTY_MAX);
+fn calculate_parent_value(type_count: &[u8; ca16::MAX_TYPES]) -> u16 {
+    if type_count[ca16::Veget::ID as usize] > 0 {
+        return ca16::Veget::new(0, ca16::QTY_MAX);
     }
+
+    // Otherwise find dominant
     let mut best_t: u16 = 0;
     let mut best_c: u8 = 0;
-    for t in 0..8 {
+    for t in 0..ca16::MAX_TYPES {
         if type_count[t] > best_c {
             best_c = type_count[t];
             best_t = t as u16;
         }
     }
-    let parent_cty = match best_t {
-        1 => CellType::Stone,
-        2 => CellType::Dirt,
-        3 => CellType::Veget,
-        4 => CellType::Water,
-        _ => CellType::Air,
-    };
-    ca16::pack(parent_cty, 0, ca16::QTY_MAX)
+
+    // Construct default for that type
+    ca16::pack_raw(best_t, 0, ca16::QTY_MAX)
 }

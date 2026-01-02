@@ -130,26 +130,10 @@ fn apply_post(col_in: vec3<f32>, dist: f32, uv: vec2<f32>, use_fog: bool) -> vec
 }
 
 fn get_cell_albedo(cell: u32) -> vec3<f32> {
-  let ty  = ca_type(cell);
-  let st  = ca_subtype(cell);
+  // Use the calculated index to fetch the exact color from the GPU Palette buffer.
+  // The palette now contains 256 entries (16 types * 16 subtypes).
   let idx = pal_index_from_cell(cell);
-  var col = Palette[idx].xyz;
-
-  // --- DIRT SPECIAL HANDLING (Type 2) ---
-  if (ty == 2u) {
-      if (st == 1u) { col = vec3<f32>(0.25, 0.18, 0.13); } // Mud
-      else if (st == 2u) { col = vec3<f32>(0.82, 0.78, 0.55); } // Sand
-      else if (st == 3u) { col = vec3<f32>(0.45, 0.45, 0.48); } // Gravel
-  }
-  // --- VEGETATION SPECIAL HANDLING (Type 3) ---
-  else if (ty == 3u) {
-      if (st == 0u) { col = vec3<f32>(0.55, 0.45, 0.25); } // Decaying
-      else if (st == 2u) { col = vec3<f32>(0.0, 0.6, 0.55); } // Sea Grass
-      else if (st == 3u) { col = col * 0.6; } // Shrub
-      else if (st == 4u) { col = vec3<f32>(0.36, 0.25, 0.15); } // Log
-      else if (st == 5u) { col = vec3<f32>(0.2, 0.75, 0.15); } // Leaf
-  }
-  return col;
+  return Palette[idx].xyz;
 }
 
 // ==========================================================
@@ -330,7 +314,7 @@ fn trace_reflection(ro: vec3<f32>, rd: vec3<f32>) -> vec3<f32> {
             let pal_idx = pal_index_from_cell(cell);
 
             // --- REVISED: Robust Partial Block Reflection ---
-            let is_water = (pal_idx == 4u);
+            let is_water = (pal_idx == WATER_CELL_TYPE);
             if (is_water) {
                  let qty     = ca_qty(cell);
                  let qty_max = f32(QTY_MASK);
@@ -428,7 +412,6 @@ fn trace_and_shade(initial_ray: Ray, initial_seg: vec2<f32>, sky_color: vec3<f32
 
     let sun_dir = normalize(ULight.sun_dir.xyz);
     let water_scatter = get_water_scatter(ray.rd, sun_dir, ULight.sun_col_intensity.xyz);
-    let WATER_PAL_IDX = 4u;
 
     loop {
         if (sp <= 0) { break; }
@@ -450,7 +433,8 @@ fn trace_and_shade(initial_ray: Ray, initial_seg: vec2<f32>, sky_color: vec3<f32
 
             let cell_id  = data & 0xFFFFu;
             let pal_idx  = pal_index_from_cell(cell_id);
-            let is_water = (pal_idx == WATER_PAL_IDX);
+            // Check based on Type (Bits 12-15). Type 4 is Water.
+            let is_water = (ca_type(cell_id) == WATER_CELL_TYPE);
 
             var force_water_normal_up = false;
             var water_height = e.bmin.y + e.size;
@@ -480,10 +464,6 @@ fn trace_and_shade(initial_ray: Ray, initial_seg: vec2<f32>, sky_color: vec3<f32
                             // We are UNDERWATER hitting the surface from below
                             t_far = t_surf;
                         } else if (t_surf <= t_near) {
-                            // ** FIXED **
-                            // The water surface is behind us or below us (t_surf negative or small).
-                            // We are in the "air part" of the voxel looking up/away.
-                            // Treat this node as empty air.
                             continue;
                         }
                     }
@@ -662,7 +642,8 @@ fn trace_shadow(ro: vec3<f32>, rd: vec3<f32>, max_dist: f32) -> f32 {
         let cell    = n.data & 0xFFFFu;
         let pal_idx = pal_index_from_cell(cell);
 
-        let is_water = (pal_idx == 4u);
+        // Check Water Type (ID 4)
+        let is_water = (ca_type(cell) == WATER_CELL_TYPE);
         if (is_water) {
              let qty     = ca_qty(cell);
              let qty_max = f32(QTY_MASK);

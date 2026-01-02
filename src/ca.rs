@@ -4,64 +4,257 @@ use crate::svo::SimulationWorkspace;
 use crate::svo::Svo;
 use glam::IVec3;
 
-/* ==================== CA payload (u16) ==================== */
+/* ==================== 1. MACROS ==================== */
 
-pub mod ca16 {
-    pub const TYPE_BITS: u16 = 3;
-    pub const SUBTYPE_BITS: u16 = 4;
-    pub const QTY_BITS: u16 = 16 - TYPE_BITS - SUBTYPE_BITS; // 9
-    pub const QTY_MAX: u16 = (1u16 << QTY_BITS) - 1; // 511
-    pub const QTY_MASK: u16 = (1u16 << QTY_BITS) - 1;
+#[macro_export]
+macro_rules! define_voxel_registry {
+    (
+        settings { type_bits: $type_bits:expr, subtype_bits: $subtype_bits:expr },
+        materials {
+            $(
+                $name:ident = $id:expr => {
+                    color: $base_color:expr
+                    $(, subtypes {
+                        $( $sub_name:ident = $sub_val:expr $( => color: $sub_color:expr )? ),* $(,)?
+                    } )?
+                }
+            ),* $(,)?
+        }
+    ) => {
+        pub mod ca16 {
+            pub const TYPE_BITS: u16 = $type_bits;
+            pub const SUBTYPE_BITS: u16 = $subtype_bits;
+            pub const QTY_BITS: u16 = 16 - TYPE_BITS - SUBTYPE_BITS;
+            pub const TOTAL_VARIANTS: usize = 1 << (TYPE_BITS + SUBTYPE_BITS);
+            pub const MAX_TYPES: usize = 1 << TYPE_BITS;
+            pub const QTY_MAX: u16 = (1u16 << QTY_BITS) - 1;
+            pub const QTY_MASK: u16 = (1u16 << QTY_BITS) - 1;
+            const SUBTYPE_MASK: u16 = (1u16 << SUBTYPE_BITS) - 1;
+            const TYPE_MASK: u16 = (1u16 << TYPE_BITS) - 1;
+            const SUBTYPE_SHIFT: u16 = QTY_BITS;
+            const TYPE_SHIFT: u16 = QTY_BITS + SUBTYPE_BITS;
 
-    const SUBTYPE_MASK: u16 = (1u16 << SUBTYPE_BITS) - 1;
-    const TYPE_MASK: u16 = (1u16 << TYPE_BITS) - 1;
-    const SUBTYPE_SHIFT: u16 = QTY_BITS;
-    const TYPE_SHIFT: u16 = QTY_BITS + SUBTYPE_BITS;
+            #[repr(u16)] #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+            pub enum CellType { $( $name = $id, )* }
 
-    #[repr(u16)]
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub enum CellType {
-        Air = 0,
-        Stone = 1,
-        Dirt = 2,
-        Veget = 3,
-        Water = 4,
-    }
+            #[inline(always)] pub fn pack(ty: CellType, subtype: u16, qty: u16) -> u16 { ((ty as u16) << TYPE_SHIFT) | ((subtype & SUBTYPE_MASK) << SUBTYPE_SHIFT) | (qty & QTY_MASK) }
+            #[inline(always)] pub fn pack_raw(ty: u16, subtype: u16, qty: u16) -> u16 { ((ty & TYPE_MASK) << TYPE_SHIFT) | ((subtype & SUBTYPE_MASK) << SUBTYPE_SHIFT) | (qty & QTY_MASK) }
+            #[inline(always)] pub fn ty_raw(v: u16) -> u16 { v >> TYPE_SHIFT }
+            #[inline(always)] pub fn subtype(v: u16) -> u16 { (v >> SUBTYPE_SHIFT) & SUBTYPE_MASK }
+            #[inline(always)] pub fn qty(v: u16) -> u16 { v & QTY_MASK }
+            #[inline(always)] pub fn is_air(v: u16) -> bool { (v >> TYPE_SHIFT) == 0 }
 
-    #[inline(always)]
-    pub fn pack(ty: CellType, subtype: u16, qty: u16) -> u16 {
-        ((ty as u16) << TYPE_SHIFT) | ((subtype & SUBTYPE_MASK) << SUBTYPE_SHIFT) | (qty & QTY_MASK)
-    }
+            $(
+                #[allow(non_snake_case)] pub mod $name {
+                    use super::*;
+                    pub const ID: u16 = $id;
+                    $( $( pub const $sub_name: u16 = $sub_val; )* )?
 
-    #[inline(always)]
-    pub fn ty_raw(v: u16) -> u16 {
-        v >> TYPE_SHIFT
-    }
+                    #[inline(always)] pub fn matches(v: u16) -> bool { ty_raw(v) == $id }
 
-    #[inline(always)]
-    pub fn subtype(v: u16) -> u16 {
-        (v >> SUBTYPE_SHIFT) & SUBTYPE_MASK
-    }
+                    #[inline(always)] pub fn new(subtype: u16, qty: u16) -> u16 { pack(CellType::$name, subtype, qty) }
 
-    #[inline(always)]
-    pub fn qty(v: u16) -> u16 {
-        v & QTY_MASK
-    }
+                    #[inline(always)] pub fn is_subtype(v: u16, s: u16) -> bool {
+                        ty_raw(v) == ID && subtype(v) == s
+                    }
+                }
+            )*
 
-    #[inline(always)]
-    pub fn is_air(v: u16) -> bool {
-        (v >> TYPE_SHIFT) == 0
-    }
+            const fn build_palette() -> [[f32; 4]; TOTAL_VARIANTS] {
+                let mut p = [[1.0, 0.0, 1.0, 1.0]; TOTAL_VARIANTS];
+                p[0] = [0.0, 0.0, 0.0, 0.0];
+                $( {
+                    let base_idx = ($id as usize) << SUBTYPE_BITS as usize;
+                    let max_sub = (1 << SUBTYPE_BITS) as usize;
+                    let mut i = 0;
+                    while i < max_sub { p[base_idx + i] = $base_color; i += 1; }
+                    $( $(
+                        $(
+                        let sub_idx = base_idx + ($sub_val as usize);
+                        p[sub_idx] = $sub_color; )?
+                    )* )?
+                } )*
+                p
+            }
+            pub const PALETTE: [[f32; 4]; TOTAL_VARIANTS] = build_palette();
+        }
+    };
+}
 
-    #[inline(always)]
-    pub fn pack_raw(ty: u16, subtype: u16, qty: u16) -> u16 {
-        ((ty & TYPE_MASK) << TYPE_SHIFT)
-            | ((subtype & SUBTYPE_MASK) << SUBTYPE_SHIFT)
-            | (qty & QTY_MASK)
+#[macro_export]
+macro_rules! check_subtype_match {
+    ($val:expr, $ty:ident, _) => {
+        true
+    };
+    ($val:expr, $ty:ident, $lit:literal) => {
+        $val == $lit
+    };
+    ($val:expr, $ty:ident, $id:ident) => {
+        $val == mat::$ty::$id
+    };
+}
+#[macro_export]
+macro_rules! expand_subtype_val {
+    ($ty:ident, $lit:literal) => {
+        $lit
+    };
+    ($ty:ident, $id:ident) => {
+        mat::$ty::$id
+    };
+}
+
+#[macro_export]
+macro_rules! define_automata {
+    (
+        registry: $registry:path,
+        // FIXED: Added `as $neigh_var` to let user name the variable, fixing hygiene issues
+        neighborhood: $neigh_struct:ident as $neigh_var:ident,
+        summary { $( $field_name:ident : $field_type:ty ),* $(,)? }
+        rules {
+            $(
+                $src_ty:ident $( ( $src_st:tt ) )? => $dst_ty:ident $( ( $dst_st:tt ) )?
+                $( after $delay:literal )?
+                $( chance 1 / $chance:literal )?
+                $( if $cond:expr )?;
+            )*
+        }
+    ) => {
+        use $registry as mat;
+
+        #[derive(Default, Clone, Copy)]
+        pub struct $neigh_struct {
+            pub counts: [u8; mat::MAX_TYPES],
+            pub above: [u8; mat::MAX_TYPES],
+            pub same: [u8; mat::MAX_TYPES],
+            $( pub $field_name : $field_type, )*
+        }
+
+        impl $neigh_struct {
+            #[inline(always)]
+            pub fn add(&mut self, v: u16, dy: isize) {
+                let ty = mat::ty_raw(v) as usize;
+                if ty < mat::MAX_TYPES {
+                    self.counts[ty] += 1;
+                    if dy == 1 { self.above[ty] += 1; }
+                    else if dy == 0 { self.same[ty] += 1; }
+                }
+            }
+        }
+
+        #[derive(Clone, Copy, Debug)]
+        pub struct RuleResult { pub new_val: u16, pub delay: u32 }
+
+        #[inline(always)]
+        pub fn check_rules(current_val: u16, $neigh_var: &$neigh_struct, rng_seed: u32) -> Option<RuleResult> {
+            let ty = mat::ty_raw(current_val);
+            let st = mat::subtype(current_val);
+
+            // FIXED: Replaced `match` with sequential `if`s.
+            // Using match generated duplicate arms for the same Type ID, making
+            // subsequent rules for the same Material unreachable or creating compile errors.
+            // Sequential `if`s ensure that if a specific subtype rule fails, we continue checking.
+            $(
+                if ty == mat::$src_ty::ID {
+                    // Check Subtype Match
+                    let subtype_match = true $( && check_subtype_match!(st, $src_ty, $src_st) )?;
+
+                    if subtype_match {
+                        // Check User Condition
+                        let condition_met = true $( && ($cond) )?;
+
+                        if condition_met {
+                             // Check Chance
+                             // Note: Original logic was `if (seed % chance) != 0 return None`.
+                             // We invert this for positive flow control.
+                             let chance_met = true $( && ((rng_seed % $chance) == 0) )?;
+
+                             if chance_met {
+                                let new_st = 0 $( + expand_subtype_val!($dst_ty, $dst_st) )?;
+                                let delay_val = 0 $( + $delay )?;
+
+                                return Some(RuleResult {
+                                    new_val: mat::$dst_ty::new(new_st as u16, 0),
+                                    delay: delay_val,
+                                });
+                             }
+                        }
+                    }
+                }
+            )*
+
+            None
+        }
+    };
+}
+
+/* ==================== 2. REGISTRY DEFINITION ==================== */
+
+define_voxel_registry! {
+    settings { type_bits: 3, subtype_bits: 4 },
+    materials {
+        Air   = 0 => { color: [0.0, 0.0, 0.0, 0.0] },
+        Stone = 1 => { color: [0.5, 0.5, 0.5, 1.0] },
+        Dirt  = 2 => {
+            color: [0.45, 0.30, 0.15, 1.0],
+            subtypes {
+                DRY = 0,
+                MUD  = 1 => color: [0.25, 0.18, 0.13, 1.0],
+                SAND  = 2 => color: [0.82, 0.78, 0.55, 1.0],
+                GRAVEL  = 3 => color: [0.45, 0.45, 0.48, 1.0]
+            }
+        },
+        Veget = 3 => {
+            color: [0.1, 0.8, 0.1, 1.0],
+            subtypes {
+                DECAY     = 0 => color: [0.55, 0.45, 0.25, 1.0],
+                GROW1     = 1,
+                SEA_GRASS = 2 => color: [0.00, 0.60, 0.55, 1.0],
+                SHRUB     = 3 => color: [0.06, 0.48, 0.06, 1.0],
+                LOG       = 4 => color: [0.36, 0.25, 0.15, 1.0],
+                LEAF      = 5 => color: [0.20, 0.75, 0.15, 1.0]
+            }
+        },
+        Water = 4 => { color: [0.1, 0.4, 0.8, 0.5] }
     }
 }
 
-/* ==================== Step stats ==================== */
+/* ==================== 3. AUTOMATA RULES ==================== */
+
+define_automata! {
+    registry: ca16,
+    // FIXED: Explicitly aliasing Neighborhood as 'n' for use in rules
+    neighborhood: Neighborhood as n,
+    summary {
+        dirt_s2_count: u8,
+        dirt_s3_count: u8
+    }
+    rules {
+        Dirt(DRY) => Veget(DECAY) after 30 if n.above[mat::Air::ID as usize] > 0;
+        Veget(GROW1) => Dirt(SAND) after 2 if n.same[mat::Water::ID as usize] > 0;
+        Veget(DECAY) => Veget(GROW1) after 5 if n.above[mat::Air::ID as usize] > 0;
+        Veget(DECAY) => Veget(SEA_GRASS) after 5 if n.above[mat::Water::ID as usize] > 0;
+        Veget(GROW1) => Veget(SHRUB) after 20 if n.counts[mat::Veget::ID as usize] < 4;
+        Veget(GROW1) => Veget(GROW1) after 40;
+        Veget(SEA_GRASS) => Veget(SEA_GRASS) after 40 if n.above[mat::Water::ID as usize] > 0;
+        Veget(SHRUB) => Veget(SHRUB) after 40;
+        Veget(LOG) => Veget(LOG) after 40;
+        Veget(LEAF) => Veget(LEAF) after 40;
+        Veget(_) => Veget(DECAY) after 50;
+        Veget(DECAY) => Dirt(DRY) after 10;
+        Stone(_) => Dirt(DRY) after 40 if n.above[mat::Air::ID as usize] > 0 && n.counts[mat::Water::ID as usize] > 0;
+        Dirt(MUD) => Stone(0) after 30 if n.above[mat::Stone::ID as usize] > 0 || n.above[mat::Dirt::ID as usize] > 0;
+        Dirt(SAND) => Dirt(GRAVEL) after 10 if n.dirt_s3_count > 2;
+        Dirt(GRAVEL) => Dirt(SAND) after 10 if n.dirt_s2_count > 4;
+        Dirt(SAND) => Dirt(GRAVEL) after 45 if n.above[mat::Water::ID as usize] > 0;
+        Dirt(DRY) => Dirt(MUD) after 5 if n.above[mat::Water::ID as usize] > 0;
+        Dirt(MUD) => Dirt(SAND) after 20 if n.counts[mat::Water::ID as usize] > 4;
+        Dirt(DRY) => Dirt(SAND) after 5 if n.same[mat::Water::ID as usize] > 0;
+        Dirt(MUD) => Dirt(DRY) after 10 if n.above[mat::Air::ID as usize] > 0;
+        Dirt(GRAVEL) => Dirt(SAND) after 10 if n.above[mat::Air::ID as usize] > 0;
+    }
+}
+
+/* ==================== 4. SIMULATION LOGIC ==================== */
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct StepStats {
@@ -71,7 +264,14 @@ pub struct StepStats {
     pub total_non_air: u32,
 }
 
-/* ==================== Simulation Implementation ==================== */
+#[inline(always)]
+fn splitmix32(mut x: u32) -> u32 {
+    x = x.wrapping_add(0x9E3779B9);
+    let mut z = x;
+    z = (z ^ (z >> 16)).wrapping_mul(0x85EBCA6B);
+    z = (z ^ (z >> 13)).wrapping_mul(0xC2B2AE35);
+    z ^ (z >> 16)
+}
 
 impl Svo {
     pub fn step_terrain_with_stats(&self, workspace: &mut SimulationWorkspace) -> (Svo, StepStats) {
@@ -191,7 +391,7 @@ impl Svo {
                     x > 0 && x < ni - 1 && y > 0 && y < ni - 1 && z > 0 && z < ni - 1;
 
                 // --- Summary ---
-                let mut neigh_summary = NeighborhoodSummary::default();
+                let mut neigh_summary = Neighborhood::default();
 
                 if is_safe_inner {
                     for dy in -1..2 {
@@ -204,6 +404,13 @@ impl Svo {
                                 }
                                 let val = current_grid[(z_off + dx) as usize];
                                 neigh_summary.add(val, dy);
+
+                                // FIXED: using is_subtype helper
+                                if ca16::Dirt::is_subtype(val, ca16::Dirt::SAND) {
+                                    neigh_summary.dirt_s2_count += 1;
+                                } else if ca16::Dirt::is_subtype(val, ca16::Dirt::GRAVEL) {
+                                    neigh_summary.dirt_s3_count += 1;
+                                }
                             }
                         }
                     }
@@ -223,6 +430,12 @@ impl Svo {
                                         + (nz as usize * stride_z);
                                     let val = current_grid[n_idx];
                                     neigh_summary.add(val, dy as isize);
+
+                                    if ca16::Dirt::is_subtype(val, ca16::Dirt::SAND) {
+                                        neigh_summary.dirt_s2_count += 1;
+                                    } else if ca16::Dirt::is_subtype(val, ca16::Dirt::GRAVEL) {
+                                        neigh_summary.dirt_s3_count += 1;
+                                    }
                                 } else {
                                     neigh_summary.add(0, dy as isize);
                                 }
@@ -231,8 +444,7 @@ impl Svo {
                     }
                 }
 
-                // --- Rule Check ---
-                if let Some(res) = check_rules_optimized(p, &neigh_summary) {
+                if let Some(res) = check_rules(p, &neigh_summary, splitmix32(idx as u32)) {
                     if res.new_val != p {
                         next[idx] = res.new_val;
                         stats.changed_cells += 1;
@@ -368,17 +580,6 @@ impl Svo {
         let out_svo = self.update_from_dense_grid(n, &workspace.next, dirty_min, dirty_max);
         (out_svo, stats)
     }
-}
-
-/* ==================== Inlined Logic (Devirtualized) ==================== */
-
-#[inline(always)]
-fn splitmix32(mut x: u32) -> u32 {
-    x = x.wrapping_add(0x9E3779B9);
-    let mut z = x;
-    z = (z ^ (z >> 16)).wrapping_mul(0x85EBCA6B);
-    z = (z ^ (z >> 13)).wrapping_mul(0xC2B2AE35);
-    z ^ (z >> 16)
 }
 
 /* ==================== Transport Logic ==================== */
@@ -723,113 +924,4 @@ fn transport_water(
     }
 
     (initial_q - q) as u32
-}
-
-/// Precomputed summary of the 26 neighbors to avoid repetitive scans in rules.
-#[derive(Default, Clone, Copy)]
-pub struct NeighborhoodSummary {
-    pub counts_by_type: [u8; 8], // How many of each type (Air=0, Stone=1...)
-    pub above_counts: [u8; 8],   // How many of each type in the layer above (dy=+1)
-    pub same_counts: [u8; 8],    // How many of each type in the same layer (dy=0)
-    // Specific state tracking for Dirt/Veget could be added here if needed,
-    // but usually type is enough for fast paths.
-    // For DIRT(3) logic, we need specifics:
-    pub dirt_state_2: u8,
-    pub dirt_state_3: u8,
-}
-
-impl NeighborhoodSummary {
-    #[inline(always)]
-    pub fn add(&mut self, v: u16, dy: isize) {
-        let ty = ca16::ty_raw(v) as usize;
-        let st = ca16::subtype(v);
-
-        self.counts_by_type[ty] += 1;
-
-        if dy == 1 {
-            self.above_counts[ty] += 1;
-        } else if dy == 0 {
-            self.same_counts[ty] += 1;
-        }
-
-        if ty == 2 {
-            // DIRT
-            if st == 2 {
-                self.dirt_state_2 += 1;
-            } else if st == 3 {
-                self.dirt_state_3 += 1;
-            }
-        }
-    }
-}
-
-#[macro_export]
-macro_rules! define_automata_optimized {
-    (
-        types { $($ty_name:ident = $ty_val:expr),* $(,)? }
-        rules($neigh_var:ident) {
-            $($from_ty:ident $(($from_st:pat))? -> $to_ty:ident $(($to_st:expr))? $(after $delay:literal)? $(if $cond:expr)?;)* }
-    ) => {
-        $( const $ty_name: u16 = $ty_val; )*
-
-        #[derive(Clone, Copy, Debug)]
-        pub struct RuleResult {
-            pub new_val: u16,
-            pub delay: u32,
-        }
-
-        #[inline(always)]
-        pub fn check_rules_optimized(current: u16, $neigh_var: &NeighborhoodSummary) -> Option<RuleResult> {
-            let ty = ca16::ty_raw(current);
-            let state = ca16::subtype(current);
-
-            $(
-                if ty == $from_ty {
-                    let state_match = true $( && matches!(state, $from_st) )?;
-                    if state_match {
-                        if true $( && ($cond) )? {
-                            let target_st = 0 $(+ $to_st)?;
-                            let delay = 0 $(+ $delay)?;
-                            return Some(RuleResult {
-                                new_val: ca16::pack_raw($to_ty, target_st, 0),
-                                delay,
-                            });
-                        }
-                    }
-                }
-            )*
-            None
-        }
-    };
-}
-
-define_automata_optimized! {
-    types {
-        AIR = 0, STONE = 1, DIRT = 2, VEGET = 3, WATER = 4
-    }
-    rules(n) {
-        // Optimizing access: use n.above_counts[AIR as usize] instead of scanning
-        DIRT(0) -> VEGET(0) after 30 if n.above_counts[AIR as usize] > 0;
-        VEGET(1) -> DIRT(2) after 2 if n.same_counts[WATER as usize] > 0;
-        VEGET(0) -> VEGET(1) after 5 if n.above_counts[AIR as usize] > 0;
-        VEGET(0) -> VEGET(2) after 5 if n.above_counts[WATER as usize] > 0;
-        VEGET(1) -> VEGET(3) after 20 if n.counts_by_type[VEGET as usize] < 4;
-        VEGET(1) -> VEGET(1) after 40;
-        VEGET(2) -> VEGET(2) after 40 if n.above_counts[WATER as usize] > 0;
-        VEGET(3) -> VEGET(3) after 40;
-        VEGET(4) -> VEGET(4) after 40;
-        VEGET(5) -> VEGET(5) after 40;
-        VEGET(_) -> VEGET(0) after 50;
-        VEGET(0) -> DIRT(0) after 10;
-        STONE(_) -> DIRT(0) after 40 if n.above_counts[AIR as usize] > 0 && n.counts_by_type[WATER as usize] > 0;
-        DIRT(1) -> STONE(0) after 30 if n.above_counts[STONE as usize] > 0 || n.above_counts[DIRT as usize] > 0;
-        DIRT(2) -> DIRT(3) after 10 if n.dirt_state_3 > 2;
-        DIRT(3) -> DIRT(2) after 10 if n.dirt_state_2 > 4;
-        DIRT(2) -> DIRT(3) after 45 if n.above_counts[WATER as usize] > 0;
-        DIRT(0) -> DIRT(1) after 5 if n.above_counts[WATER as usize] > 0;
-        DIRT(1) -> DIRT(2) after 20 if n.counts_by_type[WATER as usize] > 4;
-        DIRT(0) -> DIRT(2) after 5 if n.same_counts[WATER as usize] > 0;
-        DIRT(1) -> DIRT(0) after 10 if n.above_counts[AIR as usize] > 0;
-        DIRT(3) -> DIRT(2) after 10 if n.above_counts[AIR as usize] > 0;
-    }
 }

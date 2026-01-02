@@ -5,13 +5,12 @@
 use std::sync::Arc;
 
 use glam::Vec3;
+use svo_gpu::ca::ca16;
 use wgpu::{util::DeviceExt, Backends, InstanceDescriptor, InstanceFlags, StoreOp};
 use winit::window::Window;
 
 use crate::gpu::{
-    buffers::{
-        CameraUbo, GpuSvo, Palette, PostUbo, ResizeableBuffer, ScreenUbo, WorldUbo, RAY_TEX_FORMAT,
-    },
+    buffers::{CameraUbo, GpuSvo, PostUbo, ResizeableBuffer, ScreenUbo, WorldUbo, RAY_TEX_FORMAT},
     utils::{
         create_compute_bg, create_present_bg, create_ray_tex, get_sun, make_compute_pipeline,
         make_present_pipeline, upload_cam,
@@ -148,26 +147,9 @@ impl Renderer {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
 
-        let palette = vec![
-            Palette {
-                color: [0.0, 0.0, 0.0, 0.0],
-            },
-            Palette {
-                color: [0.3, 0.3, 0.3, 1.0],
-            },
-            Palette {
-                color: [0.6, 0.3, 0.0, 1.0],
-            },
-            Palette {
-                color: [0.3, 1.0, 0.3, 1.0],
-            },
-            Palette {
-                color: [0.1, 0.4, 0.6, 0.1],
-            },
-        ];
         let buf_palette = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("palette"),
-            contents: bytemuck::cast_slice(&palette),
+            contents: bytemuck::cast_slice(&ca16::PALETTE),
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
         });
 

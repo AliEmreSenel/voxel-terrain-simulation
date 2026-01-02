@@ -13,6 +13,9 @@ const TYPE_MASK    : u32 = (1u << TYPE_BITS) - 1u;    // 0x0007
 const SUBTYPE_SHIFT : u32 = QTY_BITS;                  // 9
 const TYPE_SHIFT    : u32 = QTY_BITS + SUBTYPE_BITS;   // 13
 
+
+const WATER_CELL_TYPE : u32 = 4u; // Water Type 4, Subtype 0 (Base)
+
 fn ca_type(v: u32) -> u32 {
   return (v >> TYPE_SHIFT) & TYPE_MASK;
 }
@@ -23,8 +26,6 @@ fn ca_qty(v: u32) -> u32 {
   return v & QTY_MASK;
 }
 
-// Palette mapping (simple): palette index == type id
-// 0 Air, 1 Stone, 2 Dirt, 3 Veget, 4 Water
 fn pal_index_from_cell(v16: u32) -> u32 {
-  return ca_type(v16);
+    return (v16 >> SUBTYPE_SHIFT);
 }

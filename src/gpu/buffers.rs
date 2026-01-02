@@ -70,15 +70,6 @@ pub struct ScreenUbo {
 unsafe impl bytemuck::Pod for ScreenUbo {}
 unsafe impl bytemuck::Zeroable for ScreenUbo {}
 
-#[repr(C)]
-#[derive(Clone, Copy, Debug)]
-pub struct Palette {
-    pub color: [f32; 4],
-}
-
-unsafe impl bytemuck::Pod for Palette {}
-unsafe impl bytemuck::Zeroable for Palette {}
-
 /// GPU-friendly node (16 bytes). WGSL layout compatible.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
