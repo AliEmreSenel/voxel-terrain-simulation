@@ -5,18 +5,13 @@ use crate::world_gen::perlin::PerlinWorld;
 use glam::IVec3;
 use log::debug;
 use rayon::join;
-use rustc_hash::{FxHashMap, FxHashSet};
 use std::cell::RefCell;
-use std::collections::BTreeMap;
-use std::hash::{Hash, Hasher};
 use std::time::Instant;
 
 /* ==================================================================================
-SECTION 1: CORE DATA STRUCTURES (CPU & GPU)
+SECTION 1: CORE DATA STRUCTURES
 ================================================================================== */
 
-/// Compact SVDAG node (CPU). 8 bytes.
-/// - tag: 1 = Leaf(value), 2 = Internal(child_mask, first_child)
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct Node {
@@ -35,10 +30,160 @@ pub struct Svo {
     pub requested_size: u32,
 }
 
+/* ==================================================================================
+SECTION 2: FAST BUILDER (Unified Optimization)
+================================================================================== */
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct InternalEntry {
+    mask: u8,
+    children: [u32; 8],
+    node_idx: u32,
+}
+
+/// A specialized, allocation-free builder used for both Parallel Gen and Simulation.
+#[derive(Clone, Debug)]
+pub struct FastBuilder {
+    // Output buffers
+    pub nodes: Vec<Node>,
+    pub children: Vec<u32>,
+
+    // Cache 1: Direct map for Leaves (value -> node_idx).
+    leaf_cache: Vec<u32>,
+
+    // Cache 2: Linear Probe Hash Table for Internal Nodes.
+    table: Vec<Option<InternalEntry>>,
+    table_mask: usize,
+    count: usize,
+
+    // Stats
+    pub empties_cnt: u64,
+}
+
+impl FastBuilder {
+    pub fn new(capacity_hint: usize) -> Self {
+        let table_cap = (capacity_hint * 2).max(1024).next_power_of_two();
+        let leaf_cache = vec![u32::MAX; 65536];
+
+        Self {
+            nodes: Vec::with_capacity(capacity_hint),
+            children: Vec::with_capacity(capacity_hint * 4),
+            leaf_cache,
+            table: vec![None; table_cap],
+            table_mask: table_cap - 1,
+            count: 0,
+            empties_cnt: 0,
+        }
+    }
+
+    #[inline(always)]
+    pub fn get_leaf(&mut self, val: u16) -> u32 {
+        let v_idx = val as usize;
+        // Safe because leaf_cache is size 65536 (u16::MAX + 1)
+        let cached = self.leaf_cache[v_idx];
+        if cached != u32::MAX {
+            return cached;
+        }
+
+        let idx = self.nodes.len() as u32;
+        self.nodes.push(Node {
+            first_child: 0,
+            tag: 1,
+            child_mask: 0,
+            value: val,
+        });
+        self.leaf_cache[v_idx] = idx;
+        idx
+    }
+
+    #[inline(always)]
+    pub fn get_internal(&mut self, mask: u8, child_indices: &[u32], parent_val: u16) -> u32 {
+        let mut key_children = [0u32; 8];
+        key_children[..child_indices.len()].copy_from_slice(child_indices);
+
+        let hash = fold_hash(mask, &key_children);
+        let mut slot = (hash as usize) & self.table_mask;
+
+        loop {
+            match &self.table[slot] {
+                Some(entry) => {
+                    if entry.mask == mask && entry.children == key_children {
+                        return entry.node_idx;
+                    }
+                }
+                None => break,
+            }
+            slot = (slot + 1) & self.table_mask;
+        }
+
+        let idx = self.nodes.len() as u32;
+        let first_child = self.children.len() as u32;
+        self.children.extend_from_slice(child_indices);
+
+        self.nodes.push(Node {
+            first_child,
+            tag: 2,
+            child_mask: mask,
+            value: parent_val,
+        });
+
+        self.table[slot] = Some(InternalEntry {
+            mask,
+            children: key_children,
+            node_idx: idx,
+        });
+
+        self.count += 1;
+
+        if self.count * 4 > self.table.len() * 3 {
+            self.grow();
+        }
+
+        idx
+    }
+
+    #[cold]
+    fn grow(&mut self) {
+        let old_table = std::mem::take(&mut self.table);
+        let new_cap = old_table.len() * 2;
+        self.table = vec![None; new_cap];
+        self.table_mask = new_cap - 1;
+
+        for entry in old_table.into_iter().flatten() {
+            let hash = fold_hash(entry.mask, &entry.children);
+            let mut slot = (hash as usize) & self.table_mask;
+            loop {
+                if self.table[slot].is_none() {
+                    self.table[slot] = Some(entry);
+                    break;
+                }
+                slot = (slot + 1) & self.table_mask;
+            }
+        }
+    }
+}
+
+/// Optimized FxHash-like mixer for short keys.
+#[inline(always)]
+fn fold_hash(mask: u8, children: &[u32; 8]) -> u64 {
+    let mut h = mask as u64;
+    // Unrolling helps the optimizer pipeline instructions
+    h = (h.rotate_left(5) ^ children[0] as u64).wrapping_mul(0x517cc1b727220a95);
+    h = (h.rotate_left(5) ^ children[1] as u64).wrapping_mul(0x517cc1b727220a95);
+    h = (h.rotate_left(5) ^ children[2] as u64).wrapping_mul(0x517cc1b727220a95);
+    h = (h.rotate_left(5) ^ children[3] as u64).wrapping_mul(0x517cc1b727220a95);
+    h = (h.rotate_left(5) ^ children[4] as u64).wrapping_mul(0x517cc1b727220a95);
+    h = (h.rotate_left(5) ^ children[5] as u64).wrapping_mul(0x517cc1b727220a95);
+    h = (h.rotate_left(5) ^ children[6] as u64).wrapping_mul(0x517cc1b727220a95);
+    h = (h.rotate_left(5) ^ children[7] as u64).wrapping_mul(0x517cc1b727220a95);
+    h
+}
+
+/* ==================================================================================
+SECTION 3: SIMULATION IMPLEMENTATION
+================================================================================== */
+
 impl Svo {
-    /// Partially rebuilds the SVO.
-    /// - Areas OUTSIDE `dirty_min`..`dirty_max` are copied from `self` (fast).
-    /// - Areas INSIDE are rebuilt from `grid`.
     pub fn update_from_dense_grid(
         &self,
         padded_size: u32,
@@ -46,11 +191,10 @@ impl Svo {
         dirty_min: IVec3,
         dirty_max: IVec3,
     ) -> Self {
-        let mut builder = Subtree::default();
+        let mut builder = FastBuilder::new(self.nodes.len());
         let stride_y = padded_size as usize;
         let stride_z = (padded_size * padded_size) as usize;
 
-        // Context to pass down recursively
         let mut ctx = UpdateContext {
             old_svo: self,
             grid,
@@ -61,29 +205,55 @@ impl Svo {
             stride_z,
         };
 
-        // Start recursion at root
         let new_root = ctx.rebuild_rec(0, 0, 0, padded_size, self.root, None);
 
-        // Finalize Svo struct
-        let new_svo = Svo {
+        Svo {
             nodes: std::mem::take(&mut builder.nodes),
             children: std::mem::take(&mut builder.children),
             root: new_root.node_idx(),
             padded_size,
             requested_size: self.requested_size,
-        };
-        new_svo
+        }
+    }
+
+    #[inline]
+    pub fn walk_leaves(
+        &self,
+        node_idx: u32,
+        x0: u32,
+        y0: u32,
+        z0: u32,
+        size: u32,
+        f: &mut impl FnMut(u32, u32, u32, u32, u16),
+    ) {
+        let n = self.nodes[node_idx as usize];
+        if n.tag == 1 {
+            f(x0, y0, z0, size, n.value);
+            return;
+        }
+        let h = size >> 1;
+        let mut rank = 0u32;
+        // Loop unrolling for 8 octants
+        for oct in 0..8 {
+            if (n.child_mask & (1 << oct)) != 0 {
+                let child_ptr = n.first_child + rank;
+                rank += 1;
+                let child_idx = self.children[child_ptr as usize];
+                let nx0 = x0 + if (oct & 1) != 0 { h } else { 0 };
+                let ny0 = y0 + if (oct & 2) != 0 { h } else { 0 };
+                let nz0 = z0 + if (oct & 4) != 0 { h } else { 0 };
+                self.walk_leaves(child_idx, nx0, ny0, nz0, h, f);
+            }
+        }
     }
 }
-
-// --- Helper Structures ---
 
 struct UpdateContext<'a> {
     old_svo: &'a Svo,
     grid: &'a [u16],
     dirty_min: IVec3,
     dirty_max: IVec3,
-    builder: &'a mut Subtree,
+    builder: &'a mut FastBuilder,
     stride_y: usize,
     stride_z: usize,
 }
@@ -96,6 +266,7 @@ enum RecResult {
 }
 
 impl RecResult {
+    #[inline(always)]
     fn node_idx(self) -> Option<u32> {
         match self {
             RecResult::Node(idx) => Some(idx),
@@ -114,12 +285,11 @@ impl<'a> UpdateContext<'a> {
         old_node_idx: Option<u32>,
         inherited_val: Option<u16>,
     ) -> RecResult {
-        // 1. Intersection Test
-        // Check if this node's volume intersects the dirty bounding box.
         let max_x = x + size - 1;
         let max_y = y + size - 1;
         let max_z = z + size - 1;
 
+        // Bounding box check
         let intersects = !(max_x < self.dirty_min.x as u32
             || x > self.dirty_max.x as u32
             || max_y < self.dirty_min.y as u32
@@ -127,13 +297,11 @@ impl<'a> UpdateContext<'a> {
             || max_z < self.dirty_min.z as u32
             || z > self.dirty_max.z as u32);
 
-        // 2. CLEAN CASE: Reuse old SVO nodes
         if !intersects {
-            // If we have an explicit old node, we copy it deep (structure reuse).
+            // Optimization: If fully outside, clone the old tree
             if let Some(idx) = old_node_idx {
                 return self.copy_subtree(idx);
             }
-            // If we are in a "virtual leaf" (inherited value), preserve it.
             if let Some(val) = inherited_val {
                 if ca16::is_air(val) {
                     return RecResult::Empty;
@@ -143,10 +311,6 @@ impl<'a> UpdateContext<'a> {
             return RecResult::Empty;
         }
 
-        // 3. DIRTY CASE: Rebuild from Grid
-
-        // Base Case: Switch to direct grid sampling at 16^3 (matches chunk size)
-        // or keep recursing. Switching at 16 is efficient.
         if size == 16 {
             return self.build_grid_rec(x, y, z, size);
         }
@@ -154,9 +318,8 @@ impl<'a> UpdateContext<'a> {
         let h = size / 2;
         let mut child_results = [RecResult::Empty; 8];
         let mut all_empty = true;
-
-        // Prepare to look up children in the old SVO
         let mut old_node_data = None;
+
         if let Some(idx) = old_node_idx {
             old_node_data = Some(&self.old_svo.nodes[idx as usize]);
         }
@@ -166,7 +329,6 @@ impl<'a> UpdateContext<'a> {
             let cy = y + (if (i & 2) != 0 { h } else { 0 });
             let cz = z + (if (i & 4) != 0 { h } else { 0 });
 
-            // Resolve what the "old" node for this child was.
             let (child_old_idx, child_inherited) =
                 self.resolve_child_ptr(old_node_data, inherited_val, i);
 
@@ -181,7 +343,7 @@ impl<'a> UpdateContext<'a> {
             return RecResult::Empty;
         }
 
-        // Deduplication / Merging Logic
+        // Check if all children are identical leaves
         if let RecResult::Leaf(first_val) = child_results[0] {
             let mut all_same = true;
             for i in 1..8 {
@@ -198,76 +360,71 @@ impl<'a> UpdateContext<'a> {
             }
         }
 
-        // Construct Internal Node
-        let mut child_mask = 0u8;
-        let mut child_indices = Vec::with_capacity(8);
-
-        for (i, res) in child_results.iter().enumerate() {
-            match res {
-                RecResult::Empty => {}
-                RecResult::Leaf(val) => {
-                    child_mask |= 1 << i;
-                    let idx = self.builder.insert_dedup(NodeKey::Leaf(*val), None);
-                    child_indices.push(idx);
-                }
-                RecResult::Node(idx) => {
-                    child_mask |= 1 << i;
-                    child_indices.push(*idx);
-                }
-            }
-        }
-
-        let node_idx = self
-            .builder
-            .insert_dedup(NodeKey::Internal(child_mask, child_indices), None);
-        RecResult::Node(node_idx)
+        self.finalize_node(&child_results, None)
     }
 
-    /// Recursively copies a subtree from `old_svo` into `builder`.
     fn copy_subtree(&mut self, old_idx: u32) -> RecResult {
         let old_node = &self.old_svo.nodes[old_idx as usize];
 
-        // 1. Leaf Node
         if old_node.tag == 1 {
-            return RecResult::Leaf(old_node.value);
+            let idx = self.builder.get_leaf(old_node.value);
+            return RecResult::Node(idx);
         }
 
-        // 2. Internal Node
-        let mut new_child_indices = Vec::new();
-        let mut mask = old_node.child_mask;
+        let mut child_results = [RecResult::Empty; 8];
+        let mask = old_node.child_mask;
         let mut current_child_ptr = old_node.first_child;
 
         for i in 0..8 {
             if (mask & (1 << i)) != 0 {
                 let old_child_idx = self.old_svo.children[current_child_ptr as usize];
                 current_child_ptr += 1;
+                child_results[i] = self.copy_subtree(old_child_idx);
+            }
+        }
 
-                let res = self.copy_subtree(old_child_idx);
-                match res {
-                    RecResult::Node(idx) => new_child_indices.push(idx),
-                    RecResult::Leaf(val) => {
-                        let idx = self.builder.insert_dedup(NodeKey::Leaf(val), None);
-                        new_child_indices.push(idx);
-                    }
-                    RecResult::Empty => {
-                        mask &= !(1 << i);
-                    }
+        self.finalize_node(&child_results, Some(old_node.value))
+    }
+
+    #[inline(always)]
+    fn finalize_node(&mut self, results: &[RecResult; 8], explicit_val: Option<u16>) -> RecResult {
+        let mut child_mask = 0u8;
+        let mut child_indices = [0u32; 8];
+        let mut ptr = 0;
+        let mut type_count = [0u8; 8];
+
+        for (i, res) in results.iter().enumerate() {
+            match res {
+                RecResult::Empty => {}
+                RecResult::Leaf(val) => {
+                    child_mask |= 1 << i;
+                    child_indices[ptr] = self.builder.get_leaf(*val);
+                    ptr += 1;
+                    bump_type(*val, &mut type_count);
+                }
+                RecResult::Node(idx) => {
+                    child_mask |= 1 << i;
+                    child_indices[ptr] = *idx;
+                    ptr += 1;
+                    // For internal nodes, we need to inspect the node to get its "dominant" value
+                    // This is safe because `idx` comes from builder which is valid.
+                    let child_val = self.builder.nodes[*idx as usize].value;
+                    bump_type(child_val, &mut type_count);
                 }
             }
         }
 
-        if mask == 0 {
+        if child_mask == 0 {
             return RecResult::Empty;
         }
 
-        let new_idx = self.builder.insert_dedup(
-            NodeKey::Internal(mask, new_child_indices),
-            Some(old_node.value),
-        );
-        RecResult::Node(new_idx)
+        let parent_val = explicit_val.unwrap_or_else(|| calculate_parent_value(&type_count));
+        let idx = self
+            .builder
+            .get_internal(child_mask, &child_indices[..ptr], parent_val);
+        RecResult::Node(idx)
     }
 
-    /// Determines the inputs for the recursive step based on the parent state.
     fn resolve_child_ptr(
         &self,
         parent_node: Option<&Node>,
@@ -277,7 +434,6 @@ impl<'a> UpdateContext<'a> {
         if let Some(val) = parent_inherited {
             return (None, Some(val));
         }
-
         if let Some(node) = parent_node {
             if node.tag == 1 {
                 return (None, Some(node.value));
@@ -292,7 +448,6 @@ impl<'a> UpdateContext<'a> {
         (None, None)
     }
 
-    /// Builds uniformely from the dense grid.
     fn build_grid_rec(&mut self, x: u32, y: u32, z: u32, size: u32) -> RecResult {
         if size == 1 {
             let idx = (x as usize) + (y as usize * self.stride_y) + (z as usize * self.stride_z);
@@ -323,7 +478,6 @@ impl<'a> UpdateContext<'a> {
             return RecResult::Empty;
         }
 
-        // Merge logic
         if let RecResult::Leaf(v0) = results[0] {
             let mut all_same = true;
             for i in 1..8 {
@@ -339,30 +493,169 @@ impl<'a> UpdateContext<'a> {
                 return RecResult::Leaf(v0);
             }
         }
-
-        let mut mask = 0;
-        let mut children = Vec::with_capacity(8);
-        for (i, res) in results.iter().enumerate() {
-            match res {
-                RecResult::Empty => {}
-                RecResult::Leaf(val) => {
-                    mask |= 1 << i;
-                    children.push(self.builder.insert_dedup(NodeKey::Leaf(*val), None));
-                }
-                RecResult::Node(idx) => {
-                    mask |= 1 << i;
-                    children.push(*idx);
-                }
-            }
-        }
-        RecResult::Node(
-            self.builder
-                .insert_dedup(NodeKey::Internal(mask, children), None),
-        )
+        self.finalize_node(&results, None)
     }
 }
 
-/// Build progress tracker.
+/* ==================================================================================
+SECTION 4: SCHEDULER & WORKSPACE (OPTIMIZED)
+================================================================================== */
+
+const SCHEDULER_WHEEL_SIZE: usize = 128;
+const SCHEDULER_WHEEL_MASK: usize = SCHEDULER_WHEEL_SIZE - 1;
+
+#[derive(Clone)]
+pub struct CircularScheduler {
+    buckets: Vec<Vec<usize>>,
+    lookup: Vec<u64>,
+    pub current_tick: u64,
+}
+
+impl Default for CircularScheduler {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl CircularScheduler {
+    pub fn new() -> Self {
+        let mut buckets = Vec::with_capacity(SCHEDULER_WHEEL_SIZE);
+        for _ in 0..SCHEDULER_WHEEL_SIZE {
+            buckets.push(Vec::with_capacity(64));
+        }
+        Self {
+            buckets,
+            lookup: Vec::new(),
+            current_tick: 0,
+        }
+    }
+
+    pub fn ensure_capacity(&mut self, n_cells: usize) {
+        if self.lookup.len() < n_cells {
+            self.lookup.resize(n_cells, 0);
+        } else {
+            self.lookup.fill(0);
+        }
+        for b in &mut self.buckets {
+            b.clear();
+        }
+        self.current_tick = 0;
+    }
+
+    #[inline(always)]
+    pub fn schedule(&mut self, idx: usize, delay: u32) {
+        let target_tick = self.current_tick + (delay as u64).max(1);
+        let existing = self.lookup[idx];
+        if existing != 0 && existing <= target_tick {
+            return;
+        }
+        self.lookup[idx] = target_tick;
+        let bucket_idx = (target_tick as usize) & SCHEDULER_WHEEL_MASK;
+        self.buckets[bucket_idx].push(idx);
+    }
+
+    #[inline(always)]
+    pub fn wake_neighbor(&mut self, idx: usize) {
+        self.schedule(idx, 1);
+    }
+
+    /// Moves the current tick's events into the provided buffer and clears the bucket.
+    /// Returns true if events were found.
+    pub fn collect_batch(&mut self, out_buffer: &mut Vec<usize>) -> bool {
+        // Optional: scan ahead for work if current tick is empty
+        // Limit scan to avoid lag spikes, or scan full wheel if desired.
+        for _ in 0..SCHEDULER_WHEEL_SIZE {
+            self.current_tick += 1; // Always advance tick
+            let bucket_idx = (self.current_tick as usize) & SCHEDULER_WHEEL_MASK;
+
+            if !self.buckets[bucket_idx].is_empty() {
+                // Copy indices to output buffer
+                out_buffer.extend_from_slice(&self.buckets[bucket_idx]);
+                // Clear the internal bucket for reuse
+                self.buckets[bucket_idx].clear();
+                return true;
+            }
+        }
+        false
+    }
+
+    #[inline(always)]
+    pub fn is_valid_event(&self, idx: usize, tick: u64) -> bool {
+        // If the lookup table still points to this tick, the event is valid.
+        // If it points to a LATER tick, this event was superseded (rescheduled).
+        self.lookup[idx] == tick
+    }
+
+    #[inline(always)]
+    pub fn clear_lookup(&mut self, idx: usize) {
+        self.lookup[idx] = 0;
+    }
+}
+
+#[derive(Clone)]
+pub struct SimulationWorkspace {
+    pub scheduler: CircularScheduler,
+    pub current: Vec<u16>,
+    pub next: Vec<u16>,
+    // Added: Reusable buffer for processing events to satisfy borrow checker
+    pub processing_queue: Vec<usize>,
+}
+
+impl SimulationWorkspace {
+    pub fn new() -> Self {
+        Self {
+            scheduler: CircularScheduler::new(),
+            current: Vec::new(),
+            next: Vec::new(),
+            processing_queue: Vec::with_capacity(4096),
+        }
+    }
+    pub fn ensure_size(&mut self, n: usize) {
+        let len = n * n * n;
+        if self.current.len() != len {
+            self.current.resize(len, 0);
+            self.next.resize(len, 0);
+        }
+        self.scheduler.ensure_capacity(len);
+        self.processing_queue.clear();
+    }
+}
+
+thread_local! {
+    static TL_WORKSPACE: RefCell<SimulationWorkspace> = RefCell::new(SimulationWorkspace::new());
+}
+
+/* ==================================================================================
+SECTION 5: PARALLEL SVDAG BUILDER (Unified with FastBuilder)
+================================================================================== */
+
+pub trait VoxelSource {
+    fn voxel(&self, x: u32, y: u32, z: u32) -> Option<u16>;
+    fn uniform_hint(&self, _x: u32, _y: u32, _z: u32, _s: u32) -> Option<Result<Option<u16>, ()>> {
+        None
+    }
+    fn fill_morton_buffer(&self, x0: u32, y0: u32, z0: u32, _size: u32, buffer: &mut [u16]) {
+        for i in 0..buffer.len() {
+            let (x, y, z) = decode_morton_32(i as u32);
+            buffer[i] = self.voxel(x0 + x, y0 + y, z0 + z).unwrap_or(0);
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+enum OutPar {
+    Empty { empties: u64 },
+    Leaf(u16),
+    Tree { builder: FastBuilder, root: u32 },
+}
+
+#[derive(Clone, Copy)]
+enum BuildResult {
+    Empty { count: u64 },
+    Leaf(u16),
+    Node(u32),
+}
+
 pub struct BuildProgress {
     start: Instant,
     pub nodes: u64,
@@ -383,311 +676,28 @@ impl BuildProgress {
             child_ptrs: 0,
         }
     }
-
-    #[inline]
     pub fn add_leaf(&mut self) {
         self.leaves += 1;
         self.nodes += 1;
     }
-
-    #[inline]
     pub fn add_empty(&mut self) {
         self.empties += 1;
     }
-
     pub fn finish(&self) {
-        let bytes = self.nodes as usize * std::mem::size_of::<Node>()
-            + self.child_ptrs as usize * std::mem::size_of::<u32>();
         debug!(
             "[build] DONE nodes={} (leaf={}, int={}), childs={}, ~{:.2} MB, elapsed {:.2?}",
             self.nodes,
             self.leaves,
             self.internals,
             self.child_ptrs,
-            bytes as f64 / 1_048_576.0,
+            (self.nodes as usize * std::mem::size_of::<Node>() + self.child_ptrs as usize * 4)
+                as f64
+                / 1_048_576.0,
             self.start.elapsed()
         );
     }
 }
 
-/* ==================================================================================
-SECTION 2: WORKSPACE & THREADING
-================================================================================== */
-
-/// Hashable key for SVDAG deduplication
-#[derive(Eq, PartialEq, Clone, Debug)]
-pub enum NodeKey {
-    Leaf(u16),
-    Internal(u8, Vec<u32>),
-}
-
-// Custom Hash to ensure we only hash data content, not Vec metadata
-impl Hash for NodeKey {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        match self {
-            NodeKey::Leaf(v) => {
-                0u8.hash(state);
-                v.hash(state);
-            }
-            NodeKey::Internal(mask, children) => {
-                1u8.hash(state);
-                mask.hash(state);
-                children.hash(state);
-            }
-        }
-    }
-}
-
-#[derive(Default, Clone)]
-pub struct EventScheduler {
-    /// Maps [Tick -> Set of Addresses to Update]
-    timeline: BTreeMap<u64, FxHashSet<usize>>,
-
-    /// Maps [Address -> Tick]. Used to verify if a block is already scheduled
-    pending_lookup: FxHashMap<usize, u64>,
-
-    pub current_tick: u64,
-}
-
-impl EventScheduler {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Schedules an update. If an update was already pending, it is overwritten (debounced).
-    pub fn schedule(&mut self, idx: usize, delay: u32) {
-        // Rule: Default is 0 (next tick) -> delay 0 means execute at current_tick + 1
-        let target_tick = self.current_tick + (delay as u64).max(1);
-
-        // 1. Cancel existing pending update for this block (Debounce)
-        if let Some(old_tick) = self.pending_lookup.remove(&idx) {
-            // Optimization: If it's the same tick, do nothing
-            if old_tick == target_tick {
-                self.pending_lookup.insert(idx, target_tick);
-                return;
-            }
-            // Remove from the old bucket
-            if let Some(bucket) = self.timeline.get_mut(&old_tick) {
-                bucket.remove(&idx);
-                // [Optimization] If bucket is empty, remove the tick entry
-                // to keep BTreeMap clean and pop_batch fast
-                if bucket.is_empty() {
-                    self.timeline.remove(&old_tick);
-                }
-            }
-        }
-
-        // 2. Insert new update
-        self.pending_lookup.insert(idx, target_tick);
-        self.timeline.entry(target_tick).or_default().insert(idx);
-    }
-
-    /// Schedules immediate neighbor updates (delay = 1 tick).
-    /// Does NOT remove existing future updates (e.g. a long-term growth timer),
-    /// unless we decide neighbor updates should override everything.
-    pub fn wake_neighbor(&mut self, idx: usize) {
-        // We use schedule(idx, 0) effectively
-        self.schedule(idx, 0);
-    }
-
-    /// Advances time and returns the set of unique indices to process this tick.
-    pub fn pop_batch(&mut self) -> Option<FxHashSet<usize>> {
-        // 1. Get the smallest tick number currently in the timeline
-        // Since BTreeMap is sorted, the first key is the earliest scheduled event.
-        let next_tick = *self.timeline.keys().next()?;
-
-        // 2. Ensure we don't go backwards (sanity check), then jump time forward
-        if next_tick > self.current_tick {
-            self.current_tick = next_tick;
-        }
-        // 3. Remove and return that batch
-        if let Some(batch) = self.timeline.remove(&self.current_tick) {
-            // Cleanup lookup table
-            for &idx in &batch {
-                self.pending_lookup.remove(&idx);
-            }
-            Some(batch)
-        } else {
-            None
-        }
-    }
-}
-
-#[derive(Clone)]
-pub struct SimulationWorkspace {
-    // scheduler
-    pub scheduler: EventScheduler,
-
-    // Buffers for Physics/CA
-    pub current: Vec<u16>,
-    pub next: Vec<u16>,
-    // Reusable buffers for SVDAG Construction
-    pub build_nodes: Vec<Node>,
-    pub build_children: Vec<u32>,
-    // Cache for local SVDAG deduplication (Using FxHashMap for speed)
-    pub dedup_cache: FxHashMap<NodeKey, u32>,
-}
-
-impl SimulationWorkspace {
-    pub fn new() -> Self {
-        Self {
-            scheduler: EventScheduler::new(),
-            current: Vec::new(),
-            next: Vec::new(),
-            build_nodes: Vec::with_capacity(4096),
-            build_children: Vec::with_capacity(4096),
-            dedup_cache: FxHashMap::default(),
-        }
-    }
-
-    pub fn ensure_size(&mut self, n: usize) {
-        let len = n * n * n;
-        if self.current.len() != len {
-            self.current.resize(len, 0);
-            self.next.resize(len, 0);
-        } else {
-            self.current.fill(0);
-        }
-    }
-
-    pub fn reset_svo(&mut self) {
-        self.build_nodes.clear();
-        self.build_children.clear();
-        self.dedup_cache.clear();
-    }
-}
-
-/// Helper to insert node components avoiding borrow errors.
-fn insert_dedup_raw(
-    nodes: &mut Vec<Node>,
-    children: &mut Vec<u32>,
-    cache: &mut FxHashMap<NodeKey, u32>,
-    key: NodeKey,
-) -> u32 {
-    if let Some(&idx) = cache.get(&key) {
-        return idx;
-    }
-
-    let idx = nodes.len() as u32;
-
-    match &key {
-        NodeKey::Leaf(val) => {
-            nodes.push(Node {
-                first_child: 0,
-                tag: 1,
-                child_mask: 0,
-                value: *val,
-            });
-        }
-        NodeKey::Internal(mask, child_indices) => {
-            let first_child_ptr = children.len() as u32;
-            children.extend_from_slice(child_indices);
-            nodes.push(Node {
-                first_child: first_child_ptr,
-                tag: 2,
-                child_mask: *mask,
-                value: 0, // Value populated by caller
-            });
-        }
-    }
-
-    cache.insert(key, idx);
-    idx
-}
-
-thread_local! {
-    static TL_WORKSPACE: RefCell<SimulationWorkspace> = RefCell::new(SimulationWorkspace::new());
-}
-
-/* ==================================================================================
-SECTION 3: VOXEL INTERFACES & UTILS
-================================================================================== */
-
-pub trait VoxelSource {
-    fn voxel(&self, x: u32, y: u32, z: u32) -> Option<u16>;
-
-    fn uniform_hint(
-        &self,
-        _x0: u32,
-        _y0: u32,
-        _z0: u32,
-        _size: u32,
-    ) -> Option<Result<Option<u16>, ()>> {
-        None
-    }
-
-    fn fill_morton_buffer(&self, x0: u32, y0: u32, z0: u32, _size: u32, buffer: &mut [u16]) {
-        for i in 0..buffer.len() {
-            let (x, y, z) = decode_morton_32(i as u32);
-            buffer[i] = self.voxel(x0 + x, y0 + y, z0 + z).unwrap_or(0);
-        }
-    }
-}
-
-/* ==================================================================================
-SECTION 4: PARALLEL SVDAG BUILDER
-================================================================================== */
-
-#[derive(Default, Clone, Debug)]
-struct Subtree {
-    nodes: Vec<Node>,
-    children: Vec<u32>,
-    root: Option<u32>,
-    dedup_map: FxHashMap<NodeKey, u32>,
-    leaves: u64,
-    internals: u64,
-    empties: u64,
-}
-
-impl Subtree {
-    fn insert_dedup(&mut self, key: NodeKey, explicit_value: Option<u16>) -> u32 {
-        if let Some(&idx) = self.dedup_map.get(&key) {
-            return idx;
-        }
-
-        let idx = self.nodes.len() as u32;
-        match &key {
-            NodeKey::Leaf(val) => {
-                self.nodes.push(Node {
-                    first_child: 0,
-                    tag: 1,
-                    child_mask: 0,
-                    value: *val,
-                });
-                self.leaves += 1;
-            }
-            NodeKey::Internal(mask, child_indices) => {
-                let first_child = self.children.len() as u32;
-                self.children.extend_from_slice(child_indices);
-                self.nodes.push(Node {
-                    first_child,
-                    tag: 2,
-                    child_mask: *mask,
-                    value: explicit_value.unwrap_or(0),
-                });
-                self.internals += 1;
-            }
-        }
-        self.dedup_map.insert(key, idx);
-        idx
-    }
-}
-
-#[derive(Clone, Debug)]
-enum OutPar {
-    Empty { empties: u64 },
-    Leaf(u16),
-    Tree(Subtree),
-}
-
-#[derive(Clone, Copy)]
-enum BuildResult {
-    Empty { count: u64 },
-    Leaf(u16),
-    Node(u32),
-}
-
-/// Main Entry Point
 pub fn build_svo_par<S: VoxelSource + Sync + 'static>(
     src: &S,
     requested_size: u32,
@@ -721,21 +731,32 @@ pub fn build_svo_par<S: VoxelSource + Sync + 'static>(
             svo.root = Some(0);
             prog.add_leaf();
         }
-        OutPar::Tree(mut st) => {
-            svo.nodes = std::mem::take(&mut st.nodes);
-            svo.children = std::mem::take(&mut st.children);
-            svo.root = st.root;
+        OutPar::Tree { mut builder, root } => {
+            svo.nodes = std::mem::take(&mut builder.nodes);
+            svo.children = std::mem::take(&mut builder.children);
+            svo.root = Some(root);
 
             prog.nodes += svo.nodes.len() as u64;
-            prog.leaves += st.leaves;
-            prog.internals += st.internals;
-            prog.empties += st.empties;
+            prog.empties += builder.empties_cnt;
             prog.child_ptrs += svo.children.len() as u64;
+
+            // Re-calculate stats for debug
+            let mut l = 0;
+            let mut i = 0;
+            for n in &svo.nodes {
+                if n.tag == 1 {
+                    l += 1;
+                } else {
+                    i += 1;
+                }
+            }
+            prog.leaves = l;
+            prog.internals = i;
         }
     }
 
     debug!(
-        "SVDAG(par) built in {:.2?}: nodes={} (unique), childs={}, ~{:.2} MB",
+        "SVDAG(par+fast) built in {:.2?}: nodes={} (unique), childs={}, ~{:.2} MB",
         t0.elapsed(),
         svo.nodes.len(),
         svo.children.len(),
@@ -777,33 +798,21 @@ fn build_rec_parallel<S: VoxelSource + Sync + 'static>(
     if size == 16 {
         return TL_WORKSPACE.with(|cell| {
             let mut ws = cell.borrow_mut();
-            ws.reset_svo();
             let mut total_empties = 0;
-            let res = build_iterative_16_dag(src, &mut ws, x0, y0, z0, &mut total_empties);
+            let mut builder = FastBuilder::new(512);
+
+            let res =
+                build_iterative_16_dag(src, &mut ws, &mut builder, x0, y0, z0, &mut total_empties);
+
+            builder.empties_cnt = total_empties;
 
             match res {
                 BuildResult::Empty { count } => OutPar::Empty { empties: count },
                 BuildResult::Leaf(v) => OutPar::Leaf(v),
-                BuildResult::Node(root_idx) => {
-                    let mut st = Subtree {
-                        nodes: std::mem::take(&mut ws.build_nodes),
-                        children: std::mem::take(&mut ws.build_children),
-                        root: Some(root_idx),
-                        dedup_map: std::mem::take(&mut ws.dedup_cache),
-                        leaves: 0,
-                        internals: 0,
-                        empties: total_empties,
-                    };
-
-                    for n in &st.nodes {
-                        if n.tag == 1 {
-                            st.leaves += 1;
-                        } else {
-                            st.internals += 1;
-                        }
-                    }
-                    OutPar::Tree(st)
-                }
+                BuildResult::Node(root_idx) => OutPar::Tree {
+                    builder,
+                    root: root_idx,
+                },
             }
         });
     }
@@ -870,14 +879,15 @@ fn merge_subtrees_dag(kids: [OutPar; 8]) -> OutPar {
                     _ => {}
                 }
             }
-            OutPar::Tree(t) => {
+            OutPar::Tree {
+                builder: t,
+                root: r,
+            } => {
                 all_empty = false;
                 all_leaf_same = false;
                 mask |= 1 << i;
-                total_empties += t.empties;
-                if let Some(r) = t.root {
-                    bump_type(t.nodes[r as usize].value, &mut type_count);
-                }
+                total_empties += t.empties_cnt;
+                bump_type(t.nodes[*r as usize].value, &mut type_count);
             }
         }
     }
@@ -891,95 +901,85 @@ fn merge_subtrees_dag(kids: [OutPar; 8]) -> OutPar {
         return OutPar::Leaf(first_leaf.unwrap());
     }
 
-    // 2. Setup Parent Subtree
-    let mut st = Subtree::default();
-    st.nodes.reserve(256);
-    st.children.reserve(256);
-    st.dedup_map.reserve(256);
+    // 2. Setup Parent Builder
+    let mut parent_builder = FastBuilder::new(256);
+    parent_builder.empties_cnt = total_empties;
+    let mut parent_child_indices = [0u32; 8];
+    let mut ptr = 0;
 
-    let mut parent_child_indices = Vec::with_capacity(8);
-
-    // 3. Import Children with MEMOIZATION (Fixes 32k^3 explosion)
+    // 3. Import Children
     for k in kids {
         match k {
             OutPar::Empty { .. } => {}
             OutPar::Leaf(v) => {
-                let idx = st.insert_dedup(NodeKey::Leaf(v), None);
-                parent_child_indices.push(idx);
+                let idx = parent_builder.get_leaf(v);
+                parent_child_indices[ptr] = idx;
+                ptr += 1;
             }
-            OutPar::Tree(child_tree) => {
-                if let Some(child_root) = child_tree.root {
-                    // Reset memo map for each child tree
-                    let mut memo = FxHashMap::default();
-                    let merged_idx =
-                        import_subtree_dag(&mut st, &child_tree, child_root, &mut memo);
-                    parent_child_indices.push(merged_idx);
-                    st.empties += child_tree.empties;
-                } else {
-                    parent_child_indices.push(0);
-                }
+            OutPar::Tree {
+                builder: child_builder,
+                root: child_root,
+            } => {
+                // We reuse a vector for memoization to avoid allocations per node import
+                let mut memo = vec![u32::MAX; child_builder.nodes.len()];
+                let imported_idx =
+                    import_fast_builder(&mut parent_builder, &child_builder, child_root, &mut memo);
+
+                parent_child_indices[ptr] = imported_idx;
+                ptr += 1;
             }
         }
     }
 
     let parent_val = calculate_parent_value(&type_count);
-    let key = NodeKey::Internal(mask, parent_child_indices);
-    let root_idx = st.insert_dedup(key, Some(parent_val));
+    let root_idx = parent_builder.get_internal(mask, &parent_child_indices[..ptr], parent_val);
 
-    st.root = Some(root_idx);
-
-    st.leaves = 0;
-    st.internals = 0;
-    for n in &st.nodes {
-        if n.tag == 1 {
-            st.leaves += 1;
-        } else {
-            st.internals += 1;
-        }
+    OutPar::Tree {
+        builder: parent_builder,
+        root: root_idx,
     }
-
-    OutPar::Tree(st)
 }
 
-/// Recursively imports nodes with memoization.
-fn import_subtree_dag(
-    dst: &mut Subtree,
-    src: &Subtree,
+fn import_fast_builder(
+    dst: &mut FastBuilder,
+    src: &FastBuilder,
     node_idx: u32,
-    memo: &mut FxHashMap<u32, u32>,
+    memo: &mut Vec<u32>,
 ) -> u32 {
-    if let Some(&cached) = memo.get(&node_idx) {
+    let cached = memo[node_idx as usize];
+    if cached != u32::MAX {
         return cached;
     }
 
     let node = &src.nodes[node_idx as usize];
 
     let result_idx = if node.tag == 1 {
-        dst.insert_dedup(NodeKey::Leaf(node.value), None)
+        dst.get_leaf(node.value)
     } else {
         let child_count = node.child_mask.count_ones() as usize;
         let start = node.first_child as usize;
-        let mut new_child_indices = Vec::with_capacity(child_count);
+        let mut new_child_indices = [0u32; 8];
 
         for i in 0..child_count {
             let original_child_idx = src.children[start + i];
-            let imported_idx = import_subtree_dag(dst, src, original_child_idx, memo);
-            new_child_indices.push(imported_idx);
+            new_child_indices[i] = import_fast_builder(dst, src, original_child_idx, memo);
         }
 
-        dst.insert_dedup(
-            NodeKey::Internal(node.child_mask, new_child_indices),
-            Some(node.value),
+        dst.get_internal(
+            node.child_mask,
+            &new_child_indices[..child_count],
+            node.value,
         )
     };
 
-    memo.insert(node_idx, result_idx);
+    memo[node_idx as usize] = result_idx;
     result_idx
 }
 
 fn build_iterative_16_dag<S: VoxelSource + 'static>(
     src: &S,
     ws: &mut SimulationWorkspace,
+    builder: &mut FastBuilder,
     x0: u32,
     y0: u32,
     z0: u32,
@@ -988,17 +988,9 @@ fn build_iterative_16_dag<S: VoxelSource + 'static>(
     const SIZE: u32 = 16;
     const COUNT: usize = (SIZE * SIZE * SIZE) as usize;
 
-    ws.ensure_size(SIZE as usize);
-
-    let SimulationWorkspace {
-        ref mut current,
-        ref mut build_nodes,
-        ref mut build_children,
-        ref mut dedup_cache,
-        ..
-    } = ws;
-
-    let buffer = &mut current[0..COUNT];
+    // Use current workspace buffer for Morton generation
+    ws.current.resize(COUNT, 0);
+    let buffer = &mut ws.current[0..COUNT];
 
     if let Some(pw) = (src as &dyn std::any::Any).downcast_ref::<PerlinWorld>() {
         pw.fill_buffer_optimized(x0, y0, z0, buffer);
@@ -1008,6 +1000,7 @@ fn build_iterative_16_dag<S: VoxelSource + 'static>(
 
     let mut level_indices: Vec<BuildResult> = Vec::with_capacity(512);
 
+    // Level 0: Leaves (from grid)
     for i in (0..COUNT).step_by(8) {
         let chunk = &buffer[i..i + 8];
         let mut mask: u8 = 0;
@@ -1037,28 +1030,23 @@ fn build_iterative_16_dag<S: VoxelSource + 'static>(
             continue;
         }
 
-        let mut children_indices = Vec::with_capacity(8);
+        let mut children_indices = [0u32; 8];
+        let mut ptr = 0;
         for &val in chunk {
             if val != 0 {
-                let idx =
-                    insert_dedup_raw(build_nodes, build_children, dedup_cache, NodeKey::Leaf(val));
-                children_indices.push(idx);
+                children_indices[ptr] = builder.get_leaf(val);
+                ptr += 1;
             } else {
                 *total_empties += 1;
             }
         }
 
         let parent_val = calculate_parent_value(&type_count);
-        let parent_idx = insert_dedup_raw(
-            build_nodes,
-            build_children,
-            dedup_cache,
-            NodeKey::Internal(mask, children_indices),
-        );
-        build_nodes[parent_idx as usize].value = parent_val;
-        level_indices.push(BuildResult::Node(parent_idx));
+        let idx = builder.get_internal(mask, &children_indices[..ptr], parent_val);
+        level_indices.push(BuildResult::Node(idx));
     }
 
+    // Upper Levels
     let mut current_level = level_indices;
     while current_level.len() > 1 {
         let next_capacity = current_level.len() / 8;
@@ -1086,7 +1074,7 @@ fn build_iterative_16_dag<S: VoxelSource + 'static>(
                     BuildResult::Node(idx) => {
                         mask |= 1 << j;
                         all_leaf_same = false;
-                        bump_type(build_nodes[*idx as usize].value, &mut type_count);
+                        bump_type(builder.nodes[*idx as usize].value, &mut type_count);
                     }
                 }
             }
@@ -1102,38 +1090,35 @@ fn build_iterative_16_dag<S: VoxelSource + 'static>(
                 continue;
             }
 
-            let mut children_indices = Vec::with_capacity(8);
+            let mut children_indices = [0u32; 8];
+            let mut ptr = 0;
             for res in chunk {
                 match res {
                     BuildResult::Empty { count } => *total_empties += count,
                     BuildResult::Leaf(v) => {
-                        let idx = insert_dedup_raw(
-                            build_nodes,
-                            build_children,
-                            dedup_cache,
-                            NodeKey::Leaf(*v),
-                        );
-                        children_indices.push(idx);
+                        children_indices[ptr] = builder.get_leaf(*v);
+                        ptr += 1;
                     }
-                    BuildResult::Node(idx) => children_indices.push(*idx),
+                    BuildResult::Node(idx) => {
+                        children_indices[ptr] = *idx;
+                        ptr += 1;
+                    }
                 }
             }
 
             let parent_val = calculate_parent_value(&type_count);
-            let parent_idx = insert_dedup_raw(
-                build_nodes,
-                build_children,
-                dedup_cache,
-                NodeKey::Internal(mask, children_indices),
-            );
-            build_nodes[parent_idx as usize].value = parent_val;
-            next_level.push(BuildResult::Node(parent_idx));
+            let idx = builder.get_internal(mask, &children_indices[..ptr], parent_val);
+            next_level.push(BuildResult::Node(idx));
         }
         current_level = next_level;
     }
 
     current_level[0]
 }
+
+/* ==================================================================================
+SECTION 6: UTILS
+================================================================================== */
 
 #[inline(always)]
 fn bump_type(v: u16, type_count: &mut [u8; 8]) {

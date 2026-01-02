@@ -1,18 +1,16 @@
-use glam::IVec3;
-
-use crate::svo::EventScheduler;
+// ca.rs
+use crate::svo::CircularScheduler;
 use crate::svo::SimulationWorkspace;
 use crate::svo::Svo;
+use glam::IVec3;
 
 /* ==================== CA payload (u16) ==================== */
 
 pub mod ca16 {
-    // Layout: [ type:3 | subtype:4 | quantity:9 ]
     pub const TYPE_BITS: u16 = 3;
     pub const SUBTYPE_BITS: u16 = 4;
     pub const QTY_BITS: u16 = 16 - TYPE_BITS - SUBTYPE_BITS; // 9
     pub const QTY_MAX: u16 = (1u16 << QTY_BITS) - 1; // 511
-
     pub const QTY_MASK: u16 = (1u16 << QTY_BITS) - 1;
 
     const SUBTYPE_MASK: u16 = (1u16 << SUBTYPE_BITS) - 1;
@@ -55,7 +53,6 @@ pub mod ca16 {
         (v >> TYPE_SHIFT) == 0
     }
 
-    /// Helper for the macro to pack using raw u16 type IDs
     #[inline(always)]
     pub fn pack_raw(ty: u16, subtype: u16, qty: u16) -> u16 {
         ((ty & TYPE_MASK) << TYPE_SHIFT)
@@ -73,6 +70,7 @@ pub struct StepStats {
     pub scheduled_count: u32,
     pub total_non_air: u32,
 }
+
 /* ==================== Simulation Implementation ==================== */
 
 impl Svo {
@@ -106,15 +104,14 @@ impl Svo {
                 has_content = true;
                 total_volume += (sz * sz * sz) as u32;
 
-                min_b.x = min_b.x.min(x0 as i32);
-                min_b.y = min_b.y.min(y0 as i32);
-                min_b.z = min_b.z.min(z0 as i32);
-                max_b.x = max_b.x.max((x0 + sz) as i32);
-                max_b.y = max_b.y.max((y0 + sz) as i32);
-                max_b.z = max_b.z.max((z0 + sz) as i32);
+                min_b = min_b.min(IVec3::new(x0 as i32, y0 as i32, z0 as i32));
+                max_b = max_b.max(IVec3::new(
+                    (x0 + sz) as i32,
+                    (y0 + sz) as i32,
+                    (z0 + sz) as i32,
+                ));
 
                 let base_idx = x0 as usize + y0 as usize * stride_y + z0 as usize * stride_z;
-
                 for dz in 0..sz as usize {
                     let z_offset = base_idx + dz * stride_z;
                     for dy in 0..sz as usize {
@@ -130,7 +127,6 @@ impl Svo {
             return (self.clone(), StepStats::default());
         }
 
-        // Copy current to next state buffer
         workspace.next.copy_from_slice(cur);
 
         // --- DIRTY TRACKING INIT ---
@@ -138,39 +134,52 @@ impl Svo {
         let mut dirty_max = IVec3::splat(-1);
 
         // --- 2. Event Processing ---
-        let scheduler = &mut workspace.scheduler;
 
-        // Initial population for T=0
-        if scheduler.current_tick == 0 {
+        // Initial schedule for T=0
+        if workspace.scheduler.current_tick == 0 {
             for (idx, &val) in workspace.current.iter().enumerate() {
                 if !ca16::is_air(val) {
-                    scheduler.schedule(idx, 0);
+                    workspace.scheduler.schedule(idx, 1);
                 }
             }
         }
 
-        if let Some(batch) = scheduler.pop_batch() {
-            stats.scheduled_count = batch.len() as u32; // Approx, filtered below
+        // Collect events into the workspace's separate buffer.
+        // This ends the mutable borrow on `scheduler` immediately after.
+        workspace.processing_queue.clear();
+        let has_events = workspace
+            .scheduler
+            .collect_batch(&mut workspace.processing_queue);
+        let current_tick = workspace.scheduler.current_tick;
+
+        if has_events {
+            stats.scheduled_count = workspace.processing_queue.len() as u32;
 
             let ni = n as i32;
-            let current_grid = &workspace.current;
+            let current_grid = &workspace.current; // Immutable borrow
 
-            // Re-borrow to split mutable access
+            // Disjoint mutable borrow of workspace fields
             let SimulationWorkspace {
                 ref mut next,
                 ref mut scheduler,
+                ref processing_queue,
                 ..
             } = workspace;
 
-            for idx in batch {
-                let p = next[idx]; // Use `next` to check current valid state
+            for &idx in processing_queue {
+                // Verify validity
+                if !scheduler.is_valid_event(idx, current_tick) {
+                    continue;
+                }
+                scheduler.clear_lookup(idx);
 
+                let p = next[idx];
                 if ca16::is_air(p) {
                     continue;
                 }
                 if ca16::ty_raw(p) == 4 {
                     continue;
-                } // Water handled in transport
+                }
 
                 // Decode Index
                 let z = (idx / stride_z) as i32;
@@ -178,16 +187,13 @@ impl Svo {
                 let y = (rem / stride_y) as i32;
                 let x = (rem % stride_y) as i32;
 
-                // --- Optimized Neighbor Gathering ---
-                let mut neighs = [0u16; 26];
-
-                // Safety Optimization: Check if we are inside the volume (1..N-1)
-                // If so, we can skip individual boundary checks.
                 let is_safe_inner =
                     x > 0 && x < ni - 1 && y > 0 && y < ni - 1 && z > 0 && z < ni - 1;
 
+                // --- Summary ---
+                let mut neigh_summary = NeighborhoodSummary::default();
+
                 if is_safe_inner {
-                    let mut n_ptr = 0;
                     for dy in -1..2 {
                         let y_off = idx as isize + (dy * stride_y as isize);
                         for dz in -1..2 {
@@ -196,14 +202,12 @@ impl Svo {
                                 if dx == 0 && dy == 0 && dz == 0 {
                                     continue;
                                 }
-                                neighs[n_ptr] = current_grid[(z_off + dx) as usize];
-                                n_ptr += 1;
+                                let val = current_grid[(z_off + dx) as usize];
+                                neigh_summary.add(val, dy);
                             }
                         }
                     }
                 } else {
-                    // Fallback for boundaries
-                    let mut n_ptr = 0;
                     for dy in -1..2 {
                         let ny = y + dy as i32;
                         for dz in -1..2 {
@@ -217,18 +221,18 @@ impl Svo {
                                     let n_idx = (nx as usize)
                                         + (ny as usize * stride_y)
                                         + (nz as usize * stride_z);
-                                    neighs[n_ptr] = current_grid[n_idx];
+                                    let val = current_grid[n_idx];
+                                    neigh_summary.add(val, dy as isize);
                                 } else {
-                                    neighs[n_ptr] = 0; // Out of bounds is AIR
+                                    neigh_summary.add(0, dy as isize);
                                 }
-                                n_ptr += 1;
                             }
                         }
                     }
                 }
 
                 // --- Rule Check ---
-                if let Some(res) = check_rules(p, &neighs) {
+                if let Some(res) = check_rules_optimized(p, &neigh_summary) {
                     if res.new_val != p {
                         next[idx] = res.new_val;
                         stats.changed_cells += 1;
@@ -239,8 +243,6 @@ impl Svo {
                         if res.delay > 0 {
                             scheduler.schedule(idx, res.delay);
                         }
-
-                        // Wake neighbors
                         wake_neighborhood(scheduler, n, x, y, z);
                     }
                 }
@@ -248,12 +250,9 @@ impl Svo {
         }
 
         // --- 3. Physics Transport ---
-        // OPTIMIZATION: Convert Inclusive Ranges to Exclusive by adding 1.
-        // This removes the "RangeInclusive" iterator overhead.
         let b_min = (min_b - IVec3::ONE).max(IVec3::ZERO);
         let b_max = (max_b + IVec3::ONE).min(IVec3::splat(n as i32 - 1));
 
-        // Exclusive upper bounds for iteration
         let start_x = b_min.x;
         let end_x = b_max.x + 1;
         let start_y = b_min.y;
@@ -272,21 +271,15 @@ impl Svo {
 
         for sub_step in 0..WATER_FLOW_SPEED {
             let forward = sub_step % 2 == 0;
-
-            // OPTIMIZATION: Hoisted the 'forward' check outside the loops.
-            // This prevents the CPU from mispredicting the branch 1000s of times per frame.
             if forward {
                 for y in start_y..end_y {
                     let y_idx = (y as usize) * stride_y;
                     for z in start_z..end_z {
                         let z_idx = (z as usize) * stride_z;
                         let row_start = z_idx + y_idx;
-
-                        // X is innermost for cache locality
                         for x in start_x..end_x {
                             let idx = row_start + (x as usize);
                             let p = next[idx];
-
                             if ca16::is_air(p) {
                                 continue;
                             }
@@ -302,19 +295,16 @@ impl Svo {
                                     moved = transport_solid(next, scheduler, n, idx, pos, p);
                                 }
                             } else if ty == 4 {
-                                // Grounded check optimization
                                 let is_grounded = if y > 0 {
                                     let p_below = next[(idx as isize + below_idx_offset) as usize];
                                     !ca16::is_air(p_below) && ca16::ty_raw(p_below) != 4
                                 } else {
                                     true
                                 };
-
                                 if is_grounded {
                                     moved = transport_water(next, scheduler, n, idx, pos, p);
                                 }
                             }
-
                             if moved > 0 {
                                 stats.moved_water_units += moved;
                                 dirty_min = dirty_min.min(pos - IVec3::ONE);
@@ -324,17 +314,14 @@ impl Svo {
                     }
                 }
             } else {
-                // BACKWARD PASS: Using .rev() on standard Range is zero-cost
                 for y in (start_y..end_y).rev() {
                     let y_idx = (y as usize) * stride_y;
                     for z in (start_z..end_z).rev() {
                         let z_idx = (z as usize) * stride_z;
                         let row_start = z_idx + y_idx;
-
                         for x in (start_x..end_x).rev() {
                             let idx = row_start + (x as usize);
                             let p = next[idx];
-
                             if ca16::is_air(p) {
                                 continue;
                             }
@@ -356,12 +343,10 @@ impl Svo {
                                 } else {
                                     true
                                 };
-
                                 if is_grounded {
                                     moved = transport_water(next, scheduler, n, idx, pos, p);
                                 }
                             }
-
                             if moved > 0 {
                                 stats.moved_water_units += moved;
                                 dirty_min = dirty_min.min(pos - IVec3::ONE);
@@ -377,46 +362,11 @@ impl Svo {
         if dirty_min.x > dirty_max.x {
             return (self.clone(), stats);
         }
-
         dirty_min = dirty_min.max(IVec3::ZERO);
         dirty_max = dirty_max.min(IVec3::splat(n as i32 - 1));
 
         let out_svo = self.update_from_dense_grid(n, &workspace.next, dirty_min, dirty_max);
         (out_svo, stats)
-    }
-
-    #[inline]
-    pub fn walk_leaves(
-        &self,
-        node_idx: u32,
-        x0: u32,
-        y0: u32,
-        z0: u32,
-        size: u32,
-        f: &mut impl FnMut(u32, u32, u32, u32, u16),
-    ) {
-        let n = self.nodes[node_idx as usize];
-        if n.tag == 1 {
-            f(x0, y0, z0, size, n.value);
-            return;
-        }
-
-        let h = size >> 1;
-        let mut rank = 0u32;
-
-        for oct in 0..8 {
-            if (n.child_mask & (1 << oct)) != 0 {
-                let child_ptr = n.first_child + rank;
-                rank += 1;
-                let child_idx = self.children[child_ptr as usize];
-
-                let nx0 = x0 + if (oct & 1) != 0 { h } else { 0 };
-                let ny0 = y0 + if (oct & 2) != 0 { h } else { 0 };
-                let nz0 = z0 + if (oct & 4) != 0 { h } else { 0 };
-
-                self.walk_leaves(child_idx, nx0, ny0, nz0, h, f);
-            }
-        }
     }
 }
 
@@ -434,12 +384,11 @@ fn splitmix32(mut x: u32) -> u32 {
 /* ==================== Transport Logic ==================== */
 
 #[inline(always)]
-fn wake_neighborhood(scheduler: &mut EventScheduler, n: u32, x: i32, y: i32, z: i32) {
+fn wake_neighborhood(scheduler: &mut CircularScheduler, n: u32, x: i32, y: i32, z: i32) {
     let ni = n as i32;
     let stride_y = n as usize;
     let stride_z = (n * n) as usize;
 
-    // Unroll optimization: Check center bounds once
     if x > 0 && x < ni - 1 && y > 0 && y < ni - 1 && z > 0 && z < ni - 1 {
         // Safe inner volume path
         let base = (x as usize) + (y as usize * stride_y) + (z as usize * stride_z);
@@ -470,7 +419,6 @@ fn wake_neighborhood(scheduler: &mut EventScheduler, n: u32, x: i32, y: i32, z: 
                     if nx < 0 || nx >= ni {
                         continue;
                     }
-
                     let n_idx = (nx as usize) + (ny as usize * stride_y) + (nz as usize * stride_z);
                     scheduler.wake_neighbor(n_idx);
                 }
@@ -482,7 +430,7 @@ fn wake_neighborhood(scheduler: &mut EventScheduler, n: u32, x: i32, y: i32, z: 
 #[inline]
 fn transport_solid(
     grid: &mut [u16],
-    scheduler: &mut EventScheduler,
+    scheduler: &mut CircularScheduler,
     n: u32,
     idx: usize,
     pos: IVec3,
@@ -490,14 +438,13 @@ fn transport_solid(
 ) -> u32 {
     let stride_y = n as usize;
 
-    // 1. Fall Down (Gravity) - Priority #1
+    // 1. Fall Down (Gravity)
     if pos.y > 0 {
         let down_idx = idx - stride_y;
         let target = grid[down_idx];
         let target_ty = ca16::ty_raw(target);
 
         if target_ty == 0 || target_ty == 4 {
-            // Swap (0=Air) or displace Water (4)
             grid[down_idx] = p;
             grid[idx] = target;
 
@@ -513,7 +460,6 @@ fn transport_solid(
     let hash = splitmix32(idx as u32);
     let rot = (hash & 7) as usize;
 
-    // Precomputed directions
     const DIRS_X: [i32; 8] = [1, -1, 0, 0, 1, -1, 1, -1];
     const DIRS_Z: [i32; 8] = [0, 0, 1, -1, 1, 1, -1, -1];
 
@@ -524,11 +470,9 @@ fn transport_solid(
         let i = (k + rot) & 7;
         let dx = DIRS_X[i];
         let dz = DIRS_Z[i];
-
         let nx = pos.x + dx;
         let nz = pos.z + dz;
 
-        // Bounds check
         if nx < 0 || nx >= ni || nz < 0 || nz >= ni {
             continue;
         }
@@ -554,7 +498,7 @@ fn transport_solid(
 #[inline]
 fn transport_water(
     grid: &mut [u16],
-    scheduler: &mut EventScheduler,
+    scheduler: &mut CircularScheduler,
     n: u32,
     idx: usize,
     pos: IVec3,
@@ -625,7 +569,6 @@ fn transport_water(
                 continue;
             }
 
-            // Manual offset calculation to avoid mul/div in loop
             let dir_offset = (DIRS_X[i] as isize) + (DIRS_Z[i] as isize * stride_z as isize);
             let diag_idx = (idx as isize - stride_y as isize + dir_offset) as usize;
 
@@ -660,7 +603,6 @@ fn transport_water(
         let ni = n as i32;
         let stride_z_isize = stride_z as isize;
 
-        // Stack allocated buffers for equalization participants
         let mut n_indices = [0usize; 8];
         let mut n_qtys = [0i32; 8];
         let mut n_is_air = [false; 8];
@@ -668,7 +610,6 @@ fn transport_water(
         let mut total_mass = q;
         let mut participants = 1;
 
-        // Relative offsets for the 8 neighbors on same plane
         let offsets = [
             1,
             -1,
@@ -680,13 +621,12 @@ fn transport_water(
             -1 - stride_z_isize,
         ];
 
-        // Bounds logic: Check if we are safely away from borders to skip coordinate checks
+        // Fast path check
         let safe = pos.x > 0 && pos.x < ni - 1 && pos.z > 0 && pos.z < ni - 1;
 
         for i in 0..8 {
-            // Boundary checks only if unsafe
             if !safe {
-                // Map i to direction
+                // Map i to direction (replicated logic) to check bounds
                 let (dx, dz) = match i {
                     0 => (1, 0),
                     1 => (-1, 0),
@@ -760,7 +700,7 @@ fn transport_water(
                                 (nq + move_amt) as u16,
                             );
 
-                            // Reconstruct coords for waking only when necessary
+                            // Wake neighbor logic simplified
                             let rem = nidx % stride_z;
                             let nx = (rem % stride_y) as i32;
                             let nz = (nidx / stride_z) as i32;
@@ -785,65 +725,46 @@ fn transport_water(
     (initial_q - q) as u32
 }
 
-/// A view into the 3x3x3 neighborhood (26 neighbors).
-pub struct NeighborView<'a> {
-    pub neighbors: &'a [u16; 26],
+/// Precomputed summary of the 26 neighbors to avoid repetitive scans in rules.
+#[derive(Default, Clone, Copy)]
+pub struct NeighborhoodSummary {
+    pub counts_by_type: [u8; 8], // How many of each type (Air=0, Stone=1...)
+    pub above_counts: [u8; 8],   // How many of each type in the layer above (dy=+1)
+    pub same_counts: [u8; 8],    // How many of each type in the same layer (dy=0)
+    // Specific state tracking for Dirt/Veget could be added here if needed,
+    // but usually type is enough for fast paths.
+    // For DIRT(3) logic, we need specifics:
+    pub dirt_state_2: u8,
+    pub dirt_state_3: u8,
 }
 
-impl<'a> NeighborView<'a> {
+impl NeighborhoodSummary {
     #[inline(always)]
-    pub fn count_type(&self, ty_id: u16) -> usize {
-        // Linear scan over small array is fast
-        let mut c = 0;
-        for &v in self.neighbors {
-            if ca16::ty_raw(v) == ty_id {
-                c += 1;
-            }
-        }
-        c
-    }
+    pub fn add(&mut self, v: u16, dy: isize) {
+        let ty = ca16::ty_raw(v) as usize;
+        let st = ca16::subtype(v);
 
-    #[inline(always)]
-    pub fn count_above(&self, ty_id: u16) -> usize {
-        let mut c = 0;
-        // Slice explicit for bounds check elimination
-        if let Some(slice) = self.neighbors.get(17..26) {
-            for &v in slice {
-                if ca16::ty_raw(v) == ty_id {
-                    c += 1;
-                }
-            }
-        }
-        c
-    }
+        self.counts_by_type[ty] += 1;
 
-    #[inline(always)]
-    pub fn count_same_height(&self, ty_id: u16) -> usize {
-        let mut c = 0;
-        if let Some(slice) = self.neighbors.get(9..17) {
-            for &v in slice {
-                if ca16::ty_raw(v) == ty_id {
-                    c += 1;
-                }
-            }
+        if dy == 1 {
+            self.above_counts[ty] += 1;
+        } else if dy == 0 {
+            self.same_counts[ty] += 1;
         }
-        c
-    }
 
-    #[inline(always)]
-    pub fn count_state(&self, ty_id: u16, state: u16) -> usize {
-        let mut c = 0;
-        for &v in self.neighbors {
-            if ca16::ty_raw(v) == ty_id && ca16::subtype(v) == state {
-                c += 1;
+        if ty == 2 {
+            // DIRT
+            if st == 2 {
+                self.dirt_state_2 += 1;
+            } else if st == 3 {
+                self.dirt_state_3 += 1;
             }
         }
-        c
     }
 }
 
 #[macro_export]
-macro_rules! define_automata {
+macro_rules! define_automata_optimized {
     (
         types { $($ty_name:ident = $ty_val:expr),* $(,)? }
         rules($neigh_var:ident) {
@@ -858,10 +779,9 @@ macro_rules! define_automata {
         }
 
         #[inline(always)]
-        pub fn check_rules(current: u16, neighbors_raw: &[u16; 26]) -> Option<RuleResult> {
+        pub fn check_rules_optimized(current: u16, $neigh_var: &NeighborhoodSummary) -> Option<RuleResult> {
             let ty = ca16::ty_raw(current);
             let state = ca16::subtype(current);
-            let $neigh_var = NeighborView { neighbors: neighbors_raw };
 
             $(
                 if ty == $from_ty {
@@ -883,32 +803,33 @@ macro_rules! define_automata {
     };
 }
 
-define_automata! {
+define_automata_optimized! {
     types {
         AIR = 0, STONE = 1, DIRT = 2, VEGET = 3, WATER = 4
     }
-    rules(neighbors) {
-        DIRT(0) -> VEGET(0) after 30 if neighbors.count_above(AIR) > 0;
-        VEGET(1) -> DIRT(2) after 2 if neighbors.count_same_height(WATER) > 0;
-        VEGET(0) -> VEGET(1) after 5 if neighbors.count_above(AIR) > 0;
-        VEGET(0) -> VEGET(2) after 5 if neighbors.count_above(WATER) > 0;
-        VEGET(1) -> VEGET(3) after 20 if neighbors.count_type(VEGET) < 4;
+    rules(n) {
+        // Optimizing access: use n.above_counts[AIR as usize] instead of scanning
+        DIRT(0) -> VEGET(0) after 30 if n.above_counts[AIR as usize] > 0;
+        VEGET(1) -> DIRT(2) after 2 if n.same_counts[WATER as usize] > 0;
+        VEGET(0) -> VEGET(1) after 5 if n.above_counts[AIR as usize] > 0;
+        VEGET(0) -> VEGET(2) after 5 if n.above_counts[WATER as usize] > 0;
+        VEGET(1) -> VEGET(3) after 20 if n.counts_by_type[VEGET as usize] < 4;
         VEGET(1) -> VEGET(1) after 40;
-        VEGET(2) -> VEGET(2) after 40 if neighbors.count_above(WATER) > 0;
+        VEGET(2) -> VEGET(2) after 40 if n.above_counts[WATER as usize] > 0;
         VEGET(3) -> VEGET(3) after 40;
         VEGET(4) -> VEGET(4) after 40;
         VEGET(5) -> VEGET(5) after 40;
         VEGET(_) -> VEGET(0) after 50;
         VEGET(0) -> DIRT(0) after 10;
-        STONE(_) -> DIRT(0) after 40 if neighbors.count_above(AIR) > 0 && neighbors.count_type(WATER) > 0;
-        DIRT(1) -> STONE(0) after 30 if neighbors.count_above(STONE) > 0 || neighbors.count_above(DIRT) > 0;
-        DIRT(2) -> DIRT(3) after 10 if neighbors.count_state(DIRT, 3) > 2;
-        DIRT(3) -> DIRT(2) after 10 if neighbors.count_state(DIRT, 2) > 4;
-        DIRT(2) -> DIRT(3) after 45 if neighbors.count_above(WATER) > 0;
-        DIRT(0) -> DIRT(1) after 5 if neighbors.count_above(WATER) > 0;
-        DIRT(1) -> DIRT(2) after 20 if neighbors.count_type(WATER) > 4;
-        DIRT(0) -> DIRT(2) after 5 if neighbors.count_same_height(WATER) > 0;
-        DIRT(1) -> DIRT(0) after 10 if neighbors.count_above(AIR) > 0;
-        DIRT(3) -> DIRT(2) after 10 if neighbors.count_above(AIR) > 0;
+        STONE(_) -> DIRT(0) after 40 if n.above_counts[AIR as usize] > 0 && n.counts_by_type[WATER as usize] > 0;
+        DIRT(1) -> STONE(0) after 30 if n.above_counts[STONE as usize] > 0 || n.above_counts[DIRT as usize] > 0;
+        DIRT(2) -> DIRT(3) after 10 if n.dirt_state_3 > 2;
+        DIRT(3) -> DIRT(2) after 10 if n.dirt_state_2 > 4;
+        DIRT(2) -> DIRT(3) after 45 if n.above_counts[WATER as usize] > 0;
+        DIRT(0) -> DIRT(1) after 5 if n.above_counts[WATER as usize] > 0;
+        DIRT(1) -> DIRT(2) after 20 if n.counts_by_type[WATER as usize] > 4;
+        DIRT(0) -> DIRT(2) after 5 if n.same_counts[WATER as usize] > 0;
+        DIRT(1) -> DIRT(0) after 10 if n.above_counts[AIR as usize] > 0;
+        DIRT(3) -> DIRT(2) after 10 if n.above_counts[AIR as usize] > 0;
     }
 }

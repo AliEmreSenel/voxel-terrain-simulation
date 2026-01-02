@@ -3,7 +3,7 @@ use std::hint::black_box;
 use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion, Throughput};
 use glam::IVec3;
 use svo_gpu::ca::ca16::{self, CellType};
-use svo_gpu::svo::{EventScheduler, SimulationWorkspace, Svo};
+use svo_gpu::svo::{CircularScheduler, SimulationWorkspace, Svo};
 
 // =========================================================================
 // BENCHMARK 1: SCHEDULER STRESS TEST
@@ -18,7 +18,7 @@ fn bench_scheduler(c: &mut Criterion) {
 
         group.bench_with_input(BenchmarkId::from_parameter(count), &count, |b, &n| {
             b.iter(|| {
-                let mut scheduler = EventScheduler::new();
+                let mut scheduler = CircularScheduler::new();
 
                 // 1. Fill the scheduler (simulating a busy tick)
                 // We scatter delays to test the HashMap bucket distribution
@@ -30,7 +30,7 @@ fn bench_scheduler(c: &mut Criterion) {
 
                 // 2. Pop the immediate batch (T=0)
                 // This measures how fast we can retrieve ready events
-                black_box(scheduler.pop_batch());
+                black_box(scheduler.collect_batch(&mut Vec::new()));
             })
         });
     }
@@ -106,7 +106,7 @@ fn bench_partial_updates(c: &mut Criterion) {
             let mut run_ws = SimulationWorkspace::new();
             run_ws.ensure_size(size as usize);
             run_ws.current.copy_from_slice(&bench_ws.current);
-            run_ws.scheduler = EventScheduler::new();
+            run_ws.scheduler = CircularScheduler::new();
 
             // Re-queue the active region events manually for the bench
             // (Simulating the state of the scheduler at the start of the tick)
@@ -138,7 +138,7 @@ fn bench_partial_updates(c: &mut Criterion) {
             let mut run_ws = SimulationWorkspace::new();
             run_ws.ensure_size(size as usize);
             run_ws.current.copy_from_slice(&bench_ws.current);
-            run_ws.scheduler = EventScheduler::new(); // Reset
+            run_ws.scheduler = CircularScheduler::new(); // Reset
 
             // Re-queue events
             let center = size / 2;

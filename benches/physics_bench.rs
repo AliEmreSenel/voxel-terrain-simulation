@@ -2,7 +2,7 @@ use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion, Through
 use glam::IVec3;
 use std::hint::black_box;
 use svo_gpu::ca::ca16::{self, CellType};
-use svo_gpu::svo::{EventScheduler, SimulationWorkspace, Svo};
+use svo_gpu::svo::{CircularScheduler, SimulationWorkspace, Svo};
 
 // =========================================================================
 // CONFIGURATION
@@ -67,7 +67,7 @@ fn setup_unstable_svo(size: u32, seed: u64) -> (Svo, SimulationWorkspace) {
     );
 
     // Reset scheduler to ensure clean state
-    workspace.scheduler = EventScheduler::new();
+    workspace.scheduler = CircularScheduler::new();
 
     (svo, workspace)
 }
