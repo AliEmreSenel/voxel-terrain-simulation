@@ -1,12 +1,23 @@
 // --- Perlin World ---
 
+use clap::Args;
 use noise::{NoiseFn, Perlin};
 
 use crate::{
     ca::ca16::{self, CellType},
     svo::VoxelSource,
     utils::spread_bits,
+    GlobalConfig,
 };
+
+#[derive(Args, Debug, Clone)]
+pub struct Config {
+    #[arg(long, default_value_t = 1.0)]
+    pub terrain_scale: f64,
+
+    #[arg(long, default_value_t = 0.25)]
+    pub height_fraction: f64,
+}
 
 pub struct PerlinWorld {
     pub requested_size: u32,
@@ -17,6 +28,15 @@ pub struct PerlinWorld {
     pub height_lacunarity: f64,
     h2d: Perlin,
     c3d: Perlin,
+}
+
+pub fn create(global: &GlobalConfig, local: &Config) -> PerlinWorld {
+    PerlinWorld::new(
+        global.size,
+        global.seed,
+        local.terrain_scale,
+        local.height_fraction,
+    )
 }
 
 impl PerlinWorld {

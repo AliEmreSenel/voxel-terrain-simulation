@@ -9,8 +9,9 @@ use std::{
 };
 use svo_gpu::{
     ca::StepStats,
-    svo::{build_svo_par, BuildProgress, SimulationWorkspace},
-    world_gen::{debug::DebugWorld, perlin::PerlinWorld, tectonic::RiverValleyWorld},
+    svo::{BuildProgress, SimulationWorkspace},
+    worlds::{WorldKind, WorldParams},
+    GlobalConfig,
 };
 use winit::event_loop::EventLoop;
 
@@ -22,45 +23,28 @@ enum SimCommand {
     Stop,
 }
 
-#[derive(clap::ValueEnum, Clone, Debug)]
-enum WorldKind {
-    Tectonic,
-    Perlin,
-    Debug,
-}
-
 #[derive(Parser, Debug)]
 #[command(
     name = "svo_gpu",
     about = "Sparse Voxel Octree builder + GPU raycaster"
 )]
 struct Cli {
-    #[arg(value_name = "SIZE", default_value_t = 10_000)]
-    size: u32,
-    #[arg(long, value_enum, default_value_t = WorldKind::Perlin)]
-    world: WorldKind,
-    #[arg(long, default_value_t = 1337)]
-    seed: u32,
-    #[arg(long, default_value_t = 0.002)]
-    terrain_scale: f64,
-    #[arg(long, default_value_t = 0.5)]
-    height_fraction: f64,
+    #[command(flatten)]
+    pub global: GlobalConfig,
     #[arg(long, default_value_t = false)]
     disable_simulation: bool,
-    #[arg(long, default_value_t = 1)]
-    debug_stone_thickness: u32,
-    #[arg(long, default_value_t = 40)]
-    debug_sphere_count: u32,
-    #[arg(long, default_value_t = 8)]
-    debug_min_radius: u32,
-    #[arg(long, default_value_t = 24)]
-    debug_max_radius: u32,
     #[arg(long, default_value_t = false)]
     quiet: bool,
     #[arg(long, default_value_t = 1280)]
     width: u32,
     #[arg(long, default_value_t = 720)]
     height: u32,
+
+    #[arg(long, value_enum, default_value_t = WorldKind::Perlin)]
+    pub world: WorldKind,
+
+    #[command(flatten)]
+    pub world_params: WorldParams,
 }
 
 // ==================================================================================
@@ -85,32 +69,10 @@ fn main() {
         None
     };
 
-    let mut prog = BuildProgress::new();
     let t0 = Instant::now();
-    let svo = match cli.world {
-        WorldKind::Perlin => build_svo_par(
-            &PerlinWorld::new(cli.size, cli.seed, cli.terrain_scale, cli.height_fraction),
-            cli.size,
-            &mut prog,
-        ),
-        WorldKind::Debug => build_svo_par(
-            &DebugWorld::new(
-                cli.size,
-                cli.seed,
-                cli.debug_stone_thickness,
-                cli.debug_sphere_count,
-                cli.debug_min_radius,
-                cli.debug_max_radius,
-            ),
-            cli.size,
-            &mut prog,
-        ),
-        WorldKind::Tectonic => build_svo_par(
-            &RiverValleyWorld::new(cli.size, cli.seed),
-            cli.size,
-            &mut prog,
-        ),
-    };
+    let mut prog = BuildProgress::new();
+
+    let svo = cli.world.build(&cli.global, &cli.world_params, &mut prog);
 
     if let Some(b) = spinner {
         b.finish_with_message(format!(
@@ -193,4 +155,3 @@ fn main() {
     // 4. Run Loop
     event_loop.run_app(&mut app).unwrap();
 }
-

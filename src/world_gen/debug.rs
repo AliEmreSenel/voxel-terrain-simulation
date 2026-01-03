@@ -1,3 +1,5 @@
+use crate::GlobalConfig;
+use clap::Args;
 use noise::{NoiseFn, Perlin};
 
 use crate::{
@@ -28,6 +30,18 @@ struct SpatialGrid {
     cell_indices: Vec<u32>,
 }
 
+#[derive(Args, Debug, Clone)]
+pub struct Config {
+    #[arg(long, default_value_t = 1)]
+    pub stone_thickness: u32,
+    #[arg(long, default_value_t = 40)]
+    pub sphere_count: u32,
+    #[arg(long, default_value_t = 8)]
+    pub min_radius: u32,
+    #[arg(long, default_value_t = 24)]
+    pub max_radius: u32,
+}
+
 pub struct DebugWorld {
     pub requested_size: u32,
     pub stone_thickness: u32,
@@ -37,6 +51,16 @@ pub struct DebugWorld {
     shape_noise: Perlin,
 }
 
+pub fn create(global: &GlobalConfig, local: &Config) -> DebugWorld {
+    DebugWorld::new(
+        global.size,
+        global.seed,
+        local.stone_thickness,
+        local.sphere_count,
+        local.min_radius,
+        local.max_radius,
+    )
+}
 // --- DebugWorld Implementation ---
 
 impl DebugWorld {

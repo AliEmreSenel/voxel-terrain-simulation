@@ -1,7 +1,7 @@
 // svo.rs
 use crate::ca::ca16;
 use crate::utils::decode_morton_32;
-use crate::world_gen::perlin::PerlinWorld;
+use crate::worlds::perlin::PerlinWorld;
 use glam::IVec3;
 use log::debug;
 use rayon::join;

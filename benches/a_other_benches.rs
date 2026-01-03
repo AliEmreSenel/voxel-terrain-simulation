@@ -19,6 +19,7 @@ fn bench_scheduler(c: &mut Criterion) {
         group.bench_with_input(BenchmarkId::from_parameter(count), &count, |b, &n| {
             b.iter(|| {
                 let mut scheduler = CircularScheduler::new();
+                scheduler.ensure_capacity(count);
 
                 // 1. Fill the scheduler (simulating a busy tick)
                 // We scatter delays to test the HashMap bucket distribution
@@ -48,7 +49,6 @@ fn setup_local_activity(size: u32) -> (Svo, SimulationWorkspace) {
 
     // 1. Fill background with static AIR/STONE (Stable)
     // No updates will happen here naturally.
-    let len = ws.current.len();
     ws.current.fill(0); // All Air
 
     // 2. Create a small "Active Region" in the center (e.g., 16x16x16 block of falling sand)
@@ -106,7 +106,6 @@ fn bench_partial_updates(c: &mut Criterion) {
             let mut run_ws = SimulationWorkspace::new();
             run_ws.ensure_size(size as usize);
             run_ws.current.copy_from_slice(&bench_ws.current);
-            run_ws.scheduler = CircularScheduler::new();
 
             // Re-queue the active region events manually for the bench
             // (Simulating the state of the scheduler at the start of the tick)
@@ -138,7 +137,6 @@ fn bench_partial_updates(c: &mut Criterion) {
             let mut run_ws = SimulationWorkspace::new();
             run_ws.ensure_size(size as usize);
             run_ws.current.copy_from_slice(&bench_ws.current);
-            run_ws.scheduler = CircularScheduler::new(); // Reset
 
             // Re-queue events
             let center = size / 2;
