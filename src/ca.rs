@@ -291,65 +291,71 @@ define_automata! {
     neighborhood: Neighborhood as n,
     rules {
         Water {
-            // Gravity: Try to fall down if Air or Non-Full Fluid
             _ => Transfer(0, -1, 0) after 1
-                if n.get_ty(0, -1, 0) == mat::Air::ID || (n.get_ty(0, -1, 0) == mat::Water::ID && n.get_qty(0, -1, 0) < mat::QTY_MAX);
+                if n.get_ty(0, -1, 0) == mat::Air::ID
+                || (n.get_ty(0, -1, 0) == mat::Water::ID && n.get_qty(0, -1, 0) < mat::QTY_MAX);
 
-            // Spread: If gravity fails, spread laterally
             _ => Spread after 1;
 
-            // Interaction: Wet dirt becomes Mud
             _ => Interact(0, -1, 0, Dirt(MUD)) after 5
                 if n.get(0, -1, 0) == mat::Dirt::new(mat::Dirt::DRY, 0);
+
+            _ => Air after 5
+                if n.counts[mat::Water::ID as usize] < 2
+                && n.above[mat::Air::ID as usize] > 0;
         }
 
         Stone {
-            _ => Move(0, -1, 0) after 2 if n.below_is_empty;
-            // Erosion
-            _ => Dirt(DRY) after 40 if n.above[mat::Air::ID as usize] > 0 && n.counts[mat::Water::ID as usize] > 0;
+            _ => Move(0, -1, 0) after 1 if n.below_is_empty;
+
+            _ => Dirt(DRY) after 40
+                if n.above[mat::Air::ID as usize] > 0
+                && n.counts[mat::Water::ID as usize] > 0;
         }
 
         Dirt {
-            // General Physics
             _ => Move(0, -1, 0) after 1 if n.below_is_empty;
 
             // Sand Special Physics (Displacement)
-            SAND => Move(1, -1, 0)  chance 1/4 if n.below_is_solid && n.get_ty(1, -1, 0) == mat::Air::ID;
-            SAND => Move(-1, -1, 0) chance 1/4 if n.below_is_solid && n.get_ty(-1, -1, 0) == mat::Air::ID;
-            SAND => Move(0, -1, 1)  chance 1/4 if n.below_is_solid && n.get_ty(0, -1, 1) == mat::Air::ID;
-            SAND => Move(0, -1, -1) chance 1/4 if n.below_is_solid && n.get_ty(0, -1, -1) == mat::Air::ID;
+            _ => Move(1, 0, 0)  chance 1/8 if n.below_is_solid && n.get_ty(1, 0, 0) == mat::Air::ID;
+            _ => Move(-1, 0, 0) chance 1/8 if n.below_is_solid && n.get_ty(-1, 0, 0) == mat::Air::ID;
+            _ => Move(0, 0, 1)  chance 1/8 if n.below_is_solid && n.get_ty(0, 0, 1) == mat::Air::ID;
+            _ => Move(0, 0, -1) chance 1/8 if n.below_is_solid && n.get_ty(0, 0, -1) == mat::Air::ID;
 
-            // Transformations
-            DRY    => Veget(DECAY) after 30 if n.above[mat::Air::ID as usize] > 0;
-            DRY    => Dirt(MUD)    after 5  if n.above[mat::Water::ID as usize] > 0;
-            DRY    => Dirt(SAND)   after 5  if n.same[mat::Water::ID as usize] > 0;
+            DRY  => Veget(DECAY) after 30 if n.above[mat::Air::ID as usize] > 0;
+            DRY  => Dirt(MUD)    after 5  if n.above[mat::Water::ID as usize] > 0;
+            DRY  => Dirt(MUD)    after 5  if n.same[mat::Water::ID as usize] > 0;
 
-            MUD    => Stone(0)     after 30 if n.above[mat::Stone::ID as usize] > 0 || n.above[mat::Dirt::ID as usize] > 0;
-            MUD    => Dirt(SAND)   after 20 if n.counts[mat::Water::ID as usize] > 4;
-            MUD    => Dirt(DRY)    after 10 if n.above[mat::Air::ID as usize] > 0;
+            MUD  => Stone(0)     after 30 if n.above[mat::Stone::ID as usize] > 0 || n.above[mat::Dirt::ID as usize] > 0;
+            MUD  => Dirt(DRY)    after 10 if n.above[mat::Air::ID as usize] > 0 && n.same[mat::Water::ID as usize] == 0;
 
-            GRAVEL => Dirt(SAND)   after 10 if n.count(mat::Dirt::ID, mat::Dirt::SAND) > 4;
-            GRAVEL => Dirt(SAND)   after 10 if n.above[mat::Air::ID as usize] > 0;
-
-            SAND   => Dirt(GRAVEL) after 45 if n.above[mat::Water::ID as usize] > 0;
+            SAND => Dirt(MUD)    after 120 if n.counts[mat::Water::ID as usize] > 10;
+            SAND => Dirt(DRY)    after 400 if n.counts[mat::Veget::ID as usize] > 0 && n.same[mat::Water::ID as usize] == 0;
         }
 
         Veget {
+            _ => Move(0, -1, 0) after 1 if n.below_is_empty;
+
+            _ => Move(1, -1, 0)  chance 1/4 if n.below_is_solid && n.get_ty(1, -1, 0) == mat::Air::ID;
+            _ => Move(-1, -1, 0) chance 1/4 if n.below_is_solid && n.get_ty(-1, -1, 0) == mat::Air::ID;
+            _ => Move(0, -1, 1)  chance 1/4 if n.below_is_solid && n.get_ty(0, -1, 1) == mat::Air::ID;
+            _ => Move(0, -1, -1) chance 1/4 if n.below_is_solid && n.get_ty(0, -1, -1) == mat::Air::ID;
 
             GROW1     => Dirt(SAND)       after 2  if n.same[mat::Water::ID as usize] > 0;
             GROW1     => Veget(SHRUB)     after 20 if n.counts[mat::Veget::ID as usize] < 4;
-            GROW1     => Veget(GROW1)     after 40; // Idle
+            GROW1     => Veget(GROW1)     after 40;
 
             DECAY     => Veget(GROW1)     after 5  if n.above[mat::Air::ID as usize] > 0;
             DECAY     => Veget(SEA_GRASS) after 5  if n.above[mat::Water::ID as usize] > 0;
             DECAY     => Dirt(DRY)        after 10;
 
             SEA_GRASS => Veget(SEA_GRASS) after 40 if n.above[mat::Water::ID as usize] > 0;
-            SHRUB     => Veget(SHRUB)     after 40; // Idle
-            LOG       => Veget(LOG)       after 40; // Idle
-            LEAF      => Veget(LEAF)      after 40; // Idle
+            SEA_GRASS => Dirt(DRY)        after 40 if n.counts[mat::Water::ID as usize] <= 2;
 
-            // Catch-all decay
+            SHRUB     => Veget(SHRUB)     after 40;
+            LOG       => Veget(LOG)       after 40;
+            LEAF      => Veget(LEAF)      after 40;
+
             _         => Veget(DECAY)     after 50;
         }
     }
@@ -455,10 +461,13 @@ impl Svo {
             stats.scheduled_count = workspace.processing_queue.len() as u32;
             let current_tick = workspace.scheduler.current_tick;
 
-            // Read-only reference for neighborhood lookups
-            let current_grid = &workspace.current;
+            // bottom-up ordering to reduce shear
+            workspace.processing_queue.sort_unstable_by_key(|&idx| {
+                let rem = idx % stride_z;
+                let y = rem / stride_y;
+                (y, idx)
+            });
 
-            // Temporarily unpack workspace to split borrows
             let SimulationWorkspace {
                 ref mut next,
                 ref mut scheduler,
@@ -486,9 +495,11 @@ impl Svo {
                 let y = (rem / stride_y) as i32;
                 let x = (rem % stride_y) as i32;
 
-                // Build Neighborhood
                 let mut neighborhood = Neighborhood::default();
-                fill_neighborhood(&mut neighborhood, current_grid, n as i32, x, y, z);
+                {
+                    let grid_view: &[u16] = &*next;
+                    fill_neighborhood(&mut neighborhood, grid_view, n as i32, x, y, z);
+                }
 
                 // Run Rules
                 if let Some(res) = check_rules(
