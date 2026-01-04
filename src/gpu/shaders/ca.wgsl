@@ -2,9 +2,9 @@
 // CA decode helpers (u16: [type:3 | subtype:4 | qty:9])
 // ==========================================================
 
-const QTY_BITS     : u32 = 9u;
+const QTY_BITS     : u32 = 4u;
 const SUBTYPE_BITS : u32 = 4u;
-const TYPE_BITS    : u32 = 3u;
+const TYPE_BITS    : u32 = 8u;
 
 const QTY_MASK     : u32 = (1u << QTY_BITS) - 1u;     // 0x01FF
 const SUBTYPE_MASK : u32 = (1u << SUBTYPE_BITS) - 1u; // 0x000F

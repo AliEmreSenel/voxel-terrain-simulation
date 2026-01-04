@@ -8,8 +8,8 @@ use std::{
     time::{Duration, Instant},
 };
 use svo_gpu::{
-    ca::StepStats,
-    svo::{BuildProgress, SimulationWorkspace},
+    ca::{SimulationWorkspace, StepStats},
+    svo::BuildProgress,
     worlds::{WorldKind, WorldParams},
     GlobalConfig,
 };

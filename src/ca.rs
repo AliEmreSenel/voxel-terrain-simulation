@@ -1,6 +1,4 @@
 // ca.rs
-use crate::svo::CircularScheduler;
-use crate::svo::SimulationWorkspace;
 use crate::svo::Svo;
 use glam::IVec3;
 
@@ -9,7 +7,6 @@ use glam::IVec3;
 #[macro_export]
 macro_rules! define_voxel_registry {
     (
-        settings { type_bits: $type_bits:expr, subtype_bits: $subtype_bits:expr },
         materials {
             $(
                 $name:ident = $id:expr => {
@@ -22,15 +19,18 @@ macro_rules! define_voxel_registry {
         }
     ) => {
         pub mod ca16 {
-            pub const TYPE_BITS: u16 = $type_bits;
-            pub const SUBTYPE_BITS: u16 = $subtype_bits;
-            pub const QTY_BITS: u16 = 16 - TYPE_BITS - SUBTYPE_BITS;
+            // --- Hardcoded Bit Layout ---
+            pub const TYPE_BITS: u16 = 8;
+            pub const SUBTYPE_BITS: u16 = 4;
+            pub const QTY_BITS: u16 = 16 - TYPE_BITS - SUBTYPE_BITS; // 4 bits
+
             pub const TOTAL_VARIANTS: usize = 1 << (TYPE_BITS + SUBTYPE_BITS);
             pub const MAX_TYPES: usize = 1 << TYPE_BITS;
             pub const QTY_MAX: u16 = (1u16 << QTY_BITS) - 1;
             pub const QTY_MASK: u16 = (1u16 << QTY_BITS) - 1;
-            const SUBTYPE_MASK: u16 = (1u16 << SUBTYPE_BITS) - 1;
-            const TYPE_MASK: u16 = (1u16 << TYPE_BITS) - 1;
+            pub const SUBTYPE_MASK: u16 = (1u16 << SUBTYPE_BITS) - 1;
+            pub const TYPE_MASK: u16 = (1u16 << TYPE_BITS) - 1;
+
             const SUBTYPE_SHIFT: u16 = QTY_BITS;
             const TYPE_SHIFT: u16 = QTY_BITS + SUBTYPE_BITS;
 
@@ -51,12 +51,7 @@ macro_rules! define_voxel_registry {
                     $( $( pub const $sub_name: u16 = $sub_val; )* )?
 
                     #[inline(always)] pub fn matches(v: u16) -> bool { ty_raw(v) == ID }
-
                     #[inline(always)] pub fn new(subtype: u16, qty: u16) -> u16 { pack(CellType::$name, subtype, qty) }
-
-                    #[inline(always)] pub fn is_subtype(v: u16, s: u16) -> bool {
-                        ty_raw(v) == ID && subtype(v) == s
-                    }
                 }
             )*
 
@@ -70,8 +65,9 @@ macro_rules! define_voxel_registry {
                     while i < max_sub { p[base_idx + i] = $base_color; i += 1; }
                     $( $(
                         $(
-                        let sub_idx = base_idx + ($sub_val as usize);
-                        p[sub_idx] = $sub_color; )?
+                            let sub_idx = base_idx + ($sub_val as usize);
+                            p[sub_idx] = $sub_color;
+                        )?
                     )* )?
                 } )*
                 p
@@ -93,13 +89,43 @@ macro_rules! check_subtype_match {
         $val == mat::$ty::$id
     };
 }
+
 #[macro_export]
-macro_rules! expand_subtype_val {
+macro_rules! expand_rule_subtype {
     ($ty:ident, $lit:literal) => {
         $lit
     };
     ($ty:ident, $id:ident) => {
         mat::$ty::$id
+    };
+    ($ty:ident, ) => {
+        0
+    };
+}
+
+#[macro_export]
+macro_rules! parse_rule_action {
+    (Move, $($args:tt)*) => {
+        { let arr = [ $($args)* ]; RuleAction::Move(IVec3::new(arr[0], arr[1], arr[2])) }
+    };
+    (Transfer, $($args:tt)*) => {
+        { let arr = [ $($args)* ]; RuleAction::Transfer(IVec3::new(arr[0], arr[1], arr[2])) }
+    };
+    (Spread, $($args:tt)*) => { RuleAction::Spread };
+    (Interact, $dx:expr, $dy:expr, $dz:expr, $target_ty:ident $( ( $($target_args:tt)* ) )? ) => {
+        {
+            let new_st = 0 + expand_rule_subtype!($target_ty, $($($target_args)*)?);
+            RuleAction::Interact(
+                IVec3::new($dx, $dy, $dz),
+                mat::pack_raw(mat::$target_ty::ID, new_st as u16, 0)
+            )
+        }
+    };
+    ($ty:ident, $($args:tt)*) => {
+        {
+            let new_st = 0 + expand_rule_subtype!($ty, $($args)*);
+            RuleAction::Set(mat::pack_raw(mat::$ty::ID, new_st as u16, 0))
+        }
     };
 }
 
@@ -108,73 +134,121 @@ macro_rules! define_automata {
     (
         registry: $registry:path,
         neighborhood: $neigh_struct:ident as $neigh_var:ident,
-        summary { $( $field_name:ident : $field_type:ty ),* $(,)? }
         rules {
             $(
-                $src_ty:ident $( ( $src_st:tt ) )? => $dst_ty:ident $( ( $dst_st:tt ) )?
-                $( after $delay:literal )?
-                $( chance 1 / $chance:literal )?
-                $( if $cond:expr )?;
+                $src_ty:ident {
+                    $(
+                        $src_st:tt => $action:ident $( ( $($args:tt)* ) )?
+                        $( after $delay:literal )?
+                        $( chance 1 / $chance:literal )?
+                        $( if $cond:expr )?;
+                    )*
+                }
             )*
         }
     ) => {
         use $registry as mat;
 
-        #[derive(Default, Clone, Copy)]
+        #[derive(Clone, Copy)]
         pub struct $neigh_struct {
             pub counts: [u8; mat::MAX_TYPES],
+            pub variant_counts: [u8; mat::TOTAL_VARIANTS],
             pub above: [u8; mat::MAX_TYPES],
             pub same: [u8; mat::MAX_TYPES],
-            $( pub $field_name : $field_type, )*
+            pub below_is_empty: bool,
+            pub below_is_solid: bool,
+            pub neighbors: [u16; 27],
         }
 
-        impl $neigh_struct {
-            #[inline(always)]
-            pub fn add(&mut self, v: u16, dy: isize) {
-                let ty = mat::ty_raw(v) as usize;
-                if ty < mat::MAX_TYPES {
-                    self.counts[ty] += 1;
-                    if dy == 1 { self.above[ty] += 1; }
-                    else if dy == 0 { self.same[ty] += 1; }
+        impl Default for $neigh_struct {
+            fn default() -> Self {
+                Self {
+                    counts: [0; mat::MAX_TYPES],
+                    variant_counts: [0; mat::TOTAL_VARIANTS],
+                    above: [0; mat::MAX_TYPES],
+                    same: [0; mat::MAX_TYPES],
+                    below_is_empty: false,
+                    below_is_solid: false,
+                    neighbors: [0; 27],
                 }
             }
         }
 
+        impl $neigh_struct {
+            #[inline(always)]
+            pub fn add(&mut self, v: u16, dx: isize, dy: isize, dz: isize) {
+                let idx = (dx + 1) + (dy + 1) * 3 + (dz + 1) * 9;
+                self.neighbors[idx as usize] = v;
+
+                let ty = mat::ty_raw(v) as usize;
+                if ty < mat::MAX_TYPES {
+                    self.counts[ty] += 1;
+                    let st = mat::subtype(v) as usize;
+                    let variant_idx = (ty << mat::SUBTYPE_BITS) | st;
+                    if variant_idx < mat::TOTAL_VARIANTS {
+                        self.variant_counts[variant_idx] += 1;
+                    }
+                    if dy == 1 && dx == 0 && dz == 0 { self.above[ty] += 1; }
+                    else if dy == 0 && dz == 0 && dx == 0 { self.same[ty] += 1; }
+                    else if dy == 0 { self.same[ty] += 1; }
+                }
+            }
+
+            #[inline(always)] pub fn count(&self, ty: u16, st: u16) -> u8 {
+                 self.variant_counts[((ty as usize) << mat::SUBTYPE_BITS) | (st as usize)]
+            }
+            #[inline(always)] pub fn get(&self, dx: isize, dy: isize, dz: isize) -> u16 {
+                let idx = (dx + 1) + (dy + 1) * 3 + (dz + 1) * 9;
+                if idx >= 0 && idx < 27 { self.neighbors[idx as usize] } else { 0 }
+            }
+            #[inline(always)] pub fn get_ty(&self, dx: isize, dy: isize, dz: isize) -> u16 { mat::ty_raw(self.get(dx, dy, dz)) }
+            #[inline(always)] pub fn get_qty(&self, dx: isize, dy: isize, dz: isize) -> u16 { mat::qty(self.get(dx, dy, dz)) }
+        }
+
         #[derive(Clone, Copy, Debug)]
-        pub struct RuleResult { pub new_val: u16, pub delay: u32 }
+        pub enum RuleAction {
+            Set(u16),
+            Move(IVec3),
+            Transfer(IVec3),
+            Spread,
+            Interact(IVec3, u16),
+        }
+
+        #[derive(Clone, Copy, Debug)]
+        pub struct RuleResult { pub action: RuleAction, pub delay: u32 }
 
         #[inline(always)]
         pub fn check_rules(current_val: u16, $neigh_var: &$neigh_struct, _rng_seed: u32) -> Option<RuleResult> {
             let ty = mat::ty_raw(current_val);
             let st = mat::subtype(current_val);
 
-            $(
-                if ty == mat::$src_ty::ID {
-                    // Check Subtype Match
-                    let subtype_match = true $( && check_subtype_match!(st, $src_ty, $src_st) )?;
-
-                    if subtype_match {
-                        // Check User Condition
-                        let condition_met = true $( && ($cond) )?;
-
-                        if condition_met {
-                             // Check Chance
-                             let chance_met = true $( && ((_rng_seed % $chance) == 0) )?;
-
-                             if chance_met {
-                                let new_st = 0 $( + expand_subtype_val!($dst_ty, $dst_st) )?;
-                                let delay_val = 0 $( + $delay )?;
-
-                                return Some(RuleResult {
-                                    new_val: mat::$dst_ty::new(new_st as u16, 0),
-                                    delay: delay_val,
-                                });
-                             }
-                        }
+            match ty {
+                $(
+                    mat::$src_ty::ID => {
+                        $(
+                            {
+                                // Subtype Matcher
+                                if check_subtype_match!(st, $src_ty, $src_st) {
+                                    // Condition Matcher
+                                    let condition_met = true $( && ($cond) )?;
+                                    if condition_met {
+                                        // Chance Matcher
+                                        let chance_met = true $( && ((_rng_seed % $chance) == 0) )?;
+                                        if chance_met {
+                                            let delay_val = 0 $( + $delay )?;
+                                            return Some(RuleResult {
+                                                action: parse_rule_action!($action, $($($args)*)?),
+                                                delay: delay_val,
+                                            });
+                                        }
+                                    }
+                                }
+                            }
+                        )*
                     }
-                }
-            )*
-
+                )*
+                _ => {}
+            }
             None
         }
     };
@@ -183,17 +257,16 @@ macro_rules! define_automata {
 /* ==================== 2. REGISTRY DEFINITION ==================== */
 
 define_voxel_registry! {
-    settings { type_bits: 3, subtype_bits: 4 },
     materials {
         Air   = 0 => { color: [0.0, 0.0, 0.0, 0.0] },
         Stone = 1 => { color: [0.5, 0.5, 0.5, 1.0] },
         Dirt  = 2 => {
             color: [0.45, 0.30, 0.15, 1.0],
             subtypes {
-                DRY = 0,
-                MUD  = 1 => color: [0.25, 0.18, 0.13, 1.0],
-                SAND  = 2 => color: [0.82, 0.78, 0.55, 1.0],
-                GRAVEL  = 3 => color: [0.45, 0.45, 0.48, 1.0]
+                DRY    = 0,
+                MUD    = 1 => color: [0.25, 0.18, 0.13, 1.0],
+                SAND   = 2 => color: [0.82, 0.78, 0.55, 1.0],
+                GRAVEL = 3 => color: [0.45, 0.45, 0.48, 1.0]
             }
         },
         Veget = 3 => {
@@ -216,33 +289,69 @@ define_voxel_registry! {
 define_automata! {
     registry: ca16,
     neighborhood: Neighborhood as n,
-    summary {
-        dirt_s2_count: u8,
-        dirt_s3_count: u8
-    }
     rules {
-        Dirt(DRY) => Veget(DECAY) after 30 if n.above[mat::Air::ID as usize] > 0;
-        Veget(GROW1) => Dirt(SAND) after 2 if n.same[mat::Water::ID as usize] > 0;
-        Veget(DECAY) => Veget(GROW1) after 5 if n.above[mat::Air::ID as usize] > 0;
-        Veget(DECAY) => Veget(SEA_GRASS) after 5 if n.above[mat::Water::ID as usize] > 0;
-        Veget(GROW1) => Veget(SHRUB) after 20 if n.counts[mat::Veget::ID as usize] < 4;
-        Veget(GROW1) => Veget(GROW1) after 40;
-        Veget(SEA_GRASS) => Veget(SEA_GRASS) after 40 if n.above[mat::Water::ID as usize] > 0;
-        Veget(SHRUB) => Veget(SHRUB) after 40;
-        Veget(LOG) => Veget(LOG) after 40;
-        Veget(LEAF) => Veget(LEAF) after 40;
-        Veget(_) => Veget(DECAY) after 50;
-        Veget(DECAY) => Dirt(DRY) after 10;
-        Stone(_) => Dirt(DRY) after 40 if n.above[mat::Air::ID as usize] > 0 && n.counts[mat::Water::ID as usize] > 0;
-        Dirt(MUD) => Stone(0) after 30 if n.above[mat::Stone::ID as usize] > 0 || n.above[mat::Dirt::ID as usize] > 0;
-        Dirt(SAND) => Dirt(GRAVEL) after 10 if n.dirt_s3_count > 2;
-        Dirt(GRAVEL) => Dirt(SAND) after 10 if n.dirt_s2_count > 4;
-        Dirt(SAND) => Dirt(GRAVEL) after 45 if n.above[mat::Water::ID as usize] > 0;
-        Dirt(DRY) => Dirt(MUD) after 5 if n.above[mat::Water::ID as usize] > 0;
-        Dirt(MUD) => Dirt(SAND) after 20 if n.counts[mat::Water::ID as usize] > 4;
-        Dirt(DRY) => Dirt(SAND) after 5 if n.same[mat::Water::ID as usize] > 0;
-        Dirt(MUD) => Dirt(DRY) after 10 if n.above[mat::Air::ID as usize] > 0;
-        Dirt(GRAVEL) => Dirt(SAND) after 10 if n.above[mat::Air::ID as usize] > 0;
+        Water {
+            // Gravity: Try to fall down if Air or Non-Full Fluid
+            _ => Transfer(0, -1, 0) after 1
+                if n.get_ty(0, -1, 0) == mat::Air::ID || (n.get_ty(0, -1, 0) == mat::Water::ID && n.get_qty(0, -1, 0) < mat::QTY_MAX);
+
+            // Spread: If gravity fails, spread laterally
+            _ => Spread after 1;
+
+            // Interaction: Wet dirt becomes Mud
+            _ => Interact(0, -1, 0, Dirt(MUD)) after 5
+                if n.get(0, -1, 0) == mat::Dirt::new(mat::Dirt::DRY, 0);
+        }
+
+        Stone {
+            _ => Move(0, -1, 0) after 2 if n.below_is_empty;
+            // Erosion
+            _ => Dirt(DRY) after 40 if n.above[mat::Air::ID as usize] > 0 && n.counts[mat::Water::ID as usize] > 0;
+        }
+
+        Dirt {
+            // General Physics
+            _ => Move(0, -1, 0) after 1 if n.below_is_empty;
+
+            // Sand Special Physics (Displacement)
+            SAND => Move(1, -1, 0)  chance 1/4 if n.below_is_solid && n.get_ty(1, -1, 0) == mat::Air::ID;
+            SAND => Move(-1, -1, 0) chance 1/4 if n.below_is_solid && n.get_ty(-1, -1, 0) == mat::Air::ID;
+            SAND => Move(0, -1, 1)  chance 1/4 if n.below_is_solid && n.get_ty(0, -1, 1) == mat::Air::ID;
+            SAND => Move(0, -1, -1) chance 1/4 if n.below_is_solid && n.get_ty(0, -1, -1) == mat::Air::ID;
+
+            // Transformations
+            DRY    => Veget(DECAY) after 30 if n.above[mat::Air::ID as usize] > 0;
+            DRY    => Dirt(MUD)    after 5  if n.above[mat::Water::ID as usize] > 0;
+            DRY    => Dirt(SAND)   after 5  if n.same[mat::Water::ID as usize] > 0;
+
+            MUD    => Stone(0)     after 30 if n.above[mat::Stone::ID as usize] > 0 || n.above[mat::Dirt::ID as usize] > 0;
+            MUD    => Dirt(SAND)   after 20 if n.counts[mat::Water::ID as usize] > 4;
+            MUD    => Dirt(DRY)    after 10 if n.above[mat::Air::ID as usize] > 0;
+
+            GRAVEL => Dirt(SAND)   after 10 if n.count(mat::Dirt::ID, mat::Dirt::SAND) > 4;
+            GRAVEL => Dirt(SAND)   after 10 if n.above[mat::Air::ID as usize] > 0;
+
+            SAND   => Dirt(GRAVEL) after 45 if n.above[mat::Water::ID as usize] > 0;
+        }
+
+        Veget {
+
+            GROW1     => Dirt(SAND)       after 2  if n.same[mat::Water::ID as usize] > 0;
+            GROW1     => Veget(SHRUB)     after 20 if n.counts[mat::Veget::ID as usize] < 4;
+            GROW1     => Veget(GROW1)     after 40; // Idle
+
+            DECAY     => Veget(GROW1)     after 5  if n.above[mat::Air::ID as usize] > 0;
+            DECAY     => Veget(SEA_GRASS) after 5  if n.above[mat::Water::ID as usize] > 0;
+            DECAY     => Dirt(DRY)        after 10;
+
+            SEA_GRASS => Veget(SEA_GRASS) after 40 if n.above[mat::Water::ID as usize] > 0;
+            SHRUB     => Veget(SHRUB)     after 40; // Idle
+            LOG       => Veget(LOG)       after 40; // Idle
+            LEAF      => Veget(LEAF)      after 40; // Idle
+
+            // Catch-all decay
+            _         => Veget(DECAY)     after 50;
+        }
     }
 }
 
@@ -272,30 +381,29 @@ impl Svo {
             return (self.clone(), StepStats::default());
         }
 
+        // 1. Resize Workspace
+        // IMPORTANT: We do not wipe the scheduler unless the grid size changes.
         workspace.ensure_size(n as usize);
 
         let mut stats = StepStats::default();
-        let mut total_volume = 0;
 
-        // --- 1. Preparation & Reconstruction ---
+        // --- 2. Populate Dense Grid ---
+        // We load the current SVO state into workspace.current to serve as the "Read" buffer.
         workspace.current.fill(0);
-
-        let cur = &mut workspace.current;
         let mut min_b = IVec3::splat(n as i32);
         let mut max_b = IVec3::splat(-1);
         let mut has_content = false;
-
         let stride_y = n as usize;
         let stride_z = (n * n) as usize;
 
         if let Some(root) = self.root {
+            let mut vol = 0;
             self.walk_leaves(root, 0, 0, 0, n, &mut |x0, y0, z0, sz, v| {
                 if ca16::is_air(v) {
                     return;
                 }
                 has_content = true;
-                total_volume += (sz * sz * sz) as u32;
-
+                vol += (sz * sz * sz) as u32;
                 min_b = min_b.min(IVec3::new(x0 as i32, y0 as i32, z0 as i32));
                 max_b = max_b.max(IVec3::new(
                     (x0 + sz) as i32,
@@ -308,26 +416,22 @@ impl Svo {
                     let z_offset = base_idx + dz * stride_z;
                     for dy in 0..sz as usize {
                         let row_start = z_offset + dy * stride_y;
-                        cur[row_start..row_start + sz as usize].fill(v);
+                        workspace.current[row_start..row_start + sz as usize].fill(v);
                     }
                 }
             });
+            stats.total_non_air = vol;
         }
-        stats.total_non_air = total_volume;
 
         if !has_content {
             return (self.clone(), StepStats::default());
         }
 
-        workspace.next.copy_from_slice(cur);
+        // 'next' buffer starts as a copy of current. Mutations happen here.
+        workspace.next.copy_from_slice(&workspace.current);
 
-        // --- DIRTY TRACKING INIT ---
-        let mut dirty_min = IVec3::splat(n as i32);
-        let mut dirty_max = IVec3::splat(-1);
-
-        // --- 2. Event Processing ---
-
-        // Initial schedule for T=0
+        // --- 3. Initial Scheduling (Bootstrap) ---
+        // If this is the very first tick (current_tick == 0), we wake up everything.
         if workspace.scheduler.current_tick == 0 {
             for (idx, &val) in workspace.current.iter().enumerate() {
                 if !ca16::is_air(val) {
@@ -336,20 +440,25 @@ impl Svo {
             }
         }
 
-        // Collect events into the workspace's separate buffer.
+        // --- 4. Process Events ---
         workspace.processing_queue.clear();
+
+        // Collect batch for exactly ONE tick.
         let has_events = workspace
             .scheduler
             .collect_batch(&mut workspace.processing_queue);
-        let current_tick = workspace.scheduler.current_tick;
+
+        let mut dirty_min = IVec3::splat(n as i32);
+        let mut dirty_max = IVec3::splat(-1);
 
         if has_events {
             stats.scheduled_count = workspace.processing_queue.len() as u32;
+            let current_tick = workspace.scheduler.current_tick;
 
-            let ni = n as i32;
-            let current_grid = &workspace.current; // Immutable borrow
+            // Read-only reference for neighborhood lookups
+            let current_grid = &workspace.current;
 
-            // Disjoint mutable borrow of workspace fields
+            // Temporarily unpack workspace to split borrows
             let SimulationWorkspace {
                 ref mut next,
                 ref mut scheduler,
@@ -358,7 +467,9 @@ impl Svo {
             } = workspace;
 
             for &idx in processing_queue {
-                // Verify validity
+                // Validity Check:
+                // If the lookup table says the event is for a different tick,
+                // it means this specific schedule entry was superseded or cancelled.
                 if !scheduler.is_valid_event(idx, current_tick) {
                     continue;
                 }
@@ -369,202 +480,45 @@ impl Svo {
                     continue;
                 }
 
-                if ca16::Water::matches(p) {
-                    continue;
-                }
-
-                // Decode Index
+                // Decode Position
                 let z = (idx / stride_z) as i32;
                 let rem = idx % stride_z;
                 let y = (rem / stride_y) as i32;
                 let x = (rem % stride_y) as i32;
 
-                let is_safe_inner =
-                    x > 0 && x < ni - 1 && y > 0 && y < ni - 1 && z > 0 && z < ni - 1;
+                // Build Neighborhood
+                let mut neighborhood = Neighborhood::default();
+                fill_neighborhood(&mut neighborhood, current_grid, n as i32, x, y, z);
 
-                // --- Summary ---
-                let mut neigh_summary = Neighborhood::default();
-
-                if is_safe_inner {
-                    for dy in -1..2 {
-                        let y_off = idx as isize + (dy * stride_y as isize);
-                        for dz in -1..2 {
-                            let z_off = y_off + (dz * stride_z as isize);
-                            for dx in -1..2 {
-                                if dx == 0 && dy == 0 && dz == 0 {
-                                    continue;
-                                }
-                                let val = current_grid[(z_off + dx) as usize];
-                                neigh_summary.add(val, dy);
-
-                                if ca16::Dirt::is_subtype(val, ca16::Dirt::SAND) {
-                                    neigh_summary.dirt_s2_count += 1;
-                                } else if ca16::Dirt::is_subtype(val, ca16::Dirt::GRAVEL) {
-                                    neigh_summary.dirt_s3_count += 1;
-                                }
-                            }
-                        }
-                    }
-                } else {
-                    for dy in -1..2 {
-                        let ny = y + dy as i32;
-                        for dz in -1..2 {
-                            let nz = z + dz as i32;
-                            for dx in -1..2 {
-                                if dx == 0 && dy == 0 && dz == 0 {
-                                    continue;
-                                }
-                                let nx = x + dx as i32;
-                                if nx >= 0 && nx < ni && ny >= 0 && ny < ni && nz >= 0 && nz < ni {
-                                    let n_idx = (nx as usize)
-                                        + (ny as usize * stride_y)
-                                        + (nz as usize * stride_z);
-                                    let val = current_grid[n_idx];
-                                    neigh_summary.add(val, dy as isize);
-
-                                    if ca16::Dirt::is_subtype(val, ca16::Dirt::SAND) {
-                                        neigh_summary.dirt_s2_count += 1;
-                                    } else if ca16::Dirt::is_subtype(val, ca16::Dirt::GRAVEL) {
-                                        neigh_summary.dirt_s3_count += 1;
-                                    }
-                                } else {
-                                    neigh_summary.add(0, dy as isize);
-                                }
-                            }
-                        }
-                    }
-                }
-
-                if let Some(res) = check_rules(p, &neigh_summary, splitmix32(idx as u32)) {
-                    if res.new_val != p {
-                        next[idx] = res.new_val;
-                        stats.changed_cells += 1;
-
-                        dirty_min = dirty_min.min(IVec3::new(x, y, z));
-                        dirty_max = dirty_max.max(IVec3::new(x, y, z));
-
-                        if res.delay > 0 {
-                            scheduler.schedule(idx, res.delay);
-                        }
-                        wake_neighborhood(scheduler, n, x, y, z);
-                    }
+                // Run Rules
+                if let Some(res) = check_rules(
+                    p,
+                    &neighborhood,
+                    splitmix32(idx as u32 + current_tick as u32),
+                ) {
+                    apply_action(
+                        res,
+                        idx,
+                        p,
+                        x,
+                        y,
+                        z,
+                        n as i32,
+                        next,
+                        scheduler,
+                        &mut stats,
+                        &neighborhood,
+                        &mut dirty_min,
+                        &mut dirty_max,
+                    );
                 }
             }
         }
 
-        // --- 3. Physics Transport ---
-        let b_min = (min_b - IVec3::ONE).max(IVec3::ZERO);
-        let b_max = (max_b + IVec3::ONE).min(IVec3::splat(n as i32 - 1));
-
-        let start_x = b_min.x;
-        let end_x = b_max.x + 1;
-        let start_y = b_min.y;
-        let end_y = b_max.y + 1;
-        let start_z = b_min.z;
-        let end_z = b_max.z + 1;
-
-        const WATER_FLOW_SPEED: usize = 10;
-        let below_idx_offset = -(stride_y as isize);
-
-        let SimulationWorkspace {
-            ref mut next,
-            ref mut scheduler,
-            ..
-        } = workspace;
-
-        for sub_step in 0..WATER_FLOW_SPEED {
-            let forward = sub_step % 2 == 0;
-            if forward {
-                for y in start_y..end_y {
-                    let y_idx = (y as usize) * stride_y;
-                    for z in start_z..end_z {
-                        let z_idx = (z as usize) * stride_z;
-                        let row_start = z_idx + y_idx;
-                        for x in start_x..end_x {
-                            let idx = row_start + (x as usize);
-                            let p = next[idx];
-                            if ca16::is_air(p) {
-                                continue;
-                            }
-
-                            let ty = ca16::ty_raw(p);
-                            let pos = IVec3::new(x, y, z);
-                            let mut moved = 0;
-
-                            if sub_step == 0 {
-                                if ty == ca16::Water::ID {
-                                    moved = transport_water(next, scheduler, n, idx, pos, p);
-                                } else {
-                                    moved = transport_solid(next, scheduler, n, idx, pos, p);
-                                }
-                            } else if ty == ca16::Water::ID {
-                                let is_grounded = if y > 0 {
-                                    let p_below = next[(idx as isize + below_idx_offset) as usize];
-                                    !ca16::is_air(p_below) && !ca16::Water::matches(p_below)
-                                } else {
-                                    true
-                                };
-                                if is_grounded {
-                                    moved = transport_water(next, scheduler, n, idx, pos, p);
-                                }
-                            }
-                            if moved > 0 {
-                                stats.moved_water_units += moved;
-                                dirty_min = dirty_min.min(pos - IVec3::ONE);
-                                dirty_max = dirty_max.max(pos + IVec3::ONE);
-                            }
-                        }
-                    }
-                }
-            } else {
-                for y in (start_y..end_y).rev() {
-                    let y_idx = (y as usize) * stride_y;
-                    for z in (start_z..end_z).rev() {
-                        let z_idx = (z as usize) * stride_z;
-                        let row_start = z_idx + y_idx;
-                        for x in (start_x..end_x).rev() {
-                            let idx = row_start + (x as usize);
-                            let p = next[idx];
-                            if ca16::is_air(p) {
-                                continue;
-                            }
-
-                            let ty = ca16::ty_raw(p);
-                            let pos = IVec3::new(x, y, z);
-                            let mut moved = 0;
-
-                            if sub_step == 0 {
-                                if ty == ca16::Water::ID {
-                                    moved = transport_water(next, scheduler, n, idx, pos, p);
-                                } else {
-                                    moved = transport_solid(next, scheduler, n, idx, pos, p);
-                                }
-                            } else if ty == ca16::Water::ID {
-                                let is_grounded = if y > 0 {
-                                    let p_below = next[(idx as isize + below_idx_offset) as usize];
-                                    !ca16::is_air(p_below) && !ca16::Water::matches(p_below)
-                                } else {
-                                    true
-                                };
-                                if is_grounded {
-                                    moved = transport_water(next, scheduler, n, idx, pos, p);
-                                }
-                            }
-                            if moved > 0 {
-                                stats.moved_water_units += moved;
-                                dirty_min = dirty_min.min(pos - IVec3::ONE);
-                                dirty_max = dirty_max.max(pos + IVec3::ONE);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        // --- 4. Partial Reconstruction ---
         if dirty_min.x > dirty_max.x {
             return (self.clone(), stats);
         }
+
         dirty_min = dirty_min.max(IVec3::ZERO);
         dirty_max = dirty_max.min(IVec3::splat(n as i32 - 1));
 
@@ -573,346 +527,457 @@ impl Svo {
     }
 }
 
-/* ==================== Transport Logic ==================== */
+// --- Helper Functions to Simplify Main Loop ---
+
+fn fill_neighborhood(neigh: &mut Neighborhood, grid: &[u16], n: i32, x: i32, y: i32, z: i32) {
+    let stride_y = n as usize;
+    let stride_z = (n * n) as usize;
+    let safe_x = x > 0 && x < n - 1;
+    let safe_y = y > 0 && y < n - 1;
+    let safe_z = z > 0 && z < n - 1;
+
+    let get_unsafe =
+        |nx, ny, nz| grid[(nx as usize) + (ny as usize * stride_y) + (nz as usize * stride_z)];
+    let get_safe = |nx, ny, nz| {
+        if nx >= 0 && nx < n && ny >= 0 && ny < n && nz >= 0 && nz < n {
+            get_unsafe(nx, ny, nz)
+        } else {
+            0
+        }
+    };
+
+    if safe_x && safe_y && safe_z {
+        let idx = (x as usize) + (y as usize * stride_y) + (z as usize * stride_z);
+        let below = grid[idx - stride_y];
+        neigh.below_is_empty = ca16::is_air(below) || ca16::Water::matches(below);
+        neigh.below_is_solid = !neigh.below_is_empty;
+
+        for dy in -1..2 {
+            let y_off = idx as isize + (dy * stride_y as isize);
+            for dz in -1..2 {
+                let z_off = y_off + (dz * stride_z as isize);
+                for dx in -1..2 {
+                    neigh.add(grid[(z_off + dx) as usize], dx, dy, dz);
+                }
+            }
+        }
+    } else {
+        let below = get_safe(x, y - 1, z);
+        neigh.below_is_empty = ca16::is_air(below) || ca16::Water::matches(below);
+        neigh.below_is_solid = !neigh.below_is_empty;
+
+        for dy in -1..2 {
+            for dz in -1..2 {
+                for dx in -1..2 {
+                    neigh.add(
+                        get_safe(x + dx, y + dy, z + dz),
+                        dx as isize,
+                        dy as isize,
+                        dz as isize,
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_action(
+    res: RuleResult,
+    idx: usize,
+    p: u16,
+    x: i32,
+    y: i32,
+    z: i32,
+    n: i32,
+    next: &mut [u16],
+    scheduler: &mut CircularScheduler,
+    stats: &mut StepStats,
+    neigh: &Neighborhood,
+    d_min: &mut IVec3,
+    d_max: &mut IVec3,
+) {
+    let stride_y = n as usize;
+    let stride_z = (n * n) as usize;
+    let coord = IVec3::new(x, y, z);
+
+    let mut mark_dirty = |c: IVec3| {
+        *d_min = d_min.min(c);
+        *d_max = d_max.max(c);
+    };
+
+    let mut get_idx = |nx, ny, nz| {
+        if nx >= 0 && nx < n && ny >= 0 && ny < n && nz >= 0 && nz < n {
+            Some((nx as usize) + (ny as usize * stride_y) + (nz as usize * stride_z))
+        } else {
+            None
+        }
+    };
+
+    match res.action {
+        RuleAction::Set(new_val) => {
+            if next[idx] != new_val {
+                next[idx] = new_val;
+                stats.changed_cells += 1;
+                mark_dirty(coord);
+                if res.delay > 0 {
+                    scheduler.schedule(idx, res.delay);
+                }
+                wake_neighborhood(scheduler, n as u32, x, y, z);
+            }
+        }
+        RuleAction::Move(offset) => {
+            let n_coord = coord + offset;
+            if let Some(target_idx) = get_idx(n_coord.x, n_coord.y, n_coord.z) {
+                let t_val = next[target_idx];
+                let t_ty = ca16::ty_raw(t_val);
+                // Simple physics: Move into Air or displace Fluid
+                if t_ty == ca16::Air::ID || t_ty == ca16::Water::ID {
+                    next[target_idx] = p;
+                    next[idx] = t_val;
+                    stats.changed_cells += 1;
+                    mark_dirty(coord);
+                    mark_dirty(n_coord);
+                    if res.delay > 0 {
+                        scheduler.schedule(target_idx, res.delay);
+                    }
+                    wake_neighborhood(scheduler, n as u32, x, y, z);
+                    wake_neighborhood(scheduler, n as u32, n_coord.x, n_coord.y, n_coord.z);
+                } else if res.delay > 0 {
+                    // Blocked, retry later
+                    scheduler.schedule(idx, res.delay.max(2));
+                }
+            }
+        }
+        RuleAction::Transfer(offset) => {
+            if !apply_fluid_physics(
+                idx, p, coord, offset, next, scheduler, stats, n, d_min, d_max,
+            ) && res.delay > 0
+            {
+                scheduler.schedule(idx, res.delay);
+            }
+        }
+        RuleAction::Spread => {
+            // Find valid spread targets
+            let mut air_dirs = [IVec3::ZERO; 4];
+            let mut fluid_dirs = [IVec3::ZERO; 4];
+            let mut ac = 0;
+            let mut fc = 0;
+
+            let src_ty = ca16::ty_raw(p);
+            let src_st = ca16::subtype(p);
+            let src_qty = ca16::qty(p) as i32;
+
+            for dir in [IVec3::X, IVec3::NEG_X, IVec3::Z, IVec3::NEG_Z] {
+                let n_val = neigh.get(dir.x as isize, 0, dir.z as isize);
+                let n_ty = ca16::ty_raw(n_val);
+                if n_ty == ca16::Air::ID {
+                    air_dirs[ac] = dir;
+                    ac += 1;
+                } else if n_ty == src_ty
+                    && ca16::subtype(n_val) == src_st
+                    && src_qty > ca16::qty(n_val) as i32
+                {
+                    fluid_dirs[fc] = dir;
+                    fc += 1;
+                }
+            }
+
+            let mut did_flow = false;
+            // Randomly pick a valid direction
+            if ac > 0 {
+                let r = splitmix32(idx as u32 + stats.changed_cells); // weak random
+                did_flow = apply_fluid_physics(
+                    idx,
+                    p,
+                    coord,
+                    air_dirs[(r as usize) % ac],
+                    next,
+                    scheduler,
+                    stats,
+                    n,
+                    d_min,
+                    d_max,
+                );
+            } else if fc > 0 {
+                let r = splitmix32(idx as u32 + stats.changed_cells);
+                did_flow = apply_fluid_physics(
+                    idx,
+                    p,
+                    coord,
+                    fluid_dirs[(r as usize) % fc],
+                    next,
+                    scheduler,
+                    stats,
+                    n,
+                    d_min,
+                    d_max,
+                );
+            }
+
+            if !did_flow && (ac > 0 || fc > 0) && res.delay > 0 {
+                scheduler.schedule(idx, res.delay);
+            }
+        }
+        RuleAction::Interact(offset, new_val) => {
+            let n_coord = coord + offset;
+            if let Some(t_idx) = get_idx(n_coord.x, n_coord.y, n_coord.z) {
+                if next[t_idx] != new_val {
+                    next[t_idx] = new_val;
+                    stats.changed_cells += 1;
+                    mark_dirty(n_coord);
+                    wake_neighborhood(scheduler, n as u32, n_coord.x, n_coord.y, n_coord.z);
+                    scheduler.schedule(idx, 1); // Source wakes up to check result
+                }
+            }
+        }
+    }
+}
+
+// Fluid logic extracted from main loop
+#[allow(clippy::too_many_arguments)]
+fn apply_fluid_physics(
+    src_idx: usize,
+    src_val: u16,
+    src_pos: IVec3,
+    offset: IVec3,
+    next: &mut [u16],
+    scheduler: &mut CircularScheduler,
+    stats: &mut StepStats,
+    n: i32,
+    d_min: &mut IVec3,
+    d_max: &mut IVec3,
+) -> bool {
+    let t_pos = src_pos + offset;
+    if t_pos.x < 0 || t_pos.x >= n || t_pos.y < 0 || t_pos.y >= n || t_pos.z < 0 || t_pos.z >= n {
+        return false;
+    }
+
+    let stride_y = n as usize;
+    let stride_z = (n * n) as usize;
+    let t_idx = (t_pos.x as usize) + (t_pos.y as usize * stride_y) + (t_pos.z as usize * stride_z);
+
+    let t_val = next[t_idx];
+    let src_ty = ca16::ty_raw(src_val);
+    let src_st = ca16::subtype(src_val);
+    let mut q = ca16::qty(src_val) as i32;
+    if q == 0 {
+        return false;
+    }
+
+    let t_ty = ca16::ty_raw(t_val);
+    let mut move_amt = 0;
+
+    if t_ty == ca16::Air::ID {
+        move_amt = if offset.y < 0 { q } else { (q + 1) / 2 };
+    } else if t_ty == src_ty && ca16::subtype(t_val) == src_st {
+        let t_q = ca16::qty(t_val) as i32;
+        if offset.y < 0 {
+            let space = ca16::QTY_MAX as i32 - t_q;
+            move_amt = q.min(space);
+        } else if q > t_q {
+            move_amt = (q - t_q + 1) / 2;
+        }
+    }
+
+    if move_amt > 0 {
+        q -= move_amt;
+
+        let target_base_q = if t_ty == ca16::Air::ID {
+            0
+        } else {
+            ca16::qty(t_val) as i32
+        };
+        next[t_idx] = ca16::pack_raw(src_ty, src_st, (target_base_q + move_amt) as u16);
+
+        if q > 0 {
+            next[src_idx] = ca16::pack_raw(src_ty, src_st, q as u16);
+            scheduler.schedule(src_idx, 1);
+        } else {
+            next[src_idx] = 0; // Air
+        }
+
+        stats.moved_water_units += move_amt as u32;
+        *d_min = d_min.min(src_pos.min(t_pos));
+        *d_max = d_max.max(src_pos.max(t_pos));
+
+        wake_neighborhood(scheduler, n as u32, src_pos.x, src_pos.y, src_pos.z);
+        wake_neighborhood(scheduler, n as u32, t_pos.x, t_pos.y, t_pos.z);
+        scheduler.schedule(t_idx, 1);
+        return true;
+    }
+
+    false
+}
 
 #[inline(always)]
 fn wake_neighborhood(scheduler: &mut CircularScheduler, n: u32, x: i32, y: i32, z: i32) {
     let ni = n as i32;
     let stride_y = n as usize;
     let stride_z = (n * n) as usize;
+    let min = IVec3::new(x, y, z) - IVec3::ONE;
+    let max = IVec3::new(x, y, z) + IVec3::ONE;
 
-    if x > 0 && x < ni - 1 && y > 0 && y < ni - 1 && z > 0 && z < ni - 1 {
-        // Safe inner volume path
-        let base = (x as usize) + (y as usize * stride_y) + (z as usize * stride_z);
-        for dy in -1..2 {
-            let y_off = dy * stride_y as isize;
-            for dz in -1..2 {
-                let z_off = dz * stride_z as isize;
-                for dx in -1..2 {
-                    let off = dx + y_off + z_off;
-                    scheduler.wake_neighbor((base as isize + off) as usize);
-                }
-            }
-        }
-    } else {
-        // Boundary path
-        for dy in -1..2 {
-            let ny = y + dy;
-            if ny < 0 || ny >= ni {
-                continue;
-            }
-            for dz in -1..2 {
-                let nz = z + dz;
-                if nz < 0 || nz >= ni {
-                    continue;
-                }
-                for dx in -1..2 {
-                    let nx = x + dx;
-                    if nx < 0 || nx >= ni {
-                        continue;
-                    }
-                    let n_idx = (nx as usize) + (ny as usize * stride_y) + (nz as usize * stride_z);
-                    scheduler.wake_neighbor(n_idx);
-                }
+    let sx = min.x.max(0);
+    let ex = max.x.min(ni - 1);
+    let sy = min.y.max(0);
+    let ey = max.y.min(ni - 1);
+    let sz = min.z.max(0);
+    let ez = max.z.min(ni - 1);
+
+    for cz in sz..=ez {
+        let z_idx = (cz as usize) * stride_z;
+        for cy in sy..=ey {
+            let row = z_idx + (cy as usize) * stride_y;
+            for cx in sx..=ex {
+                scheduler.wake_neighbor(row + (cx as usize));
             }
         }
     }
 }
 
-#[inline]
-fn transport_solid(
-    grid: &mut [u16],
-    scheduler: &mut CircularScheduler,
-    n: u32,
-    idx: usize,
-    pos: IVec3,
-    p: u16,
-) -> u32 {
-    let stride_y = n as usize;
+const SCHEDULER_WHEEL_SIZE: usize = 128;
+const SCHEDULER_WHEEL_MASK: usize = SCHEDULER_WHEEL_SIZE - 1;
 
-    // 1. Fall Down (Gravity)
-    if pos.y > 0 {
-        let down_idx = idx - stride_y;
-        let target = grid[down_idx];
-        let target_ty = ca16::ty_raw(target);
-
-        if target_ty == ca16::Air::ID || target_ty == ca16::Water::ID {
-            grid[down_idx] = p;
-            grid[idx] = target;
-
-            wake_neighborhood(scheduler, n, pos.x, pos.y - 1, pos.z);
-            wake_neighborhood(scheduler, n, pos.x, pos.y, pos.z);
-            return 1;
-        }
-    } else {
-        return 0; // Hit floor
-    }
-
-    // 2. Slide / Topple (3x3 Neighborhood)
-    let hash = splitmix32(idx as u32);
-    let rot = (hash & 7) as usize;
-
-    const DIRS_X: [i32; 8] = [1, -1, 0, 0, 1, -1, 1, -1];
-    const DIRS_Z: [i32; 8] = [0, 0, 1, -1, 1, 1, -1, -1];
-
-    let ni = n as i32;
-    let stride_z = (n * n) as isize;
-
-    for k in 0..8 {
-        let i = (k + rot) & 7;
-        let dx = DIRS_X[i];
-        let dz = DIRS_Z[i];
-        let nx = pos.x + dx;
-        let nz = pos.z + dz;
-
-        if nx < 0 || nx >= ni || nz < 0 || nz >= ni {
-            continue;
-        }
-
-        let offset = -(stride_y as isize) + (dx as isize) + (dz as isize * stride_z);
-        let dest_idx = (idx as isize + offset) as usize;
-
-        let target = grid[dest_idx];
-        let target_ty = ca16::ty_raw(target);
-
-        if target_ty == ca16::Air::ID || target_ty == ca16::Water::ID {
-            grid[dest_idx] = p;
-            grid[idx] = target;
-
-            wake_neighborhood(scheduler, n, nx, pos.y - 1, nz);
-            wake_neighborhood(scheduler, n, pos.x, pos.y, pos.z);
-            return 1;
-        }
-    }
-    0
+#[derive(Clone)]
+pub struct CircularScheduler {
+    buckets: Vec<Vec<usize>>,
+    lookup: Vec<u64>,
+    pub current_tick: u64,
 }
 
-#[inline]
-fn transport_water(
-    grid: &mut [u16],
-    scheduler: &mut CircularScheduler,
-    n: u32,
-    idx: usize,
-    pos: IVec3,
-    p: u16,
-) -> u32 {
-    let mut q = ca16::qty(p) as i32;
-    if q <= 0 {
-        return 0;
+impl Default for CircularScheduler {
+    fn default() -> Self {
+        Self::new()
     }
-
-    let initial_q = q;
-    let subtype = ca16::subtype(p);
-    let stride_y = n as usize;
-    let stride_z = (n * n) as usize;
-
-    // --- 1. Vertical Flow ---
-    if pos.y > 0 {
-        let down_idx = idx - stride_y;
-        let target_p = grid[down_idx];
-        let target_ty = ca16::ty_raw(target_p);
-
-        if target_ty == ca16::Air::ID || target_ty == ca16::Water::ID {
-            let bq = if target_ty == ca16::Air::ID {
-                0
-            } else {
-                ca16::qty(target_p) as i32
-            };
-            let cap = 511 - bq;
-            if cap > 0 {
-                let move_amt = q.min(cap);
-                q -= move_amt;
-                let target_st = if target_ty == ca16::Air::ID {
-                    subtype
-                } else {
-                    ca16::subtype(target_p)
-                };
-
-                grid[down_idx] =
-                    ca16::pack(ca16::CellType::Water, target_st, (bq + move_amt) as u16);
-                wake_neighborhood(scheduler, n, pos.x, pos.y - 1, pos.z);
-
-                if q <= 0 {
-                    grid[idx] = 0;
-                    wake_neighborhood(scheduler, n, pos.x, pos.y, pos.z);
-                    return (initial_q - q) as u32;
-                }
-            }
-        }
-    }
-
-    // --- 2. Diagonal Flow ---
-    if pos.y > 0 && q > 0 {
-        let hash = splitmix32(idx as u32);
-        let rot = (hash & 7) as usize;
-        const DIRS_X: [i32; 8] = [1, -1, 0, 0, 1, -1, 1, -1];
-        const DIRS_Z: [i32; 8] = [0, 0, 1, -1, 1, 1, -1, -1];
-        let ni = n as i32;
-
-        for k in 0..8 {
-            if q <= 0 {
-                break;
-            }
-            let i = (k + rot) & 7;
-            let nx = pos.x + DIRS_X[i];
-            let nz = pos.z + DIRS_Z[i];
-
-            if nx < 0 || nx >= ni || nz < 0 || nz >= ni {
-                continue;
-            }
-
-            let dir_offset = (DIRS_X[i] as isize) + (DIRS_Z[i] as isize * stride_z as isize);
-            let diag_idx = (idx as isize - stride_y as isize + dir_offset) as usize;
-
-            let target_p = grid[diag_idx];
-            let target_ty = ca16::ty_raw(target_p);
-
-            if target_ty == ca16::Air::ID || target_ty == ca16::Water::ID {
-                let bq = if target_ty == ca16::Air::ID {
-                    0
-                } else {
-                    ca16::qty(target_p) as i32
-                };
-                let cap = 511 - bq;
-                if cap > 0 {
-                    let move_amt = q.min(cap);
-                    q -= move_amt;
-                    let target_st = if target_ty == ca16::Air::ID {
-                        subtype
-                    } else {
-                        ca16::subtype(target_p)
-                    };
-                    grid[diag_idx] =
-                        ca16::pack(ca16::CellType::Water, target_st, (bq + move_amt) as u16);
-                    wake_neighborhood(scheduler, n, nx, pos.y - 1, nz);
-                }
-            }
-        }
-    }
-
-    // --- 3. Lateral Equalization ---
-    if q > 0 {
-        let ni = n as i32;
-        let stride_z_isize = stride_z as isize;
-
-        let mut n_indices = [0usize; 8];
-        let mut n_qtys = [0i32; 8];
-        let mut n_is_air = [false; 8];
-        let mut count = 0;
-        let mut total_mass = q;
-        let mut participants = 1;
-
-        let offsets = [
-            1,
-            -1,
-            stride_z_isize,
-            -stride_z_isize,
-            1 + stride_z_isize,
-            1 - stride_z_isize,
-            -1 + stride_z_isize,
-            -1 - stride_z_isize,
-        ];
-
-        // Fast path check
-        let safe = pos.x > 0 && pos.x < ni - 1 && pos.z > 0 && pos.z < ni - 1;
-
-        for i in 0..8 {
-            if !safe {
-                // Map i to direction (replicated logic) to check bounds
-                let (dx, dz) = match i {
-                    0 => (1, 0),
-                    1 => (-1, 0),
-                    2 => (0, 1),
-                    3 => (0, -1),
-                    4 => (1, 1),
-                    5 => (1, -1),
-                    6 => (-1, 1),
-                    7 => (-1, -1),
-                    _ => (0, 0),
-                };
-                let nx = pos.x + dx;
-                let nz = pos.z + dz;
-                if nx < 0 || nx >= ni || nz < 0 || nz >= ni {
-                    continue;
-                }
-            }
-
-            let tidx = (idx as isize + offsets[i]) as usize;
-            let tp = grid[tidx];
-            let tty = ca16::ty_raw(tp);
-
-            if tty == ca16::Air::ID {
-                n_indices[count] = tidx;
-                n_qtys[count] = 0;
-                n_is_air[count] = true;
-                count += 1;
-                participants += 1;
-            } else if tty == ca16::Water::ID {
-                let tq = ca16::qty(tp) as i32;
-                if tq < 511 {
-                    n_indices[count] = tidx;
-                    n_qtys[count] = tq;
-                    n_is_air[count] = false;
-                    count += 1;
-                    participants += 1;
-                    total_mass += tq;
-                }
-            }
-        }
-
-        if count > 0 {
-            let average = total_mass / participants;
-            if q > average {
-                let hash = splitmix32(idx as u32);
-                let start_offset = (hash as usize) % count;
-
-                for i in 0..count {
-                    if q <= average {
-                        break;
-                    }
-                    let idx_in_list = (start_offset + i) % count;
-                    let nidx = n_indices[idx_in_list];
-                    let nq = n_qtys[idx_in_list];
-
-                    if nq < average {
-                        let wanted = average - nq;
-                        let my_excess = q - average;
-                        let move_amt = wanted.min(511 - nq).min(my_excess);
-
-                        if move_amt > 0 {
-                            q -= move_amt;
-                            let target_st = if n_is_air[idx_in_list] {
-                                subtype
-                            } else {
-                                ca16::subtype(grid[nidx])
-                            };
-                            grid[nidx] = ca16::pack(
-                                ca16::CellType::Water,
-                                target_st,
-                                (nq + move_amt) as u16,
-                            );
-
-                            // Wake neighbor logic simplified
-                            let rem = nidx % stride_z;
-                            let nx = (rem % stride_y) as i32;
-                            let nz = (nidx / stride_z) as i32;
-                            wake_neighborhood(scheduler, n, nx, pos.y, nz);
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    if q != initial_q {
-        wake_neighborhood(scheduler, n, pos.x, pos.y, pos.z);
-    }
-
-    if q > 0 {
-        grid[idx] = ca16::pack(ca16::CellType::Water, subtype, q as u16);
-    } else {
-        grid[idx] = 0;
-    }
-
-    (initial_q - q) as u32
 }
+
+impl CircularScheduler {
+    pub fn new() -> Self {
+        let mut buckets = Vec::with_capacity(SCHEDULER_WHEEL_SIZE);
+        for _ in 0..SCHEDULER_WHEEL_SIZE {
+            buckets.push(Vec::with_capacity(64));
+        }
+        Self {
+            buckets,
+            lookup: Vec::new(),
+            current_tick: 0,
+        }
+    }
+
+    // FIX 1: Only resize if actually necessary. Do not wipe data if size is same.
+    pub fn ensure_capacity(&mut self, n_cells: usize) {
+        if self.lookup.len() < n_cells {
+            // Resize and preserve existing data (though usually strict resizing means
+            // the world changed, so resetting is acceptable here, but not if size is const)
+            self.lookup.resize(n_cells, 0);
+        }
+        // REMOVED: The logic that wiped self.lookup, self.buckets, and self.current_tick
+        // We only want to wipe if we explicitly reset the simulation.
+    }
+
+    // Helper to completely reset state (only call when world restarts)
+    pub fn reset(&mut self) {
+        self.lookup.fill(0);
+        for b in &mut self.buckets {
+            b.clear();
+        }
+        self.current_tick = 0;
+    }
+
+    #[inline(always)]
+    pub fn schedule(&mut self, idx: usize, delay: u32) {
+        // Minimum delay must be 1 to apply in the next tick
+        let target_tick = self.current_tick + (delay as u64).max(1);
+
+        let existing = self.lookup[idx];
+        // Optimization: If already scheduled for an earlier or equal time, ignore
+        if existing != 0 && existing <= target_tick {
+            return;
+        }
+
+        self.lookup[idx] = target_tick;
+        let bucket_idx = (target_tick as usize) & SCHEDULER_WHEEL_MASK;
+        self.buckets[bucket_idx].push(idx);
+    }
+
+    #[inline(always)]
+    pub fn wake_neighbor(&mut self, idx: usize) {
+        self.schedule(idx, 1);
+    }
+
+    // FIX 2: Strict Time Stepping.
+    // Do not loop. Advance exactly one tick. Return events for THAT tick.
+    pub fn collect_batch(&mut self, out_buffer: &mut Vec<usize>) -> bool {
+        self.current_tick += 1;
+
+        let bucket_idx = (self.current_tick as usize) & SCHEDULER_WHEEL_MASK;
+        let bucket = &mut self.buckets[bucket_idx];
+
+        if bucket.is_empty() {
+            return false;
+        }
+
+        // Move indices to output buffer
+        out_buffer.extend_from_slice(bucket);
+
+        // Clear the bucket for use in the next revolution (current_tick + 128)
+        bucket.clear();
+
+        true
+    }
+
+    #[inline(always)]
+    pub fn is_valid_event(&self, idx: usize, tick: u64) -> bool {
+        // This handles "wheel collisions".
+        // If we pop an event from the bucket, but the lookup table says
+        // the event is actually scheduled for tick + 128, this returns false.
+        self.lookup[idx] == tick
+    }
+
+    #[inline(always)]
+    pub fn clear_lookup(&mut self, idx: usize) {
+        self.lookup[idx] = 0;
+    }
+}
+
+#[derive(Clone)]
+pub struct SimulationWorkspace {
+    pub scheduler: CircularScheduler,
+    pub current: Vec<u16>,
+    pub next: Vec<u16>,
+    // Added: Reusable buffer for processing events to satisfy borrow checker
+    pub processing_queue: Vec<usize>,
+}
+
+impl SimulationWorkspace {
+    pub fn new() -> Self {
+        Self {
+            scheduler: CircularScheduler::new(),
+            current: Vec::new(),
+            next: Vec::new(),
+            processing_queue: Vec::with_capacity(4096),
+        }
+    }
+
+    pub fn ensure_size(&mut self, n: usize) {
+        let len = n * n * n;
+
+        // Only resize buffers if strictly necessary to avoid allocation churn
+        if self.current.len() != len {
+            self.current.resize(len, 0);
+            self.next.resize(len, 0);
+
+            // If the world size physically changes, we MUST reset the scheduler
+            // because indices are no longer valid.
+            self.scheduler.ensure_capacity(len);
+            self.scheduler.reset();
+        } else {
+            // Just ensure capacity exists, do NOT reset data
+            self.scheduler.ensure_capacity(len);
+        }
+
+        self.processing_queue.clear();
+    }
+}
+

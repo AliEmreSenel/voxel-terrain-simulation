@@ -3,7 +3,8 @@ use std::hint::black_box;
 use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion, Throughput};
 use glam::IVec3;
 use svo_gpu::ca::ca16::{self, CellType};
-use svo_gpu::svo::{CircularScheduler, SimulationWorkspace, Svo};
+use svo_gpu::ca::{CircularScheduler, SimulationWorkspace};
+use svo_gpu::svo::Svo;
 
 // =========================================================================
 // BENCHMARK 1: SCHEDULER STRESS TEST
