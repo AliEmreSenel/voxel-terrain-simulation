@@ -533,13 +533,11 @@ impl Svo {
         }
 
         // 1. Resize Workspace
-        // IMPORTANT: We do not wipe the scheduler unless the grid size changes.
         workspace.ensure_size(n as usize);
 
         let mut stats = StepStats::default();
 
         // --- 2. Populate Dense Grid ---
-        // We load the current SVO state into workspace.current to serve as the "Read" buffer.
         workspace.current.fill(0);
         let mut min_b = IVec3::splat(n as i32);
         let mut max_b = IVec3::splat(-1);
@@ -582,7 +580,6 @@ impl Svo {
         workspace.next.copy_from_slice(&workspace.current);
 
         // --- 3. Initial Scheduling (Bootstrap) ---
-        // If this is the very first tick (current_tick == 0), we wake up everything.
         if workspace.scheduler.current_tick == 0 {
             for (idx, &val) in workspace.current.iter().enumerate() {
                 if !ca16::is_air(val) {
@@ -613,6 +610,24 @@ impl Svo {
                 (y, idx)
             });
 
+            if (current_tick & 1) != 0 {
+                let mut start = 0usize;
+                while start < workspace.processing_queue.len() {
+                    let idx0 = workspace.processing_queue[start];
+                    let y0 = (idx0 % stride_z) / stride_y;
+
+                    let mut end = start + 1;
+                    while end < workspace.processing_queue.len() {
+                        let yi = (workspace.processing_queue[end] % stride_z) / stride_y;
+                        if yi != y0 { break; }
+                        end += 1;
+                    }
+
+                    workspace.processing_queue[start..end].reverse();
+                    start = end;
+                }
+            }
+
             let SimulationWorkspace {
                 ref mut next,
                 ref mut scheduler,
@@ -621,9 +636,6 @@ impl Svo {
             } = workspace;
 
             for &idx in processing_queue {
-                // Validity Check:
-                // If the lookup table says the event is for a different tick,
-                // it means this specific schedule entry was superseded or cancelled.
                 if !scheduler.is_valid_event(idx, current_tick) {
                     continue;
                 }
@@ -666,6 +678,7 @@ impl Svo {
                         &neighborhood,
                         &mut dirty_min,
                         &mut dirty_max,
+                        current_tick,
                     );
                 }
             }
@@ -752,6 +765,7 @@ fn apply_action(
     neigh: &Neighborhood,
     d_min: &mut IVec3,
     d_max: &mut IVec3,
+    current_tick: u64,
 ) {
     let stride_y = n as usize;
     let stride_z = (n * n) as usize;
@@ -762,7 +776,7 @@ fn apply_action(
         *d_max = d_max.max(c);
     };
 
-    let mut get_idx = |nx, ny, nz| {
+    let get_idx = |nx, ny, nz| {
         if nx >= 0 && nx < n && ny >= 0 && ny < n && nz >= 0 && nz < n {
             Some((nx as usize) + (ny as usize * stride_y) + (nz as usize * stride_z))
         } else {
@@ -807,7 +821,7 @@ fn apply_action(
         }
         RuleAction::Transfer(offset) => {
             if !apply_fluid_physics(
-                idx, p, coord, offset, next, scheduler, stats, n, d_min, d_max,
+                idx, p, coord, offset, next, scheduler, stats, n, d_min, d_max, current_tick
             ) && res.delay > 0
             {
                 scheduler.schedule(idx, res.delay);
@@ -854,6 +868,7 @@ fn apply_action(
                     n,
                     d_min,
                     d_max,
+                    current_tick
                 );
             } else if fc > 0 {
                 let r = splitmix32(idx as u32 + stats.changed_cells);
@@ -868,6 +883,7 @@ fn apply_action(
                     n,
                     d_min,
                     d_max,
+                    current_tick
                 );
             }
 
@@ -894,7 +910,7 @@ fn apply_action(
 #[allow(clippy::too_many_arguments)]
 fn apply_fluid_physics(
     src_idx: usize,
-    src_val: u16,
+    _src_val: u16,
     src_pos: IVec3,
     offset: IVec3,
     next: &mut [u16],
@@ -903,7 +919,41 @@ fn apply_fluid_physics(
     n: i32,
     d_min: &mut IVec3,
     d_max: &mut IVec3,
+    current_tick: u64,
 ) -> bool {
+    let flip = (current_tick & 1) != 0;
+
+    // Only flip pure lateral offsets (y==0) and only for cardinal X/Z moves.
+    // (+X <-> -X) and (+Z <-> -Z) alternate each tick, removing persistent right drift.
+    let offset = if offset.y == 0 {
+        if offset == IVec3::X {
+            if flip { IVec3::NEG_X } else { IVec3::X }
+        } else if offset == IVec3::NEG_X {
+            if flip { IVec3::X } else { IVec3::NEG_X }
+        } else if offset == IVec3::Z {
+            if flip { IVec3::NEG_Z } else { IVec3::Z }
+        } else if offset == IVec3::NEG_Z {
+            if flip { IVec3::Z } else { IVec3::NEG_Z }
+        } else {
+            offset
+        }
+    } else {
+        offset
+    };
+
+    // Always use latest value (prevents stale-src artifacts)
+    let src_val = next[src_idx];
+
+    let src_ty = ca16::ty_raw(src_val);
+    if src_ty == ca16::Air::ID {
+        return false;
+    }
+    let src_st = ca16::subtype(src_val);
+    let mut q = ca16::qty(src_val) as i32;
+    if q <= 0 {
+        return false;
+    }
+
     let t_pos = src_pos + offset;
     if t_pos.x < 0 || t_pos.x >= n || t_pos.y < 0 || t_pos.y >= n || t_pos.z < 0 || t_pos.z >= n {
         return false;
@@ -914,18 +964,35 @@ fn apply_fluid_physics(
     let t_idx = (t_pos.x as usize) + (t_pos.y as usize * stride_y) + (t_pos.z as usize * stride_z);
 
     let t_val = next[t_idx];
-    let src_ty = ca16::ty_raw(src_val);
-    let src_st = ca16::subtype(src_val);
-    let mut q = ca16::qty(src_val) as i32;
-    if q == 0 {
-        return false;
-    }
-
     let t_ty = ca16::ty_raw(t_val);
+
     let mut move_amt = 0;
 
     if t_ty == ca16::Air::ID {
-        move_amt = if offset.y < 0 { q } else { (q + 1) / 2 };
+        // Determine if this cell is pressurized (water directly above it).
+        // Only pressurized water gets "fast" sideways flow; surface water spreads normally.
+        let mut has_water_above = false;
+        if src_pos.y + 1 < n {
+            let a_pos = src_pos + IVec3::new(0, 1, 0);
+            let a_idx = (a_pos.x as usize)
+                + (a_pos.y as usize * stride_y)
+                + (a_pos.z as usize * stride_z);
+            let a_val = next[a_idx];
+            has_water_above = ca16::ty_raw(a_val) == src_ty && ca16::subtype(a_val) == src_st;
+        }
+
+        if offset.y < 0 {
+            // Falling: always dump everything down
+            move_amt = q;
+        } else if offset.y == 0 {
+            // Sideways into air:
+            // - pressurized column: fast lateral flow
+            // - surface water: normal spread (prevents directional drift/pile-up)
+            move_amt = if has_water_above { q } else { (q + 1) / 2 };
+        } else {
+            // (rare) upward moves remain damped
+            move_amt = (q + 1) / 2;
+        }
     } else if t_ty == src_ty && ca16::subtype(t_val) == src_st {
         let t_q = ca16::qty(t_val) as i32;
         if offset.y < 0 {
@@ -936,34 +1003,41 @@ fn apply_fluid_physics(
         }
     }
 
-    if move_amt > 0 {
-        q -= move_amt;
-
-        let target_base_q = if t_ty == ca16::Air::ID {
-            0
-        } else {
-            ca16::qty(t_val) as i32
-        };
-        next[t_idx] = ca16::pack_raw(src_ty, src_st, (target_base_q + move_amt) as u16);
-
-        if q > 0 {
-            next[src_idx] = ca16::pack_raw(src_ty, src_st, q as u16);
-            scheduler.schedule(src_idx, 1);
-        } else {
-            next[src_idx] = 0; // Air
-        }
-
-        stats.moved_water_units += move_amt as u32;
-        *d_min = d_min.min(src_pos.min(t_pos));
-        *d_max = d_max.max(src_pos.max(t_pos));
-
-        wake_neighborhood(scheduler, n as u32, src_pos.x, src_pos.y, src_pos.z);
-        wake_neighborhood(scheduler, n as u32, t_pos.x, t_pos.y, t_pos.z);
-        scheduler.schedule(t_idx, 1);
-        return true;
+    if move_amt <= 0 {
+        return false;
     }
 
-    false
+    q -= move_amt;
+
+    let target_base_q = if t_ty == ca16::Air::ID { 0 } else { ca16::qty(t_val) as i32 };
+    next[t_idx] = ca16::pack_raw(src_ty, src_st, (target_base_q + move_amt) as u16);
+
+    if q > 0 {
+        next[src_idx] = ca16::pack_raw(src_ty, src_st, q as u16);
+        scheduler.schedule(src_idx, 1);
+    } else {
+        next[src_idx] = 0; // Air
+    }
+
+    stats.moved_water_units += move_amt as u32;
+    *d_min = d_min.min(src_pos.min(t_pos));
+    *d_max = d_max.max(src_pos.max(t_pos));
+
+    wake_neighborhood(scheduler, n as u32, src_pos.x, src_pos.y, src_pos.z);
+    wake_neighborhood(scheduler, n as u32, t_pos.x, t_pos.y, t_pos.z);
+
+    scheduler.schedule(t_idx, 1);
+
+    // Immediate wake above after falling (compression)
+    if offset.y < 0 {
+        let a_pos = src_pos + IVec3::new(0, 1, 0);
+        if a_pos.x >= 0 && a_pos.x < n && a_pos.y >= 0 && a_pos.y < n && a_pos.z >= 0 && a_pos.z < n {
+            let a_idx = (a_pos.x as usize) + (a_pos.y as usize * stride_y) + (a_pos.z as usize * stride_z);
+            scheduler.schedule(a_idx, 0);
+        }
+    }
+
+    true
 }
 
 #[inline(always)]
