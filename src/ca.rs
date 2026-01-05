@@ -233,7 +233,7 @@ macro_rules! define_automata {
                                     let condition_met = true $( && ($cond) )?;
                                     if condition_met {
                                         // Chance Matcher
-                                        let chance_met = true $( && ((_rng_seed % $chance) == 0) )?;
+                                        let chance_met = true $( && ($chance != 0) && ((_rng_seed % $chance) == 0) )?;
                                         if chance_met {
                                             let delay_val = 0 $( + $delay )?;
                                             return Some(RuleResult {
@@ -255,7 +255,6 @@ macro_rules! define_automata {
 }
 
 /* ==================== 2. REGISTRY DEFINITION ==================== */
-
 define_voxel_registry! {
     materials {
         Air   = 0 => { color: [0.0, 0.0, 0.0, 0.0] },
@@ -316,7 +315,6 @@ define_automata! {
         Dirt {
             _ => Move(0, -1, 0) after 1 if n.below_is_empty;
 
-            // Sand Special Physics (Displacement)
             _ => Move(1, 0, 0)  chance 1/8 if n.below_is_solid && n.get_ty(1, 0, 0) == mat::Air::ID;
             _ => Move(-1, 0, 0) chance 1/8 if n.below_is_solid && n.get_ty(-1, 0, 0) == mat::Air::ID;
             _ => Move(0, 0, 1)  chance 1/8 if n.below_is_solid && n.get_ty(0, 0, 1) == mat::Air::ID;
@@ -332,16 +330,34 @@ define_automata! {
             SAND => Dirt(MUD)    after 120 if n.counts[mat::Water::ID as usize] > 10;
             SAND => Dirt(DRY)    after 400 if n.counts[mat::Veget::ID as usize] > 0 && n.same[mat::Water::ID as usize] == 0;
         }
-
         Veget {
-            _ => Move(0, -1, 0) after 1 if n.below_is_empty;
+            GROW1 => Move(0, -1, 0) after 1 if n.below_is_empty;
+            DECAY => Move(0, -1, 0) after 1 if n.below_is_empty;
+            SEA_GRASS => Move(0, -1, 0) after 1 if n.below_is_empty;
+            SHRUB => Move(0, -1, 0) after 1 if n.below_is_empty;
 
-            _ => Move(1, -1, 0)  chance 1/4 if n.below_is_solid && n.get_ty(1, -1, 0) == mat::Air::ID;
-            _ => Move(-1, -1, 0) chance 1/4 if n.below_is_solid && n.get_ty(-1, -1, 0) == mat::Air::ID;
-            _ => Move(0, -1, 1)  chance 1/4 if n.below_is_solid && n.get_ty(0, -1, 1) == mat::Air::ID;
-            _ => Move(0, -1, -1) chance 1/4 if n.below_is_solid && n.get_ty(0, -1, -1) == mat::Air::ID;
+            GROW1 => Move(1, -1, 0)  chance 1/4 if n.below_is_solid && n.get_ty(1, -1, 0) == mat::Air::ID;
+            GROW1 => Move(-1, -1, 0) chance 1/4 if n.below_is_solid && n.get_ty(-1, -1, 0) == mat::Air::ID;
+            GROW1 => Move(0, -1, 1)  chance 1/4 if n.below_is_solid && n.get_ty(0, -1, 1) == mat::Air::ID;
+            GROW1 => Move(0, -1, -1) chance 1/4 if n.below_is_solid && n.get_ty(0, -1, -1) == mat::Air::ID;
+
+            DECAY => Move(1, -1, 0)  chance 1/4 if n.below_is_solid && n.get_ty(1, -1, 0) == mat::Air::ID;
+            DECAY => Move(-1, -1, 0) chance 1/4 if n.below_is_solid && n.get_ty(-1, -1, 0) == mat::Air::ID;
+            DECAY => Move(0, -1, 1)  chance 1/4 if n.below_is_solid && n.get_ty(0, -1, 1) == mat::Air::ID;
+            DECAY => Move(0, -1, -1) chance 1/4 if n.below_is_solid && n.get_ty(0, -1, -1) == mat::Air::ID;
+
+            DECAY => Move(1, 0, 0)  chance 1/12 if n.below_is_solid && n.get_ty(1, 0, 0) == mat::Air::ID;
+            DECAY => Move(-1, 0, 0) chance 1/12 if n.below_is_solid && n.get_ty(-1, 0, 0) == mat::Air::ID;
+            DECAY => Move(0, 0, 1)  chance 1/12 if n.below_is_solid && n.get_ty(0, 0, 1) == mat::Air::ID;
+            DECAY => Move(0, 0, -1) chance 1/12 if n.below_is_solid && n.get_ty(0, 0, -1) == mat::Air::ID;
 
             GROW1     => Dirt(SAND)       after 2  if n.same[mat::Water::ID as usize] > 0;
+            GROW1     => Veget(LOG)       after 80 chance 1/64
+                if n.get_ty(0, 1, 0) == mat::Air::ID
+                && n.get(1, 0, 0) == mat::Veget::new(mat::Veget::GROW1, 0)
+                && n.get(-1, 0, 0) == mat::Veget::new(mat::Veget::GROW1, 0)
+                && n.get(0, 0, 1) == mat::Veget::new(mat::Veget::GROW1, 0)
+                && n.get(0, 0, -1) == mat::Veget::new(mat::Veget::GROW1, 0);
             GROW1     => Veget(SHRUB)     after 20 if n.counts[mat::Veget::ID as usize] < 4;
             GROW1     => Veget(GROW1)     after 40;
 
@@ -352,12 +368,141 @@ define_automata! {
             SEA_GRASS => Veget(SEA_GRASS) after 40 if n.above[mat::Water::ID as usize] > 0;
             SEA_GRASS => Dirt(DRY)        after 40 if n.counts[mat::Water::ID as usize] <= 2;
 
+            SHRUB     => Interact(0, 1, 0, Veget(SHRUB)) after 20
+                if n.get_ty(0, 1, 0) == mat::Air::ID
+                && (n.get(1, 0, 0) == mat::Veget::new(mat::Veget::GROW1, 0)
+                || n.get(-1, 0, 0) == mat::Veget::new(mat::Veget::GROW1, 0)
+                || n.get(0, 0, 1) == mat::Veget::new(mat::Veget::GROW1, 0)
+                || n.get(0, 0, -1) == mat::Veget::new(mat::Veget::GROW1, 0)
+                || n.get(0, -1, 0) == mat::Veget::new(mat::Veget::GROW1, 0));
+            SHRUB     => Interact(1, 0, 0, Veget(SHRUB)) chance 1/24 if n.get(1, 0, 0) == mat::Veget::new(mat::Veget::GROW1, 0);
+            SHRUB     => Interact(-1, 0, 0, Veget(SHRUB)) chance 1/24 if n.get(-1, 0, 0) == mat::Veget::new(mat::Veget::GROW1, 0);
+            SHRUB     => Interact(0, 0, 1, Veget(SHRUB)) chance 1/24 if n.get(0, 0, 1) == mat::Veget::new(mat::Veget::GROW1, 0);
+            SHRUB     => Interact(0, 0, -1, Veget(SHRUB)) chance 1/24 if n.get(0, 0, -1) == mat::Veget::new(mat::Veget::GROW1, 0);
+            SHRUB     => Veget(LOG)       after 120 chance 1/48
+                if (n.get(1, 0, 0) == mat::Veget::new(mat::Veget::GROW1, 0)
+                || n.get(-1, 0, 0) == mat::Veget::new(mat::Veget::GROW1, 0)
+                || n.get(0, 0, 1) == mat::Veget::new(mat::Veget::GROW1, 0)
+                || n.get(0, 0, -1) == mat::Veget::new(mat::Veget::GROW1, 0)
+                || n.get(0, -1, 0) == mat::Veget::new(mat::Veget::GROW1, 0));
             SHRUB     => Veget(SHRUB)     after 40;
+
+            LOG       => Interact(0, 1, 0, Veget(LOG)) after 24 chance 1/2
+                if n.get_ty(0, 1, 0) == mat::Air::ID
+                && n.get(0, -1, 0) == mat::Veget::new(mat::Veget::LOG, 0);
+            LOG       => Interact(0, 1, 0, Veget(LOG)) after 30
+                if n.get_ty(0, 1, 0) == mat::Air::ID
+                && (n.get(1, 0, 0) == mat::Veget::new(mat::Veget::GROW1, 0)
+                || n.get(-1, 0, 0) == mat::Veget::new(mat::Veget::GROW1, 0)
+                || n.get(0, 0, 1) == mat::Veget::new(mat::Veget::GROW1, 0)
+                || n.get(0, 0, -1) == mat::Veget::new(mat::Veget::GROW1, 0)
+                || n.get(0, -1, 0) == mat::Veget::new(mat::Veget::GROW1, 0));
+            LOG       => Interact(0, 1, 0, Veget(LEAF)) after 30
+                if n.get_ty(0, 1, 0) == mat::Air::ID
+                && n.get(1, 0, 0) != mat::Veget::new(mat::Veget::GROW1, 0)
+                && n.get(-1, 0, 0) != mat::Veget::new(mat::Veget::GROW1, 0)
+                && n.get(0, 0, 1) != mat::Veget::new(mat::Veget::GROW1, 0)
+                && n.get(0, 0, -1) != mat::Veget::new(mat::Veget::GROW1, 0)
+                && n.get(0, -1, 0) != mat::Veget::new(mat::Veget::GROW1, 0);
+            LOG       => Interact(1, 0, 0, Veget(LEAF)) chance 1/1
+                if n.get_ty(1, 0, 0) == mat::Air::ID
+                && n.get_ty(1, -1, 0) == mat::Air::ID
+                && n.get(1, 0, 0) != mat::Veget::new(mat::Veget::GROW1, 0)
+                && n.get(-1, 0, 0) != mat::Veget::new(mat::Veget::GROW1, 0)
+                && n.get(0, 0, 1) != mat::Veget::new(mat::Veget::GROW1, 0)
+                && n.get(0, 0, -1) != mat::Veget::new(mat::Veget::GROW1, 0)
+                && n.get(0, -1, 0) != mat::Veget::new(mat::Veget::GROW1, 0);
+            LOG       => Interact(-1, 0, 0, Veget(LEAF)) chance 1/1
+                if n.get_ty(-1, 0, 0) == mat::Air::ID
+                && n.get_ty(-1, -1, 0) == mat::Air::ID
+                && n.get(1, 0, 0) != mat::Veget::new(mat::Veget::GROW1, 0)
+                && n.get(-1, 0, 0) != mat::Veget::new(mat::Veget::GROW1, 0)
+                && n.get(0, 0, 1) != mat::Veget::new(mat::Veget::GROW1, 0)
+                && n.get(0, 0, -1) != mat::Veget::new(mat::Veget::GROW1, 0)
+                && n.get(0, -1, 0) != mat::Veget::new(mat::Veget::GROW1, 0);
+            LOG       => Interact(0, 0, 1, Veget(LEAF)) chance 1/1
+                if n.get_ty(0, 0, 1) == mat::Air::ID
+                && n.get_ty(0, -1, 1) == mat::Air::ID
+                && n.get(1, 0, 0) != mat::Veget::new(mat::Veget::GROW1, 0)
+                && n.get(-1, 0, 0) != mat::Veget::new(mat::Veget::GROW1, 0)
+                && n.get(0, 0, 1) != mat::Veget::new(mat::Veget::GROW1, 0)
+                && n.get(0, 0, -1) != mat::Veget::new(mat::Veget::GROW1, 0)
+                && n.get(0, -1, 0) != mat::Veget::new(mat::Veget::GROW1, 0);
+            LOG       => Interact(0, 0, -1, Veget(LEAF)) chance 1/1
+                if n.get_ty(0, 0, -1) == mat::Air::ID
+                && n.get_ty(0, -1, -1) == mat::Air::ID
+                && n.get(1, 0, 0) != mat::Veget::new(mat::Veget::GROW1, 0)
+                && n.get(-1, 0, 0) != mat::Veget::new(mat::Veget::GROW1, 0)
+                && n.get(0, 0, 1) != mat::Veget::new(mat::Veget::GROW1, 0)
+                && n.get(0, 0, -1) != mat::Veget::new(mat::Veget::GROW1, 0)
+                && n.get(0, -1, 0) != mat::Veget::new(mat::Veget::GROW1, 0);
+            LOG       => Veget(DECAY)     after 900 chance 1/3
+                if n.above[mat::Air::ID as usize] > 0;
             LOG       => Veget(LOG)       after 40;
+
+            LEAF      => Interact(1, 0, 0, Veget(LEAF)) chance 1/8
+                if n.get_ty(1, 0, 0) == mat::Air::ID
+                && n.get_ty(1, -1, 0) == mat::Air::ID
+                && n.count(mat::Veget::ID, mat::Veget::LOG) > 0
+                && n.count(mat::Veget::ID, mat::Veget::LEAF) < 10;
+            LEAF      => Interact(-1, 0, 0, Veget(LEAF)) chance 1/8
+                if n.get_ty(-1, 0, 0) == mat::Air::ID
+                && n.get_ty(-1, -1, 0) == mat::Air::ID
+                && n.count(mat::Veget::ID, mat::Veget::LOG) > 0
+                && n.count(mat::Veget::ID, mat::Veget::LEAF) < 10;
+            LEAF      => Interact(0, 0, 1, Veget(LEAF)) chance 1/8
+                if n.get_ty(0, 0, 1) == mat::Air::ID
+                && n.get_ty(0, -1, 1) == mat::Air::ID
+                && n.count(mat::Veget::ID, mat::Veget::LOG) > 0
+                && n.count(mat::Veget::ID, mat::Veget::LEAF) < 10;
+            LEAF      => Interact(0, 0, -1, Veget(LEAF)) chance 1/8
+                if n.get_ty(0, 0, -1) == mat::Air::ID
+                && n.get_ty(0, -1, -1) == mat::Air::ID
+                && n.count(mat::Veget::ID, mat::Veget::LOG) > 0
+                && n.count(mat::Veget::ID, mat::Veget::LEAF) < 10;
+            LEAF      => Interact(1, 1, 0, Veget(LEAF)) chance 1/24
+                if n.get_ty(1, 1, 0) == mat::Air::ID
+                && n.get_ty(1, 0, 0) == mat::Air::ID
+                && n.count(mat::Veget::ID, mat::Veget::LOG) > 0
+                && n.count(mat::Veget::ID, mat::Veget::LEAF) < 10;
+            LEAF      => Interact(-1, 1, 0, Veget(LEAF)) chance 1/24
+                if n.get_ty(-1, 1, 0) == mat::Air::ID
+                && n.get_ty(-1, 0, 0) == mat::Air::ID
+                && n.count(mat::Veget::ID, mat::Veget::LOG) > 0
+                && n.count(mat::Veget::ID, mat::Veget::LEAF) < 10;
+            LEAF      => Interact(0, 1, 1, Veget(LEAF)) chance 1/24
+                if n.get_ty(0, 1, 1) == mat::Air::ID
+                && n.get_ty(0, 0, 1) == mat::Air::ID
+                && n.count(mat::Veget::ID, mat::Veget::LOG) > 0
+                && n.count(mat::Veget::ID, mat::Veget::LEAF) < 10;
+            LEAF      => Interact(0, 1, -1, Veget(LEAF)) chance 1/24
+                if n.get_ty(0, 1, -1) == mat::Air::ID
+                && n.get_ty(0, 0, -1) == mat::Air::ID
+                && n.count(mat::Veget::ID, mat::Veget::LOG) > 0
+                && n.count(mat::Veget::ID, mat::Veget::LEAF) < 10;
+
+            LEAF      => Move(0, -1, 0) after 1
+                if n.get_ty(0, -1, 0) == mat::Air::ID
+                && n.get(0, 1, 0) != mat::Veget::new(mat::Veget::LOG, 0)
+                && n.get(0, 1, 0) != mat::Veget::new(mat::Veget::SHRUB, 0)
+                && n.get(0, 1, 0) != mat::Veget::new(mat::Veget::LEAF, 0)
+                && n.get(1, 0, 0) != mat::Veget::new(mat::Veget::LOG, 0)
+                && n.get(1, 0, 0) != mat::Veget::new(mat::Veget::SHRUB, 0)
+                && n.get(1, 0, 0) != mat::Veget::new(mat::Veget::LEAF, 0)
+                && n.get(-1, 0, 0) != mat::Veget::new(mat::Veget::LOG, 0)
+                && n.get(-1, 0, 0) != mat::Veget::new(mat::Veget::SHRUB, 0)
+                && n.get(-1, 0, 0) != mat::Veget::new(mat::Veget::LEAF, 0)
+                && n.get(0, 0, 1) != mat::Veget::new(mat::Veget::LOG, 0)
+                && n.get(0, 0, 1) != mat::Veget::new(mat::Veget::SHRUB, 0)
+                && n.get(0, 0, 1) != mat::Veget::new(mat::Veget::LEAF, 0)
+                && n.get(0, 0, -1) != mat::Veget::new(mat::Veget::LOG, 0)
+                && n.get(0, 0, -1) != mat::Veget::new(mat::Veget::SHRUB, 0)
+                && n.get(0, 0, -1) != mat::Veget::new(mat::Veget::LEAF, 0);
             LEAF      => Veget(LEAF)      after 40;
 
             _         => Veget(DECAY)     after 50;
         }
+
     }
 }
 
