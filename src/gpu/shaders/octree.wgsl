@@ -313,8 +313,8 @@ fn trace_reflection(ro: vec3<f32>, rd: vec3<f32>) -> vec3<f32> {
             let cell    = n.data & 0xFFFFu;
             let pal_idx = pal_index_from_cell(cell);
 
-            // --- REVISED: Robust Partial Block Reflection ---
-            let is_water = (pal_idx == WATER_CELL_TYPE);
+            // --- REVISED: Robust Partial Block Reflection ---            
+            let is_water = (ca_type(cell) == WATER_CELL_TYPE);
             if (is_water) {
                  let qty     = ca_qty(cell);
                  let qty_max = f32(QTY_MASK);
