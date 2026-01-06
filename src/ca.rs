@@ -331,6 +331,8 @@ define_automata! {
             SAND => Dirt(DRY)    after 400 if n.counts[mat::Veget::ID as usize] > 0 && n.same[mat::Water::ID as usize] == 0;
         }
         Veget {
+            GROW1     => Veget(SEA_GRASS) after 5  if n.above[mat::Water::ID as usize] > 0 || n.same[mat::Water::ID as usize] > 0;
+            GROW1     => Stone(0)         after 20 chance 1/4 if n.above[mat::Water::ID as usize] > 0 || n.same[mat::Water::ID as usize] > 0;
             GROW1 => Move(0, -1, 0) after 1 if n.below_is_empty;
             DECAY => Move(0, -1, 0) after 1 if n.below_is_empty;
             SEA_GRASS => Move(0, -1, 0) after 1 if n.below_is_empty;
@@ -358,7 +360,7 @@ define_automata! {
                 && n.get(-1, 0, 0) == mat::Veget::new(mat::Veget::GROW1, 0)
                 && n.get(0, 0, 1) == mat::Veget::new(mat::Veget::GROW1, 0)
                 && n.get(0, 0, -1) == mat::Veget::new(mat::Veget::GROW1, 0);
-            GROW1     => Veget(SHRUB)     after 20 if n.counts[mat::Veget::ID as usize] < 4;
+            GROW1     => Veget(SHRUB)     after 20 chance 1/4 if n.counts[mat::Veget::ID as usize] < 4;
             GROW1     => Veget(GROW1)     after 40;
 
             DECAY     => Veget(GROW1)     after 5  if n.above[mat::Air::ID as usize] > 0;
@@ -368,7 +370,7 @@ define_automata! {
             SEA_GRASS => Veget(SEA_GRASS) after 40 if n.above[mat::Water::ID as usize] > 0;
             SEA_GRASS => Dirt(DRY)        after 40 if n.counts[mat::Water::ID as usize] <= 2;
 
-            SHRUB     => Interact(0, 1, 0, Veget(SHRUB)) after 20
+            SHRUB     => Interact(0, 1, 0, Veget(SHRUB)) after 20 chance 1/20
                 if n.get_ty(0, 1, 0) == mat::Air::ID
                 && (n.get(1, 0, 0) == mat::Veget::new(mat::Veget::GROW1, 0)
                 || n.get(-1, 0, 0) == mat::Veget::new(mat::Veget::GROW1, 0)
@@ -438,7 +440,10 @@ define_automata! {
                 && n.get(0, -1, 0) != mat::Veget::new(mat::Veget::GROW1, 0);
             LOG       => Veget(DECAY)     after 900 chance 1/3
                 if n.above[mat::Air::ID as usize] > 0;
+            LOG       => Dirt(DRY)        after 10 if n.counts[mat::Water::ID as usize] > 2;
             LOG       => Veget(LOG)       after 40;
+            LOG       => Veget(DECAY)     after 500 if n.counts[mat::Water::ID as usize] > 0;
+            LEAF      => Dirt(MUD)        after 10 if n.counts[mat::Water::ID as usize] > 0;
 
             LEAF      => Interact(1, 0, 0, Veget(LEAF)) chance 1/8
                 if n.get_ty(1, 0, 0) == mat::Air::ID
@@ -500,6 +505,7 @@ define_automata! {
                 && n.get(0, 0, -1) != mat::Veget::new(mat::Veget::LEAF, 0);
             LEAF      => Veget(LEAF)      after 40;
 
+            LEAF      => Dirt(MUD)        after 1  if n.above[mat::Water::ID as usize] > 0 || n.same[mat::Water::ID as usize] > 0;
             _         => Veget(DECAY)     after 50;
         }
 
