@@ -269,14 +269,14 @@ define_voxel_registry! {
             }
         },
         Veget = 3 => {
-            color: [0.1, 0.8, 0.1, 1.0],
+            color: [0.15, 0.90, 0.15, 1.0],
             subtypes {
                 DECAY     = 0 => color: [0.55, 0.45, 0.25, 1.0],
                 GROW1     = 1,
-                SEA_GRASS = 2 => color: [0.00, 0.60, 0.55, 1.0],
-                SHRUB     = 3 => color: [0.06, 0.48, 0.06, 1.0],
+                SEA_GRASS = 2 => color: [0.00, 0.32, 0.30, 1.0],
+                SHRUB     = 3 => color: [0.12, 0.70, 0.12, 1.0],
                 LOG       = 4 => color: [0.36, 0.25, 0.15, 1.0],
-                LEAF      = 5 => color: [0.20, 0.75, 0.15, 1.0]
+                LEAF      = 5 => color: [0.35, 0.90, 0.25, 1.0]
             }
         },
         Water = 4 => { color: [0.1, 0.4, 0.8, 0.5] }

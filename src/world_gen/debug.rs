@@ -101,27 +101,55 @@ impl DebugWorld {
         // 2. Generate Blobs
         let mut blobs = Vec::with_capacity(blob_count as usize);
 
-        // We define a weighted list where Water appears only once,
-        // but other elements appear multiple times.
-        // Total items: 8. Water chance: 1/8 (12.5%).
-        // Previous chance was 1/4 (25%). This effectively halves the water blobs.
         let weighted_mats = [
             CellType::Dirt,
-            CellType::Dirt, // 2 slots Dirt
+            CellType::Dirt,
             CellType::Veget,
-            CellType::Veget, // 2 slots Veget
+            CellType::Veget,
             CellType::Stone,
             CellType::Stone,
-            CellType::Water, // 3 slots Stone (makes mountains slightly more common)
-            CellType::Water, // 1 slot Water
+            CellType::Water,
+            CellType::Water,
         ];
+
+        // --- Layer stacking setup (once) ---
+        let world_floor = stone_thickness.max(1) as i32;
+        
+        let y_scale = 0.001;
+
+        // voxel() uses dy*2, so vertical half-extent is ~r/2.
+        // Full vertical height ~ r*max_factor (plus padding); estimate with max_radius for layer sizing.
+        let est_blob_height = (((max_radius as f64) * max_factor) * y_scale).ceil() as i32;
+        let layer_height = (est_blob_height + 2).max(1);
+
+        // Fit in lower half of world
+        let half_h = (n / 2).max(1);
+        let max_layers = if half_h > world_floor {
+            ((half_h - world_floor) / layer_height).max(1)
+        } else {
+            1
+        };
 
         if n > 0 {
             for i in 0..(blob_count as usize) {
                 let r = get_random(i, 0.0, min_radius as i32, max_radius as i32) as f64;
                 let cx = get_random(i, 100.0, 0, n - 1);
-                let cy = get_random(i, 200.0, 0, n - 1);
                 let cz = get_random(i, 300.0, 0, n - 1);
+
+                let blobs_per_layer = ((blob_count as i32 + max_layers - 1) / max_layers).max(1);
+                let layer = ((i as i32) / blobs_per_layer).min(max_layers - 1);
+                
+                // Per-blob vertical band height estimate (tighter than using max_radius)
+                let blob_h = (((r * max_factor) * y_scale).ceil() as i32 + 2).max(1);
+
+                let band_min = world_floor + layer * layer_height;
+                let band_max = (band_min + blob_h - 1).min(half_h - 1);
+
+                let cy = if band_max > band_min {
+                    get_random(i, 200.0, band_min, band_max)
+                } else {
+                    band_min
+                };
 
                 // Random noise offset
                 let nx = get_random(i, 500.0, -10000, 10000) as f64;
@@ -265,7 +293,7 @@ impl VoxelSource for DebugWorld {
                 }
 
                 let dx = xi - b.cx;
-                let dy = yi - b.cy;
+                let dy = (yi - b.cy) * 10;
                 let dz = zi - b.cz;
                 let dist_sq = dx * dx + dy * dy + dz * dz;
 
