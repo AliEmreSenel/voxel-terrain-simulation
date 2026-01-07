@@ -1,6 +1,7 @@
-// svo.rs
-use crate::ca::{ca16, SimulationWorkspace};
+use crate::ca::ca16;
+use crate::ca::SimulationWorkspace;
 use crate::utils::decode_morton_32;
+use crate::utils::spread_bits;
 use crate::worlds::perlin::PerlinWorld;
 use glam::IVec3;
 use log::debug;
@@ -8,9 +9,58 @@ use rayon::join;
 use std::cell::RefCell;
 use std::time::Instant;
 
-/* ==================================================================================
-SECTION 1: CORE DATA STRUCTURES
-================================================================================== */
+/* ==================== 1. COMPACT RESULT STRUCTURE ==================== */
+
+// Optimization: Pack RecResult into 4 bytes (u32) instead of enum overhead.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+struct PackedResult(u32);
+
+impl PackedResult {
+    const EMPTY: Self = Self(0);
+    const LEAF_BASE: u32 = 1;
+    const NODE_FLAG: u32 = 0x8000_0000;
+
+    #[inline(always)]
+    fn empty() -> Self {
+        Self::EMPTY
+    }
+
+    #[inline(always)]
+    fn leaf(val: u16) -> Self {
+        // Map 0..65535 to 1..65536
+        Self(Self::LEAF_BASE + val as u32)
+    }
+
+    #[inline(always)]
+    fn node(idx: u32) -> Self {
+        Self(Self::NODE_FLAG | idx)
+    }
+
+    #[inline(always)]
+    fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    #[inline(always)]
+    fn as_leaf(self) -> Option<u16> {
+        if self.0 >= Self::LEAF_BASE && self.0 < Self::NODE_FLAG {
+            Some((self.0 - Self::LEAF_BASE) as u16)
+        } else {
+            None
+        }
+    }
+
+    #[inline(always)]
+    fn as_node(self) -> Option<u32> {
+        if (self.0 & Self::NODE_FLAG) != 0 {
+            Some(self.0 & !Self::NODE_FLAG)
+        } else {
+            None
+        }
+    }
+}
+
+/* ==================== 2. CORE DATA STRUCTURES ==================== */
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
@@ -30,9 +80,7 @@ pub struct Svo {
     pub requested_size: u32,
 }
 
-/* ==================================================================================
-SECTION 2: FAST BUILDER (Unified Optimization)
-================================================================================== */
+/* ==================== 3. FAST BUILDER ==================== */
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct InternalEntry {
@@ -41,22 +89,14 @@ struct InternalEntry {
     node_idx: u32,
 }
 
-/// A specialized, allocation-free builder used for both Parallel Gen and Simulation.
 #[derive(Clone, Debug)]
 pub struct FastBuilder {
-    // Output buffers
     pub nodes: Vec<Node>,
     pub children: Vec<u32>,
-
-    // Cache 1: Direct map for Leaves (value -> node_idx).
     leaf_cache: Vec<u32>,
-
-    // Cache 2: Linear Probe Hash Table for Internal Nodes.
     table: Vec<Option<InternalEntry>>,
     table_mask: usize,
     count: usize,
-
-    // Stats
     pub empties_cnt: u64,
 }
 
@@ -79,7 +119,6 @@ impl FastBuilder {
     #[inline(always)]
     pub fn get_leaf(&mut self, val: u16) -> u32 {
         let v_idx = val as usize;
-        // Safe because leaf_cache is size 65536 (u16::MAX + 1)
         let cached = self.leaf_cache[v_idx];
         if cached != u32::MAX {
             return cached;
@@ -134,7 +173,6 @@ impl FastBuilder {
         });
 
         self.count += 1;
-
         if self.count * 4 > self.table.len() * 3 {
             self.grow();
         }
@@ -163,11 +201,9 @@ impl FastBuilder {
     }
 }
 
-/// Optimized FxHash-like mixer for short keys.
 #[inline(always)]
 fn fold_hash(mask: u8, children: &[u32; 8]) -> u64 {
     let mut h = mask as u64;
-    // Unrolling helps the optimizer pipeline instructions
     h = (h.rotate_left(5) ^ children[0] as u64).wrapping_mul(0x517cc1b727220a95);
     h = (h.rotate_left(5) ^ children[1] as u64).wrapping_mul(0x517cc1b727220a95);
     h = (h.rotate_left(5) ^ children[2] as u64).wrapping_mul(0x517cc1b727220a95);
@@ -179,9 +215,7 @@ fn fold_hash(mask: u8, children: &[u32; 8]) -> u64 {
     h
 }
 
-/* ==================================================================================
-SECTION 3: SIMULATION IMPLEMENTATION
-================================================================================== */
+/* ==================== 4. SIMULATION IMPLEMENTATION ==================== */
 
 impl Svo {
     pub fn update_from_dense_grid(
@@ -205,17 +239,26 @@ impl Svo {
             stride_z,
         };
 
-        let new_root = ctx.rebuild_rec(0, 0, 0, padded_size, self.root, None);
+        let new_root_res = ctx.rebuild_rec(0, 0, 0, padded_size, self.root, None);
+
+        let root_idx = if let Some(idx) = new_root_res.as_node() {
+            Some(idx)
+        } else if let Some(val) = new_root_res.as_leaf() {
+            Some(builder.get_leaf(val))
+        } else {
+            None
+        };
 
         Svo {
             nodes: std::mem::take(&mut builder.nodes),
             children: std::mem::take(&mut builder.children),
-            root: new_root.node_idx(),
+            root: root_idx,
             padded_size,
             requested_size: self.requested_size,
         }
     }
 
+    // Helper to walk SVO and visualize/debug (kept from previous code)
     #[inline]
     pub fn walk_leaves(
         &self,
@@ -226,6 +269,9 @@ impl Svo {
         size: u32,
         f: &mut impl FnMut(u32, u32, u32, u32, u16),
     ) {
+        if node_idx as usize >= self.nodes.len() {
+            return;
+        }
         let n = self.nodes[node_idx as usize];
         if n.tag == 1 {
             f(x0, y0, z0, size, n.value);
@@ -233,16 +279,17 @@ impl Svo {
         }
         let h = size >> 1;
         let mut rank = 0u32;
-        // Loop unrolling for 8 octants
         for oct in 0..8 {
             if (n.child_mask & (1 << oct)) != 0 {
                 let child_ptr = n.first_child + rank;
                 rank += 1;
-                let child_idx = self.children[child_ptr as usize];
-                let nx0 = x0 + if (oct & 1) != 0 { h } else { 0 };
-                let ny0 = y0 + if (oct & 2) != 0 { h } else { 0 };
-                let nz0 = z0 + if (oct & 4) != 0 { h } else { 0 };
-                self.walk_leaves(child_idx, nx0, ny0, nz0, h, f);
+                if (child_ptr as usize) < self.children.len() {
+                    let child_idx = self.children[child_ptr as usize];
+                    let nx0 = x0 + if (oct & 1) != 0 { h } else { 0 };
+                    let ny0 = y0 + if (oct & 2) != 0 { h } else { 0 };
+                    let nz0 = z0 + if (oct & 4) != 0 { h } else { 0 };
+                    self.walk_leaves(child_idx, nx0, ny0, nz0, h, f);
+                }
             }
         }
     }
@@ -258,23 +305,6 @@ struct UpdateContext<'a> {
     stride_z: usize,
 }
 
-#[derive(Copy, Clone)]
-enum RecResult {
-    Empty,
-    Leaf(u16),
-    Node(u32),
-}
-
-impl RecResult {
-    #[inline(always)]
-    fn node_idx(self) -> Option<u32> {
-        match self {
-            RecResult::Node(idx) => Some(idx),
-            _ => None,
-        }
-    }
-}
-
 impl<'a> UpdateContext<'a> {
     fn rebuild_rec(
         &mut self,
@@ -284,12 +314,11 @@ impl<'a> UpdateContext<'a> {
         size: u32,
         old_node_idx: Option<u32>,
         inherited_val: Option<u16>,
-    ) -> RecResult {
+    ) -> PackedResult {
         let max_x = x + size - 1;
         let max_y = y + size - 1;
         let max_z = z + size - 1;
 
-        // Bounding box check
         let intersects = !(max_x < self.dirty_min.x as u32
             || x > self.dirty_max.x as u32
             || max_y < self.dirty_min.y as u32
@@ -298,25 +327,24 @@ impl<'a> UpdateContext<'a> {
             || z > self.dirty_max.z as u32);
 
         if !intersects {
-            // Optimization: If fully outside, clone the old tree
             if let Some(idx) = old_node_idx {
                 return self.copy_subtree(idx);
             }
             if let Some(val) = inherited_val {
                 if ca16::is_air(val) {
-                    return RecResult::Empty;
+                    return PackedResult::empty();
                 }
-                return RecResult::Leaf(val);
+                return PackedResult::leaf(val);
             }
-            return RecResult::Empty;
+            return PackedResult::empty();
         }
 
         if size == 16 {
-            return self.build_grid_rec(x, y, z, size);
+            return self.build_grid_iterative_16(x, y, z);
         }
 
         let h = size / 2;
-        let mut child_results = [RecResult::Empty; 8];
+        let mut child_results = [PackedResult::empty(); 8];
         let mut all_empty = true;
         let mut old_node_data = None;
 
@@ -334,21 +362,20 @@ impl<'a> UpdateContext<'a> {
 
             child_results[i] = self.rebuild_rec(cx, cy, cz, h, child_old_idx, child_inherited);
 
-            if !matches!(child_results[i], RecResult::Empty) {
+            if !child_results[i].is_empty() {
                 all_empty = false;
             }
         }
 
         if all_empty {
-            return RecResult::Empty;
+            return PackedResult::empty();
         }
 
-        // Check if all children are identical leaves
-        if let RecResult::Leaf(first_val) = child_results[0] {
+        if let Some(first_val) = child_results[0].as_leaf() {
             let mut all_same = true;
             for i in 1..8 {
-                match child_results[i] {
-                    RecResult::Leaf(v) if v == first_val => {}
+                match child_results[i].as_leaf() {
+                    Some(v) if v == first_val => {}
                     _ => {
                         all_same = false;
                         break;
@@ -356,22 +383,268 @@ impl<'a> UpdateContext<'a> {
                 }
             }
             if all_same {
-                return RecResult::Leaf(first_val);
+                return PackedResult::leaf(first_val);
             }
         }
 
         self.finalize_node(&child_results, None)
     }
 
-    fn copy_subtree(&mut self, old_idx: u32) -> RecResult {
+    // FIXED ITERATIVE BUILDER
+    fn build_grid_iterative_16(&mut self, x0: u32, y0: u32, z0: u32) -> PackedResult {
+        let mut level_512 = [PackedResult::empty(); 512];
+
+        let mut accum_or = 0u16;
+
+        // Uniformity tracking
+        // We initialize with the first voxel we find, or handle it inside the loop.
+        let mut is_uniform = true;
+        let mut first_val = None;
+
+        let base_offset =
+            (x0 as usize) + (y0 as usize * self.stride_y) + (z0 as usize * self.stride_z);
+
+        // Iterate in 2x2x2 blocks
+        for bz in 0..8 {
+            let z_start = base_offset + (bz * 2) * self.stride_z;
+            for by in 0..8 {
+                let y_start = z_start + (by * 2) * self.stride_y;
+                for bx in 0..8 {
+                    // Morton index for the 512-array
+                    let block_idx = (spread_bits(bz as u32) << 2)
+                        | (spread_bits(by as u32) << 1)
+                        | spread_bits(bx as u32);
+
+                    // Read 2x2x2 block
+                    let x_start = bx * 2;
+                    let v0 = self.grid[y_start + x_start];
+                    let v1 = self.grid[y_start + x_start + 1];
+                    let v2 = self.grid[y_start + self.stride_y + x_start];
+                    let v3 = self.grid[y_start + self.stride_y + x_start + 1];
+                    let v4 = self.grid[y_start + self.stride_z + x_start];
+                    let v5 = self.grid[y_start + self.stride_z + x_start + 1];
+                    let v6 = self.grid[y_start + self.stride_z + self.stride_y + x_start];
+                    let v7 = self.grid[y_start + self.stride_z + self.stride_y + x_start + 1];
+
+                    let vals = [v0, v1, v2, v3, v4, v5, v6, v7];
+
+                    // Process this 2x2x2 block immediately
+                    level_512[block_idx as usize] = self.reduce_leaves_to_node(&vals);
+
+                    // Global stats for early exit
+                    for &v in &vals {
+                        accum_or |= v;
+
+                        // Strict uniformity check (including Air)
+                        match first_val {
+                            None => first_val = Some(v),
+                            Some(fv) => {
+                                if fv != v {
+                                    is_uniform = false;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Global Early Exits
+        if accum_or == 0 {
+            return PackedResult::empty();
+        }
+
+        // Only return a leaf if strictly EVERYTHING was the same (and not Air, though accum_or checks that)
+        if is_uniform {
+            if let Some(v) = first_val {
+                return PackedResult::leaf(v);
+            }
+        }
+
+        // Level 512 -> Level 64
+        let mut level_64 = [PackedResult::empty(); 64];
+        for i in 0..64 {
+            let chunk = &level_512[i * 8..(i + 1) * 8];
+            level_64[i] = self.finalize_node(chunk, None);
+        }
+
+        // Level 64 -> Level 8
+        let mut level_8 = [PackedResult::empty(); 8];
+        for i in 0..8 {
+            let chunk = &level_64[i * 8..(i + 1) * 8];
+            level_8[i] = self.finalize_node(chunk, None);
+        }
+
+        // Level 8 -> Root
+        self.finalize_node(&level_8, None)
+    }
+
+    #[inline(always)]
+    fn reduce_leaves_to_node(&mut self, chunk: &[u16]) -> PackedResult {
+        let mut mask: u8 = 0;
+        let mut all_same = true;
+        let first = chunk[0];
+        let mut has_content = false;
+
+        let mut type_keys = [0u8; 8];
+        let mut type_counts = [0u8; 8];
+        let mut num_types = 0;
+        let mut has_veg = false;
+
+        for (i, &val) in chunk.iter().enumerate() {
+            if val != 0 {
+                has_content = true;
+                mask |= 1 << i;
+                if val != first {
+                    all_same = false;
+                }
+
+                let ty = ca16::ty_raw(val) as u8;
+                if ty == ca16::Veget::ID as u8 {
+                    has_veg = true;
+                }
+
+                let mut found = false;
+                for k in 0..num_types {
+                    if type_keys[k] == ty {
+                        type_counts[k] += 1;
+                        found = true;
+                        break;
+                    }
+                }
+                if !found {
+                    type_keys[num_types] = ty;
+                    type_counts[num_types] = 1;
+                    num_types += 1;
+                }
+            } else {
+                all_same = false;
+            }
+        }
+
+        if !has_content {
+            return PackedResult::empty();
+        }
+        if mask == 0xFF && all_same {
+            return PackedResult::leaf(first);
+        }
+
+        let mut child_indices = [0u32; 8];
+        let mut ptr = 0;
+        for &val in chunk {
+            if val != 0 {
+                child_indices[ptr] = self.builder.get_leaf(val);
+                ptr += 1;
+            }
+        }
+
+        let parent_val = self.compute_dominant(has_veg, num_types, &type_keys, &type_counts);
+        let idx = self
+            .builder
+            .get_internal(mask, &child_indices[..ptr], parent_val);
+        PackedResult::node(idx)
+    }
+
+    fn finalize_node(
+        &mut self,
+        results: &[PackedResult],
+        explicit_val: Option<u16>,
+    ) -> PackedResult {
+        let mut child_mask = 0u8;
+        let mut child_indices = [0u32; 8];
+        let mut ptr = 0;
+
+        let mut type_keys = [0u8; 8];
+        let mut type_counts = [0u8; 8];
+        let mut num_types = 0;
+        let mut has_veg = false;
+
+        for (i, res) in results.iter().enumerate() {
+            if res.is_empty() {
+                continue;
+            }
+
+            child_mask |= 1 << i;
+            let (idx, val_for_stats) = if let Some(v) = res.as_leaf() {
+                (self.builder.get_leaf(v), v)
+            } else if let Some(idx) = res.as_node() {
+                let v = self.builder.nodes[idx as usize].value;
+                (idx, v)
+            } else {
+                (0, 0)
+            };
+            child_indices[ptr] = idx;
+            ptr += 1;
+
+            if explicit_val.is_none() {
+                let ty = ca16::ty_raw(val_for_stats) as u8;
+                if ty == ca16::Veget::ID as u8 {
+                    has_veg = true;
+                }
+
+                let mut found = false;
+                for k in 0..num_types {
+                    if type_keys[k] == ty {
+                        type_counts[k] += 1;
+                        found = true;
+                        break;
+                    }
+                }
+                if !found {
+                    type_keys[num_types] = ty;
+                    type_counts[num_types] = 1;
+                    num_types += 1;
+                }
+            }
+        }
+
+        if child_mask == 0 {
+            return PackedResult::empty();
+        }
+
+        let parent_val = if let Some(v) = explicit_val {
+            v
+        } else {
+            self.compute_dominant(has_veg, num_types, &type_keys, &type_counts)
+        };
+
+        let idx = self
+            .builder
+            .get_internal(child_mask, &child_indices[..ptr], parent_val);
+        PackedResult::node(idx)
+    }
+
+    #[inline(always)]
+    fn compute_dominant(
+        &self,
+        has_veg: bool,
+        num_types: usize,
+        keys: &[u8; 8],
+        counts: &[u8; 8],
+    ) -> u16 {
+        if has_veg {
+            return ca16::Veget::new(0, ca16::QTY_MAX);
+        }
+        let mut best_ty = 0;
+        let mut best_count = 0;
+        for k in 0..num_types {
+            if counts[k] > best_count {
+                best_count = counts[k];
+                best_ty = keys[k];
+            }
+        }
+        ca16::pack_raw(best_ty as u16, 0, ca16::QTY_MAX)
+    }
+
+    fn copy_subtree(&mut self, old_idx: u32) -> PackedResult {
         let old_node = &self.old_svo.nodes[old_idx as usize];
 
         if old_node.tag == 1 {
             let idx = self.builder.get_leaf(old_node.value);
-            return RecResult::Node(idx);
+            return PackedResult::node(idx);
         }
 
-        let mut child_results = [RecResult::Empty; 8];
+        let mut child_results = [PackedResult::empty(); 8];
         let mask = old_node.child_mask;
         let mut current_child_ptr = old_node.first_child;
 
@@ -384,45 +657,6 @@ impl<'a> UpdateContext<'a> {
         }
 
         self.finalize_node(&child_results, Some(old_node.value))
-    }
-
-    #[inline(always)]
-    fn finalize_node(&mut self, results: &[RecResult; 8], explicit_val: Option<u16>) -> RecResult {
-        let mut child_mask = 0u8;
-        let mut child_indices = [0u32; 8];
-        let mut ptr = 0;
-        let mut type_count = [0u8; ca16::MAX_TYPES];
-
-        for (i, res) in results.iter().enumerate() {
-            match res {
-                RecResult::Empty => {}
-                RecResult::Leaf(val) => {
-                    child_mask |= 1 << i;
-                    child_indices[ptr] = self.builder.get_leaf(*val);
-                    ptr += 1;
-                    bump_type(*val, &mut type_count);
-                }
-                RecResult::Node(idx) => {
-                    child_mask |= 1 << i;
-                    child_indices[ptr] = *idx;
-                    ptr += 1;
-                    // For internal nodes, we need to inspect the node to get its "dominant" value
-                    // This is safe because `idx` comes from builder which is valid.
-                    let child_val = self.builder.nodes[*idx as usize].value;
-                    bump_type(child_val, &mut type_count);
-                }
-            }
-        }
-
-        if child_mask == 0 {
-            return RecResult::Empty;
-        }
-
-        let parent_val = explicit_val.unwrap_or_else(|| calculate_parent_value(&type_count));
-        let idx = self
-            .builder
-            .get_internal(child_mask, &child_indices[..ptr], parent_val);
-        RecResult::Node(idx)
     }
 
     fn resolve_child_ptr(
@@ -447,56 +681,7 @@ impl<'a> UpdateContext<'a> {
         }
         (None, None)
     }
-
-    fn build_grid_rec(&mut self, x: u32, y: u32, z: u32, size: u32) -> RecResult {
-        if size == 1 {
-            let idx = (x as usize) + (y as usize * self.stride_y) + (z as usize * self.stride_z);
-            let val = self.grid[idx];
-            if ca16::is_air(val) {
-                return RecResult::Empty;
-            } else {
-                return RecResult::Leaf(val);
-            }
-        }
-
-        let h = size / 2;
-        let mut results = [RecResult::Empty; 8];
-        let mut all_empty = true;
-
-        for i in 0..8 {
-            let cx = x + (if (i & 1) != 0 { h } else { 0 });
-            let cy = y + (if (i & 2) != 0 { h } else { 0 });
-            let cz = z + (if (i & 4) != 0 { h } else { 0 });
-
-            results[i] = self.build_grid_rec(cx, cy, cz, h);
-            if !matches!(results[i], RecResult::Empty) {
-                all_empty = false;
-            }
-        }
-
-        if all_empty {
-            return RecResult::Empty;
-        }
-
-        if let RecResult::Leaf(v0) = results[0] {
-            let mut all_same = true;
-            for i in 1..8 {
-                match results[i] {
-                    RecResult::Leaf(v) if v == v0 => {}
-                    _ => {
-                        all_same = false;
-                        break;
-                    }
-                }
-            }
-            if all_same {
-                return RecResult::Leaf(v0);
-            }
-        }
-        self.finalize_node(&results, None)
-    }
 }
-
 thread_local! {
     static TL_WORKSPACE: RefCell<SimulationWorkspace> = RefCell::new(SimulationWorkspace::new());
 }
