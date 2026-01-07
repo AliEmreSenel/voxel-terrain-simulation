@@ -141,7 +141,7 @@ impl PerlinWorld {
                     let idx = (col_idx_base | (spread_bits(ly) << 1)) as usize;
 
                     // Optimization: Quick reject sky above water layer and terrain
-                    if gy > h + 1.0 && gy >= self.water_level + 2.0 {
+                    if gy > h + 1.0 && gy >= self.water_level + 1.0 {
                         buffer[idx] = 0;
                         continue;
                     }
@@ -157,7 +157,7 @@ impl PerlinWorld {
                         }
                     } else {
                         // Flat 2-voxel water layer
-                        if gy >= self.water_level && gy < self.water_level + 2.0 {
+                        if gy >= self.water_level && gy < self.water_level + 1.0 {
                             buffer[idx] = ca16::pack(CellType::Water, 0, ca16::QTY_MAX);
                         } else {
                             buffer[idx] = 0;
@@ -201,7 +201,7 @@ impl VoxelSource for PerlinWorld {
             }
         } else {
             // Flat water layer
-            if yf >= self.water_level && yf < self.water_level + 2.0 {
+            if yf >= self.water_level && yf < self.water_level + 1.0 {
                 Some(ca16::pack(CellType::Water, 0, ca16::QTY_MAX))
             } else {
                 None
@@ -224,7 +224,7 @@ impl VoxelSource for PerlinWorld {
         let y_top = (y0 + size) as f64; // Exclusive upper bound
 
         // Fast rejection for sky (above peak and water layer)
-        if y_bottom > self.water_level + 2.0
+        if y_bottom > self.water_level + 1.0
             && y_bottom > (self.requested_size as f64 * self.height_fraction + 10.0)
         {
             return Some(Ok(None));
@@ -258,7 +258,7 @@ impl VoxelSource for PerlinWorld {
 
         // Entirely above terrain and not intersecting the water plane
         if y_bottom > max_h + 1.0
-            && (y_top <= self.water_level || y_bottom >= self.water_level + 2.0)
+            && (y_top <= self.water_level || y_bottom >= self.water_level + 1.0)
         {
             return Some(Ok(None));
         }
@@ -298,4 +298,3 @@ fn fbm2d(
         0.0
     }
 }
-
