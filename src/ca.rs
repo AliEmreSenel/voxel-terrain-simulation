@@ -610,11 +610,11 @@ impl Svo {
             let current_tick = workspace.scheduler.current_tick;
 
             // bottom-up ordering to reduce shear
-            workspace.processing_queue.sort_unstable_by_key(|&idx| {
+            /*            workspace.processing_queue.sort_unstable_by_key(|&idx| {
                 let rem = idx % stride_z;
                 let y = rem / stride_y;
                 (y, idx)
-            });
+            });*/
 
             if (current_tick & 1) != 0 {
                 let mut start = 0usize;
@@ -625,7 +625,9 @@ impl Svo {
                     let mut end = start + 1;
                     while end < workspace.processing_queue.len() {
                         let yi = (workspace.processing_queue[end] % stride_z) / stride_y;
-                        if yi != y0 { break; }
+                        if yi != y0 {
+                            break;
+                        }
                         end += 1;
                     }
 
@@ -827,7 +829,17 @@ fn apply_action(
         }
         RuleAction::Transfer(offset) => {
             if !apply_fluid_physics(
-                idx, p, coord, offset, next, scheduler, stats, n, d_min, d_max, current_tick
+                idx,
+                p,
+                coord,
+                offset,
+                next,
+                scheduler,
+                stats,
+                n,
+                d_min,
+                d_max,
+                current_tick,
             ) && res.delay > 0
             {
                 scheduler.schedule(idx, res.delay);
@@ -874,7 +886,7 @@ fn apply_action(
                     n,
                     d_min,
                     d_max,
-                    current_tick
+                    current_tick,
                 );
             } else if fc > 0 {
                 let r = splitmix32(idx as u32 + stats.changed_cells);
@@ -889,7 +901,7 @@ fn apply_action(
                     n,
                     d_min,
                     d_max,
-                    current_tick
+                    current_tick,
                 );
             }
 
@@ -933,13 +945,29 @@ fn apply_fluid_physics(
     // (+X <-> -X) and (+Z <-> -Z) alternate each tick, removing persistent right drift.
     let offset = if offset.y == 0 {
         if offset == IVec3::X {
-            if flip { IVec3::NEG_X } else { IVec3::X }
+            if flip {
+                IVec3::NEG_X
+            } else {
+                IVec3::X
+            }
         } else if offset == IVec3::NEG_X {
-            if flip { IVec3::X } else { IVec3::NEG_X }
+            if flip {
+                IVec3::X
+            } else {
+                IVec3::NEG_X
+            }
         } else if offset == IVec3::Z {
-            if flip { IVec3::NEG_Z } else { IVec3::Z }
+            if flip {
+                IVec3::NEG_Z
+            } else {
+                IVec3::Z
+            }
         } else if offset == IVec3::NEG_Z {
-            if flip { IVec3::Z } else { IVec3::NEG_Z }
+            if flip {
+                IVec3::Z
+            } else {
+                IVec3::NEG_Z
+            }
         } else {
             offset
         }
@@ -980,9 +1008,8 @@ fn apply_fluid_physics(
         let mut has_water_above = false;
         if src_pos.y + 1 < n {
             let a_pos = src_pos + IVec3::new(0, 1, 0);
-            let a_idx = (a_pos.x as usize)
-                + (a_pos.y as usize * stride_y)
-                + (a_pos.z as usize * stride_z);
+            let a_idx =
+                (a_pos.x as usize) + (a_pos.y as usize * stride_y) + (a_pos.z as usize * stride_z);
             let a_val = next[a_idx];
             has_water_above = ca16::ty_raw(a_val) == src_ty && ca16::subtype(a_val) == src_st;
         }
@@ -1015,7 +1042,11 @@ fn apply_fluid_physics(
 
     q -= move_amt;
 
-    let target_base_q = if t_ty == ca16::Air::ID { 0 } else { ca16::qty(t_val) as i32 };
+    let target_base_q = if t_ty == ca16::Air::ID {
+        0
+    } else {
+        ca16::qty(t_val) as i32
+    };
     next[t_idx] = ca16::pack_raw(src_ty, src_st, (target_base_q + move_amt) as u16);
 
     if q > 0 {
@@ -1037,8 +1068,10 @@ fn apply_fluid_physics(
     // Immediate wake above after falling (compression)
     if offset.y < 0 {
         let a_pos = src_pos + IVec3::new(0, 1, 0);
-        if a_pos.x >= 0 && a_pos.x < n && a_pos.y >= 0 && a_pos.y < n && a_pos.z >= 0 && a_pos.z < n {
-            let a_idx = (a_pos.x as usize) + (a_pos.y as usize * stride_y) + (a_pos.z as usize * stride_z);
+        if a_pos.x >= 0 && a_pos.x < n && a_pos.y >= 0 && a_pos.y < n && a_pos.z >= 0 && a_pos.z < n
+        {
+            let a_idx =
+                (a_pos.x as usize) + (a_pos.y as usize * stride_y) + (a_pos.z as usize * stride_z);
             scheduler.schedule(a_idx, 0);
         }
     }
@@ -1216,4 +1249,3 @@ impl SimulationWorkspace {
         self.processing_queue.clear();
     }
 }
-
