@@ -16,7 +16,10 @@ pub struct Config {
     pub terrain_scale: f64,
 
     #[arg(long, default_value_t = 0.25)]
-    pub height_fraction: f64,
+    pub height_scale: f64,
+
+    #[arg(long, default_value_t = 0.1)]
+    pub height_bias: f64,
 }
 
 pub struct PerlinWorld {
@@ -26,6 +29,8 @@ pub struct PerlinWorld {
     pub height_octaves: u32,
     pub height_persistence: f64,
     pub height_lacunarity: f64,
+    pub height_bias: f64,
+    pub water_level: f64, // Calculated peak-relative level
     h2d: Perlin,
     c3d: Perlin,
 }
@@ -35,21 +40,55 @@ pub fn create(global: &GlobalConfig, local: &Config) -> PerlinWorld {
         global.size,
         global.seed,
         local.terrain_scale,
-        local.height_fraction,
+        local.height_scale,
+        local.height_bias,
     )
 }
 
 impl PerlinWorld {
-    pub fn new(requested_size: u32, seed: u32, terrain_scale: f64, height_fraction: f64) -> Self {
+    pub fn new(
+        requested_size: u32,
+        seed: u32,
+        terrain_scale: f64,
+        height_fraction: f64,
+        height_bias: f64,
+    ) -> Self {
+        let h2d = Perlin::new(seed);
+        let c3d = Perlin::new(seed.wrapping_mul(1664525).wrapping_add(1013904223));
+        let octaves = u32::BITS - requested_size.leading_zeros();
+        let s = requested_size as f64;
+
+        // --- Global Peak Detection ---
+        // Coarsely sample the terrain to find the highest point
+        let mut global_max_h = 0.0f64;
+        let samples = 64;
+        for z in 0..samples {
+            for x in 0..samples {
+                let gx = (x as f64 / samples as f64) * s;
+                let gz = (z as f64 / samples as f64) * s;
+                let h_max_range = (height_fraction * s).max(1.0);
+                let n = fbm2d(&h2d, gx, gz, terrain_scale / s, octaves, 2.0, 0.5);
+                let h = ((n * 0.5 + height_bias) * h_max_range).clamp(0.0, s - 1.0);
+                if h > global_max_h {
+                    global_max_h = h;
+                }
+            }
+        }
+
+        // Logic: 2 voxels above highest peak, aligned to nearest 2 voxels
+        let water_level = ((global_max_h + 2.0) / 2.0).round() * 2.0;
+
         Self {
             requested_size,
             terrain_scale,
             height_fraction,
-            height_octaves: u32::BITS - requested_size.leading_zeros(),
+            height_bias,
+            height_octaves: octaves,
             height_persistence: 0.5,
             height_lacunarity: 2.0,
-            h2d: Perlin::new(seed),
-            c3d: Perlin::new(seed.wrapping_mul(1664525).wrapping_add(1013904223)),
+            water_level,
+            h2d,
+            c3d,
         }
     }
 
@@ -61,7 +100,7 @@ impl PerlinWorld {
     #[inline]
     fn height_at(&self, x: f64, z: f64) -> f64 {
         let s = self.requested_size as f64;
-        let h_max = (self.height_fraction.clamp(0.0, 1.0) * s).max(1.0);
+        let h_max = (self.height_fraction * s).max(1.0);
         let n = fbm2d(
             &self.h2d,
             x,
@@ -71,35 +110,21 @@ impl PerlinWorld {
             self.height_lacunarity,
             self.height_persistence,
         );
-        ((n * 0.5 + 0.75) * h_max).clamp(0.0, s - 1.0)
+        ((n * 0.5 + self.height_bias) * h_max).clamp(0.0, s - 1.0)
     }
 
-    // Optimization: Use stack array for heights instead of Vec allocation
     pub fn fill_buffer_optimized(&self, x0: u32, y0: u32, z0: u32, buffer: &mut [u16]) {
         let s = self.requested_size as f64;
         let terrain_scale = self.terrain_scale / s;
-        let water_level = s * 0.2;
-
-        // Use a fixed-size array on stack since size is always 16 here
         let mut heights = [0.0f64; 256];
 
-        // 1. Precompute Heights (SIMD-friendly loop)
+        // 1. Precompute Heights
         for lz in 0..16 {
             let z_base = lz * 16;
             for lx in 0..16 {
                 let gx = (x0 + lx) as f64;
                 let gz = (z0 + lz) as f64;
-                let h_max = (self.height_fraction.clamp(0.0, 1.0) * s).max(1.0);
-                let n = fbm2d(
-                    &self.h2d,
-                    gx,
-                    gz,
-                    terrain_scale,
-                    self.height_octaves,
-                    self.height_lacunarity,
-                    self.height_persistence,
-                );
-                heights[(z_base + lx) as usize] = ((n * 0.5 + 0.75) * h_max).clamp(0.0, s - 1.0);
+                heights[(z_base + lx) as usize] = self.height_at(gx, gz);
             }
         }
 
@@ -113,51 +138,45 @@ impl PerlinWorld {
 
                 for ly in 0..16 {
                     let gy = (y0 + ly) as f64;
-                    // Optimization: Check quick reject before calculating Morton index
-                    if gy > h + 10.0 && gy > water_level {
-                        // Default is 0, so if buffer was zeroed we can skip write,
-                        // but careful if buffer is reused dirty.
-                        // Assuming ws.ensure_size zeros it or we write 0:
-                        let idx = col_idx_base | (spread_bits(ly) << 1);
-                        buffer[idx as usize] = 0;
+                    let idx = (col_idx_base | (spread_bits(ly) << 1)) as usize;
+
+                    // Optimization: Quick reject sky above water layer and terrain
+                    if gy > h + 1.0 && gy >= self.water_level + 2.0 {
+                        buffer[idx] = 0;
                         continue;
                     }
 
-                    let idx = col_idx_base | (spread_bits(ly) << 1);
-                    let solid = gy <= h;
-
-                    if solid {
+                    if gy <= h {
                         let age = self.get_age((x0 + lx) as f64, gy, (z0 + lz) as f64);
                         if h <= gy + 1.0 {
-                            buffer[idx as usize] = ca16::pack(CellType::Veget, 0, age);
+                            buffer[idx] = ca16::pack(CellType::Veget, 0, age);
                         } else if gy >= h - 4.0 {
-                            buffer[idx as usize] = ca16::pack(CellType::Dirt, 0, age);
+                            buffer[idx] = ca16::pack(CellType::Dirt, 0, age);
                         } else {
-                            buffer[idx as usize] = ca16::pack(CellType::Stone, 0, age);
+                            buffer[idx] = ca16::pack(CellType::Stone, 0, age);
                         }
                     } else {
-                        buffer[idx as usize] = if gy <= water_level {
-                            ca16::pack(CellType::Water, 0, ca16::QTY_MAX)
+                        // Flat 2-voxel water layer
+                        if gy >= self.water_level && gy < self.water_level + 2.0 {
+                            buffer[idx] = ca16::pack(CellType::Water, 0, ca16::QTY_MAX);
                         } else {
-                            0
-                        };
+                            buffer[idx] = 0;
+                        }
                     }
                 }
             }
         }
     }
 
-    /// Calculates a random afe (0-500) based on 3D position using Perlin noise.
     #[inline]
     fn get_age(&self, x: f64, y: f64, z: f64) -> u16 {
-        let freq = 0.8; // Frequency
-                        // Offset coordinates to sample different noise than the caves
+        let freq = 0.8;
         let nx = x * freq + 5200.0;
         let ny = y * freq + 1900.0;
         let nz = z * freq + 3100.0;
 
-        let n = self.c3d.get([nx, ny, nz]); // -1.0 to 1.0
-        let norm = (n + 1.0) * 0.5; // 0.0 to 1.0
+        let n = self.c3d.get([nx, ny, nz]);
+        let norm = (n + 1.0) * 0.5;
 
         (norm * 200.0).clamp(0.0, 100.0) as u16
     }
@@ -169,17 +188,9 @@ impl VoxelSource for PerlinWorld {
             return None;
         }
         let yf = y as f64;
-        let s = self.requested_size as f64;
-
-        // Quick rejection for sky
-        if yf > s * self.height_fraction.max(0.0) + (s * 0.1) {
-            return None;
-        }
-
         let h = self.height_at(x as f64, z as f64);
-        let solid = yf <= h;
 
-        if solid {
+        if yf <= h {
             let age = self.get_age(x as f64, yf, z as f64);
             if h <= yf + 1.0 {
                 Some(ca16::pack(CellType::Veget, 0, age))
@@ -189,7 +200,8 @@ impl VoxelSource for PerlinWorld {
                 Some(ca16::pack(CellType::Stone, 0, age))
             }
         } else {
-            if yf <= s * 0.2 {
+            // Flat water layer
+            if yf >= self.water_level && yf < self.water_level + 2.0 {
                 Some(ca16::pack(CellType::Water, 0, ca16::QTY_MAX))
             } else {
                 None
@@ -197,8 +209,6 @@ impl VoxelSource for PerlinWorld {
         }
     }
 
-    /// CRITICAL OPTIMIZATION RESTORED:
-    /// Sampling hint to reject large solid blocks or large air blocks without deep recursion.
     fn uniform_hint(
         &self,
         x0: u32,
@@ -206,32 +216,28 @@ impl VoxelSource for PerlinWorld {
         z0: u32,
         size: u32,
     ) -> Option<Result<Option<u16>, ()>> {
-        // 1. Bounds Check
         if x0 >= self.requested_size || z0 >= self.requested_size {
             return Some(Ok(None));
         }
 
-        let x1 = (x0 + size - 1).min(self.requested_size - 1);
-        let z1 = (z0 + size - 1).min(self.requested_size - 1);
         let y_bottom = y0 as f64;
-        let y_top = (y0 + size - 1) as f64;
+        let y_top = (y0 + size) as f64; // Exclusive upper bound
 
-        let s = self.requested_size as f64;
-        let max_possible_h = s * self.height_fraction.max(0.0) + (s * 0.1);
-
-        // 2. Fast Sky Rejection
-        if y_bottom > max_possible_h {
+        // Fast rejection for sky (above peak and water layer)
+        if y_bottom > self.water_level + 2.0
+            && y_bottom > (self.requested_size as f64 * self.height_fraction + 10.0)
+        {
             return Some(Ok(None));
         }
 
-        // 3. Sampling Grid
-        // We only sample a coarse grid of heights to estimate the min/max height in this chunk.
-        // For chunks <= 32, we don't hint because the overhead of hinting rivals just building it.
         if size < 32 {
             return None;
         }
 
-        let grid_steps = if size >= 256 { 5 } else { 3 }; // 5x5 or 3x3 samples
+        let x1 = (x0 + size - 1).min(self.requested_size - 1);
+        let z1 = (z0 + size - 1).min(self.requested_size - 1);
+
+        let grid_steps = if size >= 256 { 5 } else { 3 };
         let gx = (grid_steps - 1) as f64;
         let step_x = (x1.saturating_sub(x0).max(1)) as f64 / gx;
         let step_z = (z1.saturating_sub(z0).max(1)) as f64 / gx;
@@ -245,34 +251,27 @@ impl VoxelSource for PerlinWorld {
                     (x0 as f64) + (ix as f64) * step_x,
                     (z0 as f64) + (iz as f64) * step_z,
                 );
-                if h < min_h {
-                    min_h = h;
-                }
-                if h > max_h {
-                    max_h = h;
-                }
+                min_h = min_h.min(h);
+                max_h = max_h.max(h);
             }
         }
 
-        // Pad the height bounds slightly to account for Perlin frequency variance between sample points
-        // (The '10.0' is a heuristic safety margin)
-        if y_bottom > max_h + 10.0 {
-            // Entirely above highest terrain point -> Empty Air (or water)
-            if y_bottom > s * 0.2 {
-                return Some(Ok(None));
-            }
+        // Entirely above terrain and not intersecting the water plane
+        if y_bottom > max_h + 1.0
+            && (y_top <= self.water_level || y_bottom >= self.water_level + 2.0)
+        {
+            return Some(Ok(None));
         }
 
+        // Entirely inside the deep stone layer
         if y_top < min_h - 10.0 {
             return Some(Ok(Some(ca16::pack(CellType::Stone, 0, ca16::QTY_MAX))));
         }
 
-        // Mixed content
         Some(Err(()))
     }
 }
 
-// Private Noise helpers
 #[inline]
 fn fbm2d(
     n: &Perlin,
@@ -299,3 +298,4 @@ fn fbm2d(
         0.0
     }
 }
+
