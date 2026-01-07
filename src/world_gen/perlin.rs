@@ -45,7 +45,7 @@ impl PerlinWorld {
             requested_size,
             terrain_scale,
             height_fraction,
-            height_octaves: 5,
+            height_octaves: u32::BITS - requested_size.leading_zeros(),
             height_persistence: 0.5,
             height_lacunarity: 2.0,
             h2d: Perlin::new(seed),
