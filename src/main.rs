@@ -9,7 +9,7 @@ use std::{
 };
 use svo_gpu::{
     ca::{SimulationWorkspace, StepStats},
-    svo::BuildProgress,
+    svo::{BuildProgress, Svo},
     worlds::{WorldKind, WorldParams},
     GlobalConfig,
 };
@@ -21,14 +21,11 @@ enum SimCommand {
     SetPaused(bool),
     SetTps(f64),
     Stop,
-    Reset,
+    Reset(Svo),
 }
 
 #[derive(Parser, Debug)]
-#[command(
-    name = "svo_gpu",
-    about = "Sparse Voxel Octree builder + GPU raycaster"
-)]
+#[command(name = "svo_gpu")]
 struct Cli {
     #[command(flatten)]
     pub global: GlobalConfig,
@@ -40,22 +37,16 @@ struct Cli {
     width: u32,
     #[arg(long, default_value_t = 720)]
     height: u32,
-
     #[arg(long, value_enum, default_value_t = WorldKind::Perlin)]
     pub world: WorldKind,
-
     #[command(flatten)]
     pub world_params: WorldParams,
 }
 
-// ==================================================================================
-//                                APPLICATION & ENTRY
-// ==================================================================================
-
 fn main() {
     let cli = Cli::parse();
 
-    // 1. Build SVO
+    // 1. Initial Build
     let spinner = if !cli.quiet {
         let b = ProgressBar::new_spinner();
         b.set_style(
@@ -63,34 +54,29 @@ fn main() {
                 .unwrap()
                 .tick_chars("⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏ "),
         );
-        b.set_message("Building SVO...");
+        b.set_message("Building Initial SVO...");
         b.enable_steady_tick(Duration::from_millis(80));
         Some(b)
     } else {
         None
     };
 
-    let t0 = Instant::now();
     let mut prog = BuildProgress::new();
-
-    let svo = cli.world.build(&cli.global, &cli.world_params, &mut prog); // <--- Save initial state
+    let svo = cli.world.build(&cli.global, &cli.world_params, &mut prog);
 
     if let Some(b) = spinner {
-        b.finish_with_message(format!(
-            "SVO Ready in {:.2?} | Nodes: {}",
-            t0.elapsed(),
-            svo.nodes.len()
-        ));
+        b.finish_with_message("Done");
     }
 
     let gpu_svo: GpuSvo = (&svo).into();
     let (tx_cmd, rx_cmd) = mpsc::channel::<SimCommand>();
     let (tx_data, rx_data) = mpsc::channel::<(GpuSvo, StepStats)>();
 
-    // 2. Start Simulation Thread
+    // 2. Simulation Thread
     if !cli.disable_simulation {
         let mut svo_sim = svo.clone();
-        let initial_svo_state = svo;
+        // Removed: initial_svo_state (since we can now generate new ones)
+
         std::thread::spawn(move || {
             let mut paused = false;
             let mut sim_workspace = SimulationWorkspace::new();
@@ -111,15 +97,13 @@ fn main() {
                                 next_tick = Instant::now();
                             }
                         }
-                        // 3. Handle Reset
-                        SimCommand::Reset => {
-                            // Restore state
-                            svo_sim = initial_svo_state.clone();
-                            // Reset workspace (clears cache/stacks)
+                        SimCommand::Reset(new_svo) => {
+                            // Totally replace the current SVO
+                            svo_sim = new_svo;
                             sim_workspace = SimulationWorkspace::new();
-                            // Force an immediate update send
-                            let frame: GpuSvo = (&svo_sim).into();
-                            let _ = tx_data.send((frame, StepStats::default()));
+                            // Reset Stats
+                            // We don't need to send the frame back immediately here because the Main thread already has the GpuSvo of this new world.
+                            // But we should ensure the sim thread is ready.
                         }
                     }
                 }
@@ -140,14 +124,14 @@ fn main() {
                     } else {
                         std::thread::sleep((next_tick - now).min(Duration::from_millis(5)));
                     }
+                } else {
+                    std::thread::sleep(Duration::from_millis(50));
                 }
             }
         });
     }
 
-    // 3. Prepare Application
     let event_loop = EventLoop::new().unwrap();
-
     let start_pos = Vec3::new(
         gpu_svo.padded_size as f32 * 0.5,
         gpu_svo.padded_size as f32 * 0.8,
@@ -162,8 +146,8 @@ fn main() {
         cli.height,
         start_pos,
         cli.disable_simulation,
+        cli.global,
     );
 
-    // 4. Run Loop
     event_loop.run_app(&mut app).unwrap();
 }

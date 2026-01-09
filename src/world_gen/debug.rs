@@ -30,7 +30,7 @@ struct SpatialGrid {
     cell_indices: Vec<u32>,
 }
 
-#[derive(Args, Debug, Clone)]
+#[derive(Args, Debug, Clone, Default)]
 pub struct Config {
     #[arg(long, default_value_t = 1)]
     pub stone_thickness: u32,
@@ -114,7 +114,7 @@ impl DebugWorld {
 
         // --- Layer stacking setup (once) ---
         let world_floor = stone_thickness.max(1) as i32;
-        
+
         let y_scale = 0.001;
 
         // voxel() uses dy*2, so vertical half-extent is ~r/2.
@@ -138,7 +138,7 @@ impl DebugWorld {
 
                 let blobs_per_layer = ((blob_count as i32 + max_layers - 1) / max_layers).max(1);
                 let layer = ((i as i32) / blobs_per_layer).min(max_layers - 1);
-                
+
                 // Per-blob vertical band height estimate (tighter than using max_radius)
                 let blob_h = (((r * max_factor) * y_scale).ceil() as i32 + 2).max(1);
 

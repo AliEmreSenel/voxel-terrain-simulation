@@ -1,14 +1,29 @@
 use std::{
     collections::{HashSet, VecDeque},
     sync::{mpsc, Arc},
-    time::{Duration, Instant},
+    thread,
+    time::Instant,
 };
 
+use crate::{
+    gpu::{buffers::GpuSvo, renderer::Renderer},
+    SimCommand,
+};
+use clap::ValueEnum;
+use egui::{
+    epaint::Shadow, Align2, Color32, CornerRadius, FontDefinitions, Frame, Margin, RichText,
+    Stroke, Visuals,
+};
 use egui_wgpu::{Renderer as EguiRenderer, RendererOptions, ScreenDescriptor};
 use egui_winit::State as EguiWinitState;
 use glam::Vec3;
 use pollster::block_on;
-use svo_gpu::ca::StepStats;
+use svo_gpu::{
+    ca::StepStats,
+    svo::{BuildProgress, Svo},
+    worlds::{WorldKind, WorldParams},
+    GlobalConfig,
+};
 use wgpu::CommandEncoderDescriptor;
 use winit::{
     application::ApplicationHandler,
@@ -19,10 +34,49 @@ use winit::{
     window::{CursorGrabMode, Window, WindowId},
 };
 
-use crate::{
-    gpu::{buffers::GpuSvo, renderer::Renderer},
-    SimCommand,
-};
+// ==================================================================================
+//                                  COMMANDS & STATE
+// ==================================================================================
+
+#[derive(PartialEq)]
+enum AppPhase {
+    WorldGen,
+    Simulation,
+}
+
+struct WorldGenState {
+    kind: WorldKind,
+    params: WorldParams,
+    seed_input: String,
+    size_index: usize,
+    is_building: bool,
+    progress: Arc<std::sync::Mutex<f32>>,
+    status: Arc<std::sync::Mutex<String>>,
+    rx_build: Option<mpsc::Receiver<Svo>>,
+}
+
+impl WorldGenState {
+    fn new() -> Self {
+        // Init params and apply defaults extracted from build.rs
+        let mut params = WorldParams::default();
+        params.apply_defaults();
+
+        Self {
+            kind: WorldKind::Perlin,
+            params,
+            seed_input: "0".to_string(),
+            size_index: 4, // Default to 1024
+            is_building: false,
+            progress: Arc::new(std::sync::Mutex::new(0.0)),
+            status: Arc::new(std::sync::Mutex::new("Ready".to_string())),
+            rx_build: None,
+        }
+    }
+}
+
+// ==================================================================================
+//                                      APP
+// ==================================================================================
 
 fn set_mouse_capture(window: &Window, capture: bool) -> bool {
     if capture {
@@ -38,6 +92,15 @@ fn set_mouse_capture(window: &Window, capture: bool) -> bool {
     }
 }
 
+fn safe_scale_factor(window: &Window) -> f32 {
+    let s = window.scale_factor() as f32;
+    if s.is_finite() && s > 0.001 {
+        s
+    } else {
+        1.0
+    }
+}
+
 pub struct SvoApp {
     // Communication & SVO
     init_svo: Option<GpuSvo>,
@@ -47,10 +110,15 @@ pub struct SvoApp {
     // Config
     width: u32,
     height: u32,
+    global_config: GlobalConfig,
 
     // Runtime
     window: Option<Arc<Window>>,
     renderer: Option<Renderer>,
+
+    // App State
+    phase: AppPhase,
+    gen_state: WorldGenState,
 
     // Camera / Input
     pos: Vec3,
@@ -62,6 +130,7 @@ pub struct SvoApp {
 
     // Simulation State
     sim_paused: bool,
+    sim_disabled: bool,
     target_tps: f64,
     current_stats: StepStats,
 
@@ -69,10 +138,14 @@ pub struct SvoApp {
     last_frame: Instant,
     frame_times: VecDeque<Instant>,
     start_time: Instant,
-    last_stat_update: Instant,
     real_tps: f32,
+
+    // Environment
     sun_auto: bool,
+
+    // GUI
     gui: Option<Gui>,
+    show_settings: bool,
 }
 
 struct Gui {
@@ -80,27 +153,527 @@ struct Gui {
     state: EguiWinitState,
     renderer: EguiRenderer,
 }
-fn safe_scale_factor(window: &Window) -> f32 {
-    let s = window.scale_factor() as f32;
-    if s.is_finite() && s > 0.001 {
-        s
-    } else {
-        1.0 // Default fallback
+
+impl SvoApp {
+    pub fn new(
+        init_svo: Option<GpuSvo>,
+        tx_cmd: mpsc::Sender<SimCommand>,
+        rx_data: mpsc::Receiver<(GpuSvo, StepStats)>,
+        width: u32,
+        height: u32,
+        start_pos: Vec3,
+        sim_paused: bool,
+        global_config: GlobalConfig,
+    ) -> Self {
+        let now = Instant::now();
+
+        // 64(0), 128(1), 256(2), 512(3), 1024(4), 2048(5), 4096(6), 8192(7)
+        let size_idx = match global_config.size {
+            64 => 0,
+            128 => 1,
+            256 => 2,
+            512 => 3,
+            1024 => 4,
+            2048 => 5,
+            4096 => 6,
+            8192 => 7,
+            _ => 4, // Default 1024
+        };
+
+        let mut gen_state = WorldGenState::new();
+        gen_state.size_index = size_idx;
+
+        Self {
+            init_svo,
+            tx_cmd,
+            rx_data,
+            width,
+            height,
+            global_config,
+            window: None,
+            renderer: None,
+            phase: AppPhase::Simulation,
+            gen_state,
+            pos: start_pos,
+            yaw: 0.0,
+            pitch: 0.3,
+            mode: 0,
+            keys: HashSet::new(),
+            mouse_captured: true,
+            sim_paused,
+            sim_disabled: false,
+            target_tps: 150.0,
+            current_stats: StepStats::default(),
+            last_frame: now,
+            frame_times: VecDeque::new(),
+            start_time: now,
+            real_tps: 0.0,
+            sun_auto: false,
+            gui: None,
+            show_settings: true,
+        }
+    }
+
+    fn configure_egui_style(ctx: &egui::Context) {
+        let mut visuals = Visuals::dark();
+        visuals.window_corner_radius = CornerRadius::same(10);
+        visuals.window_shadow = Shadow::default();
+        visuals.window_fill = Color32::from_black_alpha(220);
+        visuals.panel_fill = Color32::from_black_alpha(200);
+
+        visuals.widgets.noninteractive.bg_fill = Color32::from_white_alpha(5);
+        visuals.widgets.inactive.weak_bg_fill = Color32::from_white_alpha(10);
+        visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, Color32::from_white_alpha(150));
+        visuals.selection.bg_fill = Color32::from_rgb(0, 120, 215);
+
+        ctx.set_visuals(visuals);
+        let fonts = FontDefinitions::default();
+        ctx.set_fonts(fonts);
+
+        let mut style = (*ctx.style()).clone();
+        style.spacing.item_spacing = egui::vec2(8.0, 8.0);
+        style.spacing.window_margin = Margin::same(12);
+        ctx.set_style(style);
+    }
+
+    fn update_and_render(&mut self, event_loop: &ActiveEventLoop) {
+        if self.renderer.is_none() || self.window.is_none() || self.gui.is_none() {
+            return;
+        }
+
+        let window = self.window.as_ref().unwrap().clone();
+        let now = Instant::now();
+        let dt = self.last_frame.elapsed().as_secs_f32();
+        self.last_frame = now;
+
+        // --- Logic: World Gen ---
+        if self.phase == AppPhase::WorldGen && self.gen_state.is_building {
+            let mut new_svo_ready = None;
+            if let Some(rx) = &self.gen_state.rx_build {
+                if let Ok(new_svo) = rx.try_recv() {
+                    new_svo_ready = Some(new_svo);
+                }
+            }
+
+            if let Some(new_svo) = new_svo_ready {
+                let gpu_svo: GpuSvo = (&new_svo).into();
+                self.renderer.as_mut().unwrap().update_svo(&gpu_svo);
+                let _ = self.tx_cmd.send(SimCommand::Reset(new_svo));
+
+                // Unpause simulation if enabled
+                self.sim_paused = false;
+                if !self.sim_disabled {
+                    let _ = self.tx_cmd.send(SimCommand::SetPaused(false));
+                }
+
+                self.pos = Vec3::new(
+                    gpu_svo.padded_size as f32 * 0.5,
+                    gpu_svo.padded_size as f32 * 0.8,
+                    -(gpu_svo.padded_size as f32) * 0.8,
+                );
+                self.gen_state.is_building = false;
+                self.phase = AppPhase::Simulation;
+                self.mouse_captured = true;
+                set_mouse_capture(&window, true);
+            }
+        }
+
+        // --- Logic: Simulation (Runs even if sim is paused, just updates stats/renderer) ---
+        {
+            let renderer = self.renderer.as_mut().unwrap();
+            if self.phase == AppPhase::Simulation {
+                if self.sun_auto {
+                    renderer.sun_el += dt * 0.2;
+                    renderer.update_sun();
+                }
+
+                let mut latest_svo = None;
+                while let Ok((frame, stats)) = self.rx_data.try_recv() {
+                    latest_svo = Some(frame);
+                    self.current_stats = stats;
+                    self.frame_times.push_back(now);
+                }
+
+                while self
+                    .frame_times
+                    .front()
+                    .is_some_and(|&t| now.duration_since(t).as_secs_f32() > 1.0)
+                {
+                    self.frame_times.pop_front();
+                }
+                self.real_tps = self.frame_times.len() as f32;
+
+                if let Some(svo) = latest_svo {
+                    renderer.update_svo(&svo);
+                }
+
+                if self.mouse_captured {
+                    let (dir_sin_y, dir_cos_y) = self.yaw.sin_cos();
+                    let (dir_sin_p, dir_cos_p) = self.pitch.sin_cos();
+                    let dir = Vec3::new(dir_cos_p * dir_sin_y, dir_sin_p, dir_cos_p * dir_cos_y)
+                        .normalize();
+                    let right = dir.cross(Vec3::Y).normalize();
+                    let speed = if self.keys.contains(&KeyCode::ControlLeft) {
+                        500.0
+                    } else {
+                        100.0
+                    } * dt;
+
+                    if self.keys.contains(&KeyCode::KeyW) {
+                        self.pos += dir * speed;
+                    }
+                    if self.keys.contains(&KeyCode::KeyS) {
+                        self.pos -= dir * speed;
+                    }
+                    if self.keys.contains(&KeyCode::KeyA) {
+                        self.pos -= right * speed;
+                    }
+                    if self.keys.contains(&KeyCode::KeyD) {
+                        self.pos += right * speed;
+                    }
+                    if self.keys.contains(&KeyCode::Space) {
+                        self.pos += Vec3::Y * speed;
+                    }
+                    if self.keys.contains(&KeyCode::ShiftLeft) {
+                        self.pos -= Vec3::Y * speed;
+                    }
+                }
+
+                if self.keys.contains(&KeyCode::KeyZ) {
+                    renderer.sun_az -= dt;
+                    renderer.update_sun();
+                }
+                if self.keys.contains(&KeyCode::KeyX) {
+                    renderer.sun_az += dt;
+                    renderer.update_sun();
+                }
+                if self.keys.contains(&KeyCode::KeyC) {
+                    if self.keys.contains(&KeyCode::ControlLeft) {
+                        renderer.sun_el -= dt;
+                    } else {
+                        renderer.sun_el += dt;
+                    }
+                    renderer.update_sun();
+                }
+
+                renderer.update_camera(self.pos, self.yaw, self.pitch, self.mode);
+            }
+        }
+
+        // --- GUI Generation ---
+        let ctx = self.gui.as_ref().unwrap().context.clone();
+        let raw_input = self.gui.as_mut().unwrap().state.take_egui_input(&window);
+
+        ctx.begin_pass(raw_input);
+
+        match self.phase {
+            AppPhase::Simulation => self.render_sim_ui(&ctx),
+            AppPhase::WorldGen => self.render_world_gen_ui(&ctx, &window),
+        }
+
+        let full_output = ctx.end_pass();
+
+        // --- Render GUI ---
+        let renderer = self.renderer.as_mut().unwrap();
+        let gui = self.gui.as_mut().unwrap();
+
+        gui.state
+            .handle_platform_output(&window, full_output.platform_output);
+        let paint_jobs = ctx.tessellate(full_output.shapes, full_output.pixels_per_point);
+        let textures_delta = full_output.textures_delta;
+        let screen_desc = ScreenDescriptor {
+            size_in_pixels: [self.width, self.height],
+            pixels_per_point: window.scale_factor() as f32,
+        };
+
+        let mut ui_encoder = renderer
+            .device()
+            .create_command_encoder(&CommandEncoderDescriptor {
+                label: Some("ui_buffer_upload"),
+            });
+
+        for (id, image) in &textures_delta.set {
+            gui.renderer
+                .update_texture(renderer.device(), renderer.queue(), *id, image);
+        }
+
+        gui.renderer.update_buffers(
+            renderer.device(),
+            renderer.queue(),
+            &mut ui_encoder,
+            &paint_jobs,
+            &screen_desc,
+        );
+
+        renderer.queue().submit(Some(ui_encoder.finish()));
+
+        let render_result = renderer.render(self.mode, |_device, _queue, rpass| {
+            gui.renderer
+                .render(&mut rpass.forget_lifetime(), &paint_jobs, &screen_desc);
+        });
+
+        for id in &textures_delta.free {
+            gui.renderer.free_texture(id);
+        }
+
+        match render_result {
+            Ok(_) => {}
+            Err(wgpu::SurfaceError::Lost) => {
+                renderer.resize(self.width, self.height);
+            }
+            Err(wgpu::SurfaceError::OutOfMemory) => event_loop.exit(),
+            Err(e) => eprintln!("{:?}", e),
+        }
+    }
+
+    fn render_sim_ui(&mut self, ctx: &egui::Context) {
+        egui::Area::new(egui::Id::new("hud_stats"))
+            .fixed_pos(egui::pos2(10.0, 10.0))
+            .show(ctx, |ui| {
+                ui.visuals_mut().widgets.noninteractive.bg_fill = Color32::from_black_alpha(150);
+                Frame::default()
+                    .fill(Color32::from_black_alpha(100))
+                    .inner_margin(8.0)
+                    .corner_radius(5.0)
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("SIM:").strong().color(Color32::LIGHT_GRAY));
+                            ui.label(
+                                RichText::new(format!("{:.0}", self.real_tps))
+                                    .color(Color32::GREEN),
+                            );
+                        });
+                        ui.label(
+                            RichText::new(format!(
+                                "POS: {:.1}, {:.1}, {:.1}",
+                                self.pos.x, self.pos.y, self.pos.z
+                            ))
+                            .size(10.0)
+                            .color(Color32::GRAY),
+                        );
+                    });
+            });
+
+        if self.mouse_captured {
+            egui::Area::new(egui::Id::new("crosshair"))
+                .anchor(Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+                .interactable(false)
+                .show(ctx, |ui| {
+                    ui.label(
+                        RichText::new("+")
+                            .size(20.0)
+                            .color(Color32::WHITE.linear_multiply(0.5)),
+                    );
+                });
+        }
+
+        if self.show_settings {
+            egui::Window::new(RichText::new("Engine Control").strong())
+                .default_width(280.0)
+                .anchor(Align2::RIGHT_TOP, egui::vec2(-10.0, 10.0))
+                .resizable(false)
+                .collapsible(true)
+                .show(ctx, |ui| {
+                    ui.collapsing("Simulation", |ui| {
+                        ui.horizontal(|ui| {
+                            if ui
+                                .button(if self.sim_paused {
+                                    "▶ Resume"
+                                } else {
+                                    "⏸ Pause"
+                                })
+                                .clicked()
+                            {
+                                self.sim_paused = !self.sim_paused;
+                                let _ = self.tx_cmd.send(SimCommand::SetPaused(self.sim_paused));
+                            }
+                            if ui.button("⟳ Reset").clicked() {
+                                self.sim_paused = true;
+                                let _ = self.tx_cmd.send(SimCommand::SetPaused(true));
+                                self.phase = AppPhase::WorldGen;
+                                self.start_generation();
+                            }
+                        });
+
+                        if ui
+                            .checkbox(&mut self.sim_disabled, "Disable Simulation Updates")
+                            .changed()
+                        {
+                            if self.sim_disabled {
+                                let _ = self.tx_cmd.send(SimCommand::SetPaused(true));
+                                self.sim_paused = true;
+                            } else {
+                                let _ = self.tx_cmd.send(SimCommand::SetPaused(false));
+                                self.sim_paused = false;
+                            }
+                        }
+
+                        if ui.button("🌍 New World...").clicked() {
+                            self.sim_paused = true;
+                            let _ = self.tx_cmd.send(SimCommand::SetPaused(true));
+                            if let Some(w) = &self.window {
+                                self.mouse_captured = false;
+                                set_mouse_capture(w, false);
+                            }
+                            self.phase = AppPhase::WorldGen;
+                        }
+                    });
+                    ui.separator();
+                    ui.collapsing("Input Guide", |ui| {
+                        egui::Grid::new("keys").striped(true).show(ui, |ui| {
+                            ui.label("F1");
+                            ui.label("Toggle Mouse");
+                            ui.end_row();
+                            ui.label("WASD");
+                            ui.label("Move");
+                            ui.end_row();
+                            ui.label("R");
+                            ui.label("Reset Sim");
+                            ui.end_row();
+                        });
+                    });
+                });
+        }
+    }
+
+    fn render_world_gen_ui(&mut self, ctx: &egui::Context, window: &Window) {
+        egui::Area::new(egui::Id::new("bg_dim"))
+            .fixed_pos(egui::pos2(0.0, 0.0))
+            .show(ctx, |ui| {
+                ui.painter()
+                    .rect_filled(ctx.screen_rect(), 0.0, Color32::from_black_alpha(200));
+            });
+
+        egui::Window::new("World Generator")
+            .anchor(Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .resizable(false)
+            .collapsible(false)
+            .default_width(450.0)
+            .show(ctx, |ui| {
+                ui.heading("Generate New World");
+                ui.separator();
+
+                if self.gen_state.is_building {
+                    ui.add_space(20.0);
+                    ui.label(RichText::new("Generating Voxel Data...").size(16.0));
+                    let progress = *self.gen_state.progress.lock().unwrap();
+                    let status = self.gen_state.status.lock().unwrap().clone();
+                    ui.add(egui::ProgressBar::new(progress).animate(true));
+                    ui.label(RichText::new(status).italics().color(Color32::GRAY));
+                    ui.add_space(20.0);
+                } else {
+                    egui::Grid::new("gen_grid")
+                        .num_columns(2)
+                        .spacing([10.0, 10.0])
+                        .show(ui, |ui| {
+                            ui.label("Generator Type:");
+                            egui::ComboBox::from_id_salt("gen_type")
+                                .selected_text(format!("{:?}", self.gen_state.kind))
+                                .show_ui(ui, |ui| {
+                                    for variant in WorldKind::value_variants() {
+                                        ui.selectable_value(
+                                            &mut self.gen_state.kind,
+                                            variant.clone(),
+                                            format!("{:?}", variant),
+                                        );
+                                    }
+                                });
+                            ui.end_row();
+
+                            ui.label("World Size:");
+                            // 64 to 8192 (0-7)
+                            let sizes = [64, 128, 256, 512, 1024, 2048, 4096, 8192];
+                            let current_size = sizes[self.gen_state.size_index];
+                            ui.horizontal(|ui| {
+                                ui.label(format!("{}", current_size));
+                                ui.add(
+                                    egui::Slider::new(&mut self.gen_state.size_index, 0..=7)
+                                        .show_value(false),
+                                );
+                            });
+                            ui.end_row();
+
+                            ui.label("Seed:");
+                            ui.text_edit_singleline(&mut self.gen_state.seed_input);
+                            ui.end_row();
+
+                            ui.separator();
+                            ui.end_row();
+
+                            // AUTO-GENERATED UI
+                            self.gen_state.params.show_ui(ui, &self.gen_state.kind);
+                        });
+
+                    ui.add_space(20.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("Cancel").clicked() {
+                            self.phase = AppPhase::Simulation;
+                            self.mouse_captured = true;
+                            set_mouse_capture(window, true);
+                        }
+                        let valid_seed = self.gen_state.seed_input.parse::<u32>().is_ok();
+                        if ui
+                            .add_enabled(valid_seed, egui::Button::new("Generate & Play"))
+                            .clicked()
+                        {
+                            self.start_generation();
+                        }
+                    });
+                }
+            });
+    }
+
+    fn start_generation(&mut self) {
+        if let Ok(seed) = self.gen_state.seed_input.parse::<u32>() {
+            self.global_config.seed = seed;
+
+            // Set Size
+            let sizes = [64, 128, 256, 512, 1024, 2048, 4096, 8192];
+            self.global_config.size = sizes[self.gen_state.size_index];
+
+            self.gen_state.is_building = true;
+
+            let kind = self.gen_state.kind.clone();
+            let params = self.gen_state.params.clone();
+            let global = self.global_config.clone();
+
+            let progress_arc = self.gen_state.progress.clone();
+            let status_arc = self.gen_state.status.clone();
+
+            let (tx, rx) = mpsc::channel();
+            self.gen_state.rx_build = Some(rx);
+
+            thread::spawn(move || {
+                let mut prog = BuildProgress::new();
+                *progress_arc.lock().unwrap() = 0.5;
+                *status_arc.lock().unwrap() = format!(
+                    "Generating {}x{}x{} World...",
+                    global.size, global.size, global.size
+                );
+
+                let svo = kind.build(&global, &params, &mut prog);
+
+                *progress_arc.lock().unwrap() = 1.0;
+                *status_arc.lock().unwrap() = "Done!".to_string();
+                let _ = tx.send(svo);
+            });
+        }
     }
 }
+
+// ==================================================================================
+//                                  APP HANDLER
+// ==================================================================================
+
 impl ApplicationHandler for SvoApp {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.window.is_none() {
             let attr = Window::default_attributes()
                 .with_title("SVO Raycaster")
                 .with_inner_size(LogicalSize::new(self.width, self.height));
-
             let window = Arc::new(event_loop.create_window(attr).unwrap());
 
-            // Initialize Renderer (blocking async)
-            // We use init_svo here, then drop it to avoid holding duplicate memory (Renderer copies to GPU)
             let svo_ref = self.init_svo.as_ref().expect("SVO not initialized");
-            // Fixed: removed `mut` here
             let renderer = block_on(Renderer::new(
                 window.clone(),
                 self.width,
@@ -108,16 +681,12 @@ impl ApplicationHandler for SvoApp {
                 svo_ref,
             ));
 
-            // Initial Camera Upload
             renderer.update_camera(self.pos, self.yaw, self.pitch, self.mode);
-
-            // Setup Mouse
             set_mouse_capture(&window, self.mouse_captured);
+
             let context = egui::Context::default();
-
-            // SANITIZATION 1: Use safe scale factor
+            SvoApp::configure_egui_style(&context);
             let pixels_per_point = safe_scale_factor(&window);
-
             let state = EguiWinitState::new(
                 context.clone(),
                 egui::ViewportId::ROOT,
@@ -137,30 +706,26 @@ impl ApplicationHandler for SvoApp {
                 state,
                 renderer: egui_renderer,
             });
-            // ------------------
-
             self.window = Some(window);
             self.renderer = Some(renderer);
             self.last_frame = Instant::now();
             self.start_time = Instant::now();
-            self.last_stat_update = Instant::now();
-
-            // Clear init_svo to free host memory if desired (optional)
             self.init_svo = None;
         }
     }
 
-    fn window_event(
-        &mut self,
-        event_loop: &ActiveEventLoop,
-        _window_id: WindowId,
-        event: WindowEvent,
-    ) {
+    fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
         if let Some(gui) = &mut self.gui {
             if let Some(window) = &self.window {
                 let _ = gui.state.on_window_event(window, &event);
             }
         }
+        let ui_wants_input = if let Some(gui) = &self.gui {
+            gui.context.wants_pointer_input() || gui.context.wants_keyboard_input()
+        } else {
+            false
+        };
+
         match event {
             WindowEvent::CloseRequested => {
                 let _ = self.tx_cmd.send(SimCommand::Stop);
@@ -178,29 +743,24 @@ impl ApplicationHandler for SvoApp {
                     },
                 ..
             } => {
-                self.keys.insert(k);
+                if self.phase == AppPhase::WorldGen {
+                    if k == KeyCode::Escape { /* Cancel logic */ }
+                    return;
+                }
+                if !ui_wants_input || k == KeyCode::F1 {
+                    self.keys.insert(k);
+                }
                 match k {
-                    KeyCode::KeyK => {
-                        self.sun_auto = !self.sun_auto;
-                    }
-                    // Reset Simulation with 'R'
-                    KeyCode::KeyR => {
-                        let _ = self.tx_cmd.send(SimCommand::Reset);
-                    }
+                    KeyCode::KeyK => self.sun_auto = !self.sun_auto,
                     KeyCode::KeyP => {
                         self.sim_paused = !self.sim_paused;
                         let _ = self.tx_cmd.send(SimCommand::SetPaused(self.sim_paused));
-                        self.force_update_title();
                     }
-                    KeyCode::BracketLeft => {
-                        self.target_tps = (self.target_tps - 1.0).max(1.0);
-                        let _ = self.tx_cmd.send(SimCommand::SetTps(self.target_tps));
-                        println!("Target TPS: {:.1}", self.target_tps);
-                    }
-                    KeyCode::BracketRight => {
-                        self.target_tps = (self.target_tps + 1.0).min(999.0);
-                        let _ = self.tx_cmd.send(SimCommand::SetTps(self.target_tps));
-                        println!("Target TPS: {:.1}", self.target_tps);
+                    KeyCode::KeyR => {
+                        self.sim_paused = true;
+                        let _ = self.tx_cmd.send(SimCommand::SetPaused(true));
+                        self.phase = AppPhase::WorldGen;
+                        self.start_generation();
                     }
                     KeyCode::KeyM => self.mode = (self.mode + 1) % 3,
                     KeyCode::KeyQ | KeyCode::Escape => event_loop.exit(),
@@ -210,9 +770,10 @@ impl ApplicationHandler for SvoApp {
                             set_mouse_capture(window, self.mouse_captured);
                         }
                     }
-                    _ => {
-                        self.keys.insert(k);
+                    KeyCode::F2 => {
+                        self.show_settings = !self.show_settings;
                     }
+                    _ => {}
                 }
             }
             WindowEvent::KeyboardInput {
@@ -239,10 +800,13 @@ impl ApplicationHandler for SvoApp {
 
     fn device_event(
         &mut self,
-        _event_loop: &ActiveEventLoop,
-        _device_id: winit::event::DeviceId,
+        _el: &ActiveEventLoop,
+        _id: winit::event::DeviceId,
         event: DeviceEvent,
     ) {
+        if self.phase != AppPhase::Simulation {
+            return;
+        }
         if let DeviceEvent::MouseMotion { delta } = event {
             if self.mouse_captured {
                 self.yaw -= delta.0 as f32 * 0.002;
@@ -252,321 +816,10 @@ impl ApplicationHandler for SvoApp {
         }
     }
 
-    fn about_to_wait(&mut self, _event_loop: &ActiveEventLoop) {
+    fn about_to_wait(&mut self, _el: &ActiveEventLoop) {
         if let Some(window) = &self.window {
             window.request_redraw();
         }
     }
 }
 
-impl SvoApp {
-    pub fn new(
-        init_svo: Option<GpuSvo>,
-        tx_cmd: mpsc::Sender<SimCommand>,
-        rx_data: mpsc::Receiver<(GpuSvo, StepStats)>,
-        width: u32,
-        height: u32,
-        start_pos: Vec3,
-        sim_paused: bool,
-    ) -> Self {
-        let now = Instant::now();
-
-        Self {
-            // Communication
-            init_svo,
-            tx_cmd,
-            rx_data,
-
-            // Config
-            width,
-            height,
-
-            // Runtime (Initialized as None, to be set later)
-            window: None,
-            renderer: None,
-
-            // Camera / Input Defaults
-            pos: start_pos, // Start slightly back on Z
-            yaw: 0.0,       // Face "forward" (depending on your coordinate system)
-            pitch: 0.3,
-            mode: 0,
-            keys: HashSet::new(),
-            mouse_captured: true,
-
-            // Simulation Defaults
-            sim_paused,
-            target_tps: 150.0,
-            current_stats: StepStats::default(),
-
-            // Timing Defaults
-            last_frame: now,
-            frame_times: VecDeque::new(), // Pre-allocate buffer for FPS calc
-            start_time: now,
-            last_stat_update: now,
-            real_tps: 0.0,
-
-            sun_auto: false,
-            gui: None,
-        }
-    }
-
-    fn update_and_render(&mut self, event_loop: &ActiveEventLoop) {
-        // 0. Safety Check
-        if self.renderer.is_none() || self.window.is_none() || self.gui.is_none() {
-            return;
-        }
-
-        // Unpack Options carefully to avoid borrowing conflicts
-        let window = self.window.as_ref().unwrap();
-        let gui = self.gui.as_mut().unwrap();
-        let renderer = self.renderer.as_mut().unwrap();
-
-        // -----------------------------------------------------------------------
-        // 1. Logic & Simulation Data
-        // -----------------------------------------------------------------------
-        let now = Instant::now();
-        let dt = self.last_frame.elapsed().as_secs_f32();
-        self.last_frame = now;
-
-        // Continuous Sun Movement
-        if self.sun_auto {
-            renderer.sun_az += dt * 0.2; // Speed: 0.2 rads/sec
-            renderer.update_sun();
-        }
-
-        // Process incoming simulation frames
-        let mut latest_svo = None;
-        while let Ok((frame, stats)) = self.rx_data.try_recv() {
-            latest_svo = Some(frame);
-            self.current_stats = stats;
-            self.frame_times.push_back(now);
-        }
-
-        // Cleanup old FPS timestamps (keep last 10 seconds)
-        while self
-            .frame_times
-            .front()
-            .is_some_and(|&t| now.duration_since(t).as_secs_f32() > 10.0)
-        {
-            self.frame_times.pop_front();
-        }
-
-        // Upload new SVO if available
-        if let Some(svo) = latest_svo {
-            renderer.update_svo(&svo);
-        }
-
-        // -----------------------------------------------------------------------
-        // 2. Input & Camera Movement
-        // -----------------------------------------------------------------------
-        // Only move camera if mouse is captured (game mode)
-        if self.mouse_captured {
-            let (dir_sin_y, dir_cos_y) = self.yaw.sin_cos();
-            let (dir_sin_p, dir_cos_p) = self.pitch.sin_cos();
-            let dir =
-                Vec3::new(dir_cos_p * dir_sin_y, dir_sin_p, dir_cos_p * dir_cos_y).normalize();
-            let right = dir.cross(Vec3::Y).normalize();
-
-            let speed = if self.keys.contains(&KeyCode::ControlLeft) {
-                500.0
-            } else {
-                100.0
-            } * dt;
-
-            if self.keys.contains(&KeyCode::KeyW) {
-                self.pos += dir * speed;
-            }
-            if self.keys.contains(&KeyCode::KeyS) {
-                self.pos -= dir * speed;
-            }
-            if self.keys.contains(&KeyCode::KeyA) {
-                self.pos -= right * speed;
-            }
-            if self.keys.contains(&KeyCode::KeyD) {
-                self.pos += right * speed;
-            }
-            if self.keys.contains(&KeyCode::Space) {
-                self.pos += Vec3::Y * speed;
-            }
-            if self.keys.contains(&KeyCode::ShiftLeft) {
-                self.pos -= Vec3::Y * speed;
-            }
-        }
-
-        // Manual Sun Controls (Z/X/C)
-        if self.keys.contains(&KeyCode::KeyZ) {
-            renderer.sun_az -= dt;
-            renderer.update_sun();
-        }
-        if self.keys.contains(&KeyCode::KeyX) {
-            renderer.sun_az += dt;
-            renderer.update_sun();
-        }
-        if self.keys.contains(&KeyCode::KeyC) {
-            if self.keys.contains(&KeyCode::ControlLeft) {
-                renderer.sun_el -= dt;
-            } else {
-                renderer.sun_el += dt;
-            }
-            renderer.update_sun();
-        }
-
-        // Update Camera Uniforms
-        renderer.update_camera(self.pos, self.yaw, self.pitch, self.mode);
-
-        // -----------------------------------------------------------------------
-        // 3. Prepare UI (Egui)
-        // -----------------------------------------------------------------------
-        let raw_input = gui.state.take_egui_input(window);
-        gui.context.begin_frame(raw_input);
-
-        egui::Window::new("Settings")
-            .default_open(true)
-            .default_width(200.0)
-            .show(&gui.context, |ui| {
-                ui.heading("Performance");
-                ui.label(format!("FPS (Real): {:.0}", self.real_tps));
-                ui.label(format!("Target TPS: {:.0}", self.target_tps));
-                ui.colored_label(
-                    if self.sim_paused {
-                        egui::Color32::RED
-                    } else {
-                        egui::Color32::GREEN
-                    },
-                    if self.sim_paused { "PAUSED" } else { "RUNNING" },
-                );
-
-                ui.separator();
-
-                ui.heading("Simulation");
-                if ui.button("Reset World (R)").clicked() {
-                    let _ = self.tx_cmd.send(SimCommand::Reset);
-                }
-                if ui
-                    .checkbox(&mut self.sim_paused, "Pause Simulation (P)")
-                    .changed()
-                {
-                    let _ = self.tx_cmd.send(SimCommand::SetPaused(self.sim_paused));
-                }
-
-                ui.add(egui::Slider::new(&mut self.target_tps, 1.0..=300.0).text("Sim Speed"));
-                if ui.is_rect_visible(ui.min_rect()) {
-                    // Send TPS update if changed (basic check)
-                    let _ = self.tx_cmd.send(SimCommand::SetTps(self.target_tps));
-                }
-
-                ui.separator();
-
-                ui.heading("Visuals");
-                ui.checkbox(&mut self.sun_auto, "Auto Sun Cycle");
-                ui.label(format!("Sun Azimuth: {:.2}", renderer.sun_az));
-                ui.label(format!("Sun Elevation: {:.2}", renderer.sun_el));
-
-                ui.separator();
-                ui.label("Controls:");
-                ui.small("F1: Release Mouse cursor");
-                ui.small("WASD: Move Camera");
-            });
-
-        let full_output = gui.context.end_frame();
-
-        // Handle Window Platform Inputs (Cursor, Copy/Paste, etc.)
-        gui.state
-            .handle_platform_output(window, full_output.platform_output);
-
-        let paint_jobs = gui
-            .context
-            .tessellate(full_output.shapes, full_output.pixels_per_point);
-        let textures_delta = full_output.textures_delta;
-
-        // -----------------------------------------------------------------------
-        // 4. Render
-        // -----------------------------------------------------------------------
-
-        // 4a. Upload UI Resources
-        let screen_desc = ScreenDescriptor {
-            size_in_pixels: [self.width, self.height],
-            pixels_per_point: window.scale_factor() as f32,
-        };
-
-        // We create a dedicated encoder for UI uploads to keep things clean
-        let mut ui_encoder = renderer
-            .device()
-            .create_command_encoder(&CommandEncoderDescriptor {
-                label: Some("ui_buffer_upload"),
-            });
-
-        for (id, image) in &textures_delta.set {
-            gui.renderer
-                .update_texture(renderer.device(), renderer.queue(), *id, image);
-        }
-
-        gui.renderer.update_buffers(
-            renderer.device(),
-            renderer.queue(),
-            &mut ui_encoder,
-            &paint_jobs,
-            &screen_desc,
-        );
-
-        // Submit UI uploads immediately
-        renderer.queue().submit(Some(ui_encoder.finish()));
-
-        // 4b. Draw Scene + UI
-        let render_result = renderer.render(self.mode, |device, queue, rpass| {
-            gui.renderer
-                .render(&mut rpass.forget_lifetime(), &paint_jobs, &screen_desc);
-        });
-
-        // 4c. Cleanup
-        for id in &textures_delta.free {
-            gui.renderer.free_texture(id);
-        }
-
-        // 4d. Handle Errors / Resizing
-        match render_result {
-            Ok(_) => {}
-            Err(wgpu::SurfaceError::Lost) => {
-                renderer.resize(self.width, self.height);
-            }
-            Err(wgpu::SurfaceError::OutOfMemory) => event_loop.exit(),
-            Err(e) => eprintln!("{:?}", e),
-        }
-
-        // 5. Update Stat Calculation (moved from window title to here for variable tracking)
-        if self.last_stat_update.elapsed() >= Duration::from_millis(500) {
-            let window_secs = self.start_time.elapsed().as_secs_f32().min(10.0);
-            if window_secs > 0.001 {
-                self.real_tps = self.frame_times.len() as f32 / window_secs;
-            }
-            self.last_stat_update = now;
-
-            // Optional: Update title just for status
-            window.set_title(&format!("SVO Raycaster | FPS: {:.0}", self.real_tps));
-        }
-    }
-
-    // Helper for non-render-loop updates (e.g. key press)
-    // This one is fine to take &self because it doesn't borrow renderer
-    fn force_update_title(&self) {
-        if let Some(window) = &self.window {
-            let status_str = if self.sim_paused { "PAUSED" } else { "RUNNING" };
-            let fraction = if self.current_stats.total_non_air > 0 {
-                (self.current_stats.scheduled_count as f32
-                    / self.current_stats.total_non_air as f32)
-                    * 100.0
-            } else {
-                0.0
-            };
-
-            window.set_title(&format!(
-                "SVO Raycaster | TPS 10s MA: {:.2} | Active: {}/{} ({:.2}%) | Status: {}",
-                self.real_tps,
-                self.current_stats.scheduled_count,
-                self.current_stats.total_non_air,
-                fraction,
-                status_str
-            ));
-        }
-    }
-}

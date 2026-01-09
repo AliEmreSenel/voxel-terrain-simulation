@@ -8,7 +8,7 @@ use crate::{
     svo::VoxelSource,
 };
 
-#[derive(Args, Debug, Clone)]
+#[derive(Args, Debug, Clone, Default)]
 pub struct Config {
     /// The probability (0.0 to 1.0) that a block appears at any given coordinate.
     #[arg(long, default_value_t = 0.1)]
@@ -87,4 +87,3 @@ impl VoxelSource for RandomWorld {
         None
     }
 }
-
