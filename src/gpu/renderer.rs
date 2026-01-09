@@ -436,7 +436,11 @@ impl Renderer {
         );
     }
 
-    pub fn render(&self, mode: u32) -> Result<(), wgpu::SurfaceError> {
+    pub fn render(
+        &mut self,
+        mode: u32,
+        draw_ui: impl FnOnce(&wgpu::Device, &wgpu::Queue, wgpu::RenderPass),
+    ) -> Result<(), wgpu::SurfaceError> {
         let frame = self.surface.get_current_texture()?;
         let view = frame
             .texture
@@ -469,10 +473,25 @@ impl Renderer {
             rpass.set_pipeline(&self.pipeline_present);
             rpass.set_bind_group(0, &self.bg_present, &[]);
             rpass.draw(0..3, 0..1);
+            // 2. Draw the UI on top (Execute the callback)
+            draw_ui(&self.device, &self.queue, rpass);
         }
 
         self.queue.submit(Some(enc.finish()));
         frame.present();
         Ok(())
+    }
+}
+
+// Add getters so App can access Device/Queue for Egui setup
+impl Renderer {
+    pub fn device(&self) -> &wgpu::Device {
+        &self.device
+    }
+    pub fn queue(&self) -> &wgpu::Queue {
+        &self.queue
+    }
+    pub fn config(&self) -> &wgpu::SurfaceConfiguration {
+        &self.config
     }
 }

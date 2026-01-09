@@ -21,6 +21,7 @@ enum SimCommand {
     SetPaused(bool),
     SetTps(f64),
     Stop,
+    Reset,
 }
 
 #[derive(Parser, Debug)]
@@ -72,7 +73,7 @@ fn main() {
     let t0 = Instant::now();
     let mut prog = BuildProgress::new();
 
-    let svo = cli.world.build(&cli.global, &cli.world_params, &mut prog);
+    let svo = cli.world.build(&cli.global, &cli.world_params, &mut prog); // <--- Save initial state
 
     if let Some(b) = spinner {
         b.finish_with_message(format!(
@@ -88,7 +89,8 @@ fn main() {
 
     // 2. Start Simulation Thread
     if !cli.disable_simulation {
-        let mut svo_sim = svo;
+        let mut svo_sim = svo.clone();
+        let initial_svo_state = svo;
         std::thread::spawn(move || {
             let mut paused = false;
             let mut sim_workspace = SimulationWorkspace::new();
@@ -108,6 +110,16 @@ fn main() {
                                 tick_dt = Duration::from_secs_f64(1.0 / t);
                                 next_tick = Instant::now();
                             }
+                        }
+                        // 3. Handle Reset
+                        SimCommand::Reset => {
+                            // Restore state
+                            svo_sim = initial_svo_state.clone();
+                            // Reset workspace (clears cache/stacks)
+                            sim_workspace = SimulationWorkspace::new();
+                            // Force an immediate update send
+                            let frame: GpuSvo = (&svo_sim).into();
+                            let _ = tx_data.send((frame, StepStats::default()));
                         }
                     }
                 }
