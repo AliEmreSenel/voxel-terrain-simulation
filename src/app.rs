@@ -31,7 +31,7 @@ use winit::{
     event::{DeviceEvent, ElementState, KeyEvent, WindowEvent},
     event_loop::ActiveEventLoop,
     keyboard::{KeyCode, PhysicalKey},
-    window::{CursorGrabMode, Window, WindowId},
+    window::{CursorGrabMode, Fullscreen, Window, WindowId},
 };
 
 // ==================================================================================
@@ -210,7 +210,7 @@ impl SvoApp {
             real_tps: 0.0,
             sun_auto: false,
             gui: None,
-            show_settings: true,
+            show_settings: true, // Default to true as requested
         }
     }
 
@@ -478,16 +478,16 @@ impl SvoApp {
                         ui.horizontal(|ui| {
                             if ui
                                 .button(if self.sim_paused {
-                                    "▶ Resume"
+                                    "▶ Resume (P)"
                                 } else {
-                                    "⏸ Pause"
+                                    "⏸ Pause (P)"
                                 })
                                 .clicked()
                             {
                                 self.sim_paused = !self.sim_paused;
                                 let _ = self.tx_cmd.send(SimCommand::SetPaused(self.sim_paused));
                             }
-                            if ui.button("⟳ Reset").clicked() {
+                            if ui.button("⟳ Reset (R)").clicked() {
                                 self.sim_paused = true;
                                 let _ = self.tx_cmd.send(SimCommand::SetPaused(true));
                                 self.phase = AppPhase::WorldGen;
@@ -495,20 +495,9 @@ impl SvoApp {
                             }
                         });
 
-                        if ui
-                            .checkbox(&mut self.sim_disabled, "Disable Simulation Updates")
-                            .changed()
-                        {
-                            if self.sim_disabled {
-                                let _ = self.tx_cmd.send(SimCommand::SetPaused(true));
-                                self.sim_paused = true;
-                            } else {
-                                let _ = self.tx_cmd.send(SimCommand::SetPaused(false));
-                                self.sim_paused = false;
-                            }
-                        }
+                        // Removed the "Disable Simulation Updates" checkbox as requested
 
-                        if ui.button("🌍 New World...").clicked() {
+                        if ui.button("🌍 New World... (N)").clicked() {
                             self.sim_paused = true;
                             let _ = self.tx_cmd.send(SimCommand::SetPaused(true));
                             if let Some(w) = &self.window {
@@ -521,14 +510,32 @@ impl SvoApp {
                     ui.separator();
                     ui.collapsing("Input Guide", |ui| {
                         egui::Grid::new("keys").striped(true).show(ui, |ui| {
-                            ui.label("F1");
-                            ui.label("Toggle Mouse");
+                            ui.label("ESC");
+                            ui.label("Toggle Mouse / Menu");
                             ui.end_row();
+
+                            ui.label("F11");
+                            ui.label("Fullscreen");
+                            ui.end_row();
+
+                            ui.label("P");
+                            ui.label("Pause / Resume");
+                            ui.end_row();
+
+                            ui.label("R");
+                            ui.label("Quick Regen");
+                            ui.end_row();
+
+                            ui.label("N");
+                            ui.label("New World Menu");
+                            ui.end_row();
+
                             ui.label("WASD");
                             ui.label("Move");
                             ui.end_row();
-                            ui.label("R");
-                            ui.label("Reset Sim");
+
+                            ui.label("Q");
+                            ui.label("Quit");
                             ui.end_row();
                         });
                     });
@@ -747,11 +754,15 @@ impl ApplicationHandler for SvoApp {
                     if k == KeyCode::Escape { /* Cancel logic */ }
                     return;
                 }
-                if !ui_wants_input || k == KeyCode::F1 {
+                if !ui_wants_input || k == KeyCode::F1 || k == KeyCode::Escape || k == KeyCode::F11
+                {
                     self.keys.insert(k);
                 }
                 match k {
+                    // --- Sun Control ---
                     KeyCode::KeyK => self.sun_auto = !self.sun_auto,
+
+                    // --- Sim Control ---
                     KeyCode::KeyP => {
                         self.sim_paused = !self.sim_paused;
                         let _ = self.tx_cmd.send(SimCommand::SetPaused(self.sim_paused));
@@ -762,12 +773,41 @@ impl ApplicationHandler for SvoApp {
                         self.phase = AppPhase::WorldGen;
                         self.start_generation();
                     }
+                    KeyCode::KeyN => {
+                        self.sim_paused = true;
+                        let _ = self.tx_cmd.send(SimCommand::SetPaused(true));
+                        if let Some(window) = &self.window {
+                            self.mouse_captured = false;
+                            set_mouse_capture(window, false);
+                        }
+                        self.phase = AppPhase::WorldGen;
+                    }
+
+                    // --- Visuals ---
                     KeyCode::KeyM => self.mode = (self.mode + 1) % 3,
-                    KeyCode::KeyQ | KeyCode::Escape => event_loop.exit(),
-                    KeyCode::F1 => {
+                    KeyCode::F11 => {
+                        if let Some(window) = &self.window {
+                            let is_fullscreen = window.fullscreen().is_some();
+                            if is_fullscreen {
+                                window.set_fullscreen(None);
+                            } else {
+                                window.set_fullscreen(Some(Fullscreen::Borderless(None)));
+                            }
+                        }
+                    }
+
+                    // --- App Control ---
+                    KeyCode::KeyQ => event_loop.exit(),
+                    KeyCode::F1 | KeyCode::Escape => {
+                        // Toggle logic for Menu + Mouse Capture
                         if let Some(window) = &self.window {
                             self.mouse_captured = !self.mouse_captured;
                             set_mouse_capture(window, self.mouse_captured);
+
+                            // If we just released the mouse, show settings
+                            if !self.mouse_captured {
+                                self.show_settings = true;
+                            }
                         }
                     }
                     KeyCode::F2 => {
