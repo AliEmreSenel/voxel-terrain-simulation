@@ -210,7 +210,7 @@ impl SvoApp {
             real_tps: 0.0,
             sun_auto: false,
             gui: None,
-            show_settings: true, // Default to true as requested
+            show_settings: true,
         }
     }
 
@@ -474,71 +474,78 @@ impl SvoApp {
                 .resizable(false)
                 .collapsible(true)
                 .show(ctx, |ui| {
-                    ui.collapsing("Simulation", |ui| {
-                        ui.horizontal(|ui| {
-                            if ui
-                                .button(if self.sim_paused {
-                                    "▶ Resume (P)"
-                                } else {
-                                    "⏸ Pause (P)"
-                                })
-                                .clicked()
-                            {
-                                self.sim_paused = !self.sim_paused;
-                                let _ = self.tx_cmd.send(SimCommand::SetPaused(self.sim_paused));
-                            }
-                            if ui.button("⟳ Reset (R)").clicked() {
+                    // Closed by default
+                    egui::CollapsingHeader::new("Simulation")
+                        .default_open(false)
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                if ui
+                                    .button(if self.sim_paused {
+                                        "▶ Resume (P)"
+                                    } else {
+                                        "⏸ Pause (P)"
+                                    })
+                                    .clicked()
+                                {
+                                    self.sim_paused = !self.sim_paused;
+                                    let _ =
+                                        self.tx_cmd.send(SimCommand::SetPaused(self.sim_paused));
+                                }
+                                if ui.button("⟳ Reset (R)").clicked() {
+                                    self.sim_paused = true;
+                                    let _ = self.tx_cmd.send(SimCommand::SetPaused(true));
+                                    self.phase = AppPhase::WorldGen;
+                                    self.start_generation();
+                                }
+                            });
+
+                            if ui.button("🌍 New World... (N)").clicked() {
                                 self.sim_paused = true;
                                 let _ = self.tx_cmd.send(SimCommand::SetPaused(true));
+                                if let Some(w) = &self.window {
+                                    self.mouse_captured = false;
+                                    set_mouse_capture(w, false);
+                                }
                                 self.phase = AppPhase::WorldGen;
-                                self.start_generation();
                             }
                         });
 
-                        // Removed the "Disable Simulation Updates" checkbox as requested
-
-                        if ui.button("🌍 New World... (N)").clicked() {
-                            self.sim_paused = true;
-                            let _ = self.tx_cmd.send(SimCommand::SetPaused(true));
-                            if let Some(w) = &self.window {
-                                self.mouse_captured = false;
-                                set_mouse_capture(w, false);
-                            }
-                            self.phase = AppPhase::WorldGen;
-                        }
-                    });
                     ui.separator();
-                    ui.collapsing("Input Guide", |ui| {
-                        egui::Grid::new("keys").striped(true).show(ui, |ui| {
-                            ui.label("ESC");
-                            ui.label("Toggle Mouse / Menu");
-                            ui.end_row();
 
-                            ui.label("F11");
-                            ui.label("Fullscreen");
-                            ui.end_row();
+                    // Open by default
+                    egui::CollapsingHeader::new("Input Guide")
+                        .default_open(true)
+                        .show(ui, |ui| {
+                            egui::Grid::new("keys").striped(true).show(ui, |ui| {
+                                ui.label("ESC");
+                                ui.label("Toggle Mouse / Menu");
+                                ui.end_row();
 
-                            ui.label("P");
-                            ui.label("Pause / Resume");
-                            ui.end_row();
+                                ui.label("F11");
+                                ui.label("Fullscreen");
+                                ui.end_row();
 
-                            ui.label("R");
-                            ui.label("Quick Regen");
-                            ui.end_row();
+                                ui.label("P");
+                                ui.label("Pause / Resume");
+                                ui.end_row();
 
-                            ui.label("N");
-                            ui.label("New World Menu");
-                            ui.end_row();
+                                ui.label("R");
+                                ui.label("Quick Regen");
+                                ui.end_row();
 
-                            ui.label("WASD");
-                            ui.label("Move");
-                            ui.end_row();
+                                ui.label("N");
+                                ui.label("New World Menu");
+                                ui.end_row();
 
-                            ui.label("Q");
-                            ui.label("Quit");
-                            ui.end_row();
+                                ui.label("WASD");
+                                ui.label("Move");
+                                ui.end_row();
+
+                                ui.label("Q");
+                                ui.label("Quit");
+                                ui.end_row();
+                            });
                         });
-                    });
                 });
         }
     }
