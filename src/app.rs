@@ -408,7 +408,6 @@ impl SvoApp {
             } else {
                 renderer.sun_el += dt;
             }
-            renderer.sun_el = renderer.sun_el.clamp(-1.3, 1.3);
             renderer.update_sun();
         }
 
