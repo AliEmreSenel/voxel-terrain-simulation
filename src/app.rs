@@ -216,6 +216,17 @@ impl SvoApp {
         }
     }
 
+    fn shutdown(&mut self) {
+        // stop sim thread first
+        let _ = self.tx_cmd.send(SimCommand::Stop);
+        // drop egui-winit state first (this owns smithay_clipboard on Wayland)
+        self.gui.take();
+
+        // then drop things that depend on the window
+        self.renderer.take();
+        self.window.take();
+    }
+    
     fn configure_egui_style(ctx: &egui::Context) {
         let mut visuals = Visuals::dark();
         visuals.window_corner_radius = CornerRadius::same(10);
@@ -428,7 +439,10 @@ impl SvoApp {
             Err(wgpu::SurfaceError::Lost) => {
                 renderer.resize(self.width, self.height);
             }
-            Err(wgpu::SurfaceError::OutOfMemory) => event_loop.exit(),
+            Err(wgpu::SurfaceError::OutOfMemory) => {
+                self.shutdown();
+                event_loop.exit();
+            },
             Err(e) => eprintln!("{:?}", e),
         }
     }
@@ -758,6 +772,7 @@ impl ApplicationHandler for SvoApp {
 
         match event {
             WindowEvent::CloseRequested => {
+                self.shutdown();
                 let _ = self.tx_cmd.send(SimCommand::Stop);
                 event_loop.exit();
             }
@@ -820,7 +835,10 @@ impl ApplicationHandler for SvoApp {
                     }
 
                     // --- App Control ---
-                    KeyCode::KeyQ => event_loop.exit(),
+                    KeyCode::KeyQ => {
+                        self.shutdown();
+                        event_loop.exit();
+                    },
                     KeyCode::F1 | KeyCode::Escape => {
                         // Toggle logic for Menu + Mouse Capture
                         if let Some(window) = &self.window {
