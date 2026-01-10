@@ -28,27 +28,34 @@ The simulation runs with two speeds: the graphical side, which runs smoothly on 
 
 In the interface, the number of updates is shown as "SIM" (simulation speed), while "FPS" refers to the number of rendered frames per second. Simulation time grows linearly in surface, as it populates the terrain Octree to a greater extent, while rendering time scales primarily with screen resolution, though water effects and a high number of blocks plays an additional role on performance. 
 
-To make the simulation run faster, you can reduce the `--size` parameter to a small number such as 128. For reference, a world with `--size 1024` runs on an AMD Ryzen 7 cpu with 16 GB ram, taking 10 additional GB for swap at 0.40 TPS. At the same time, each reduction in size by half, results in approximately a 8x speedup. At the same time, excessive size results in dramatic slowdowns due to the reliance on swap memory instead of ram.
+To make the simulation run faster, you can reduce the `size` parameter to a small number such as 128. For reference, a world with `size 1024` runs on an AMD Ryzen 7 cpu with 16 GB ram, taking 10 additional GB for swap at 0.40 TPS. At the same time, each reduction in size by half, results in approximately a 8x speedup. At the same time, excessive size results in dramatic slowdowns due to the reliance on swap memory instead of ram.
 
 ![](img/perlin_world_menu.png)
 
 ## Full list of CLI parameters:
 
-**Perlin World** (`--world perlin`)
+**Perlin World**
 Natural terrain, generated as layers of stone and dirt using Perlin noise.
-- `--terrain-scale <f64>` (default: `1.0`) :: Horizontal noise scale. Higher values generally make features change more slowly across the map (broader hills/biomes), lower values make the terrain vary more rapidly (more “busy” detail).
-- `--height-scale <f64>` (default: `0.25`) :: Vertical amplitude applied to the noise. Increase for taller mountains / deeper valleys; decrease for flatter terrain.
-- `--height-bias <f64>` (default: `0.1`) :: Constant offset applied to the height before material layers are chosen. Use this to shift the average terrain up/down (e.g., raise/lower the “sea level” or the general ground plane).
+- `terrain-scale <f64>` (default: `1.0`) :: Horizontal noise scale. Higher values generally make features change more slowly across the map (broader hills/biomes), lower values make the terrain vary more rapidly (more “busy” detail).
+- `height-scale <f64>` (default: `0.25`) :: Vertical amplitude applied to the noise. Increase for taller mountains / deeper valleys; decrease for flatter terrain.
+- `height-bias <f64>` (default: `0.1`) :: Constant offset applied to the height before material layers are chosen. Use this to shift the average terrain up/down (e.g., raise/lower the “sea level” or the general ground plane).
 
 ![](img/mountain_riverside.png)
 
-**Debug World** (`--world debug`)
+**Water World**
+Flat terrain at the bottom, with a water blob placed in the air at the center of the simulation. This world type was implemented in order to quickly test water physics and to verify quick and uniform spread
+
+* `water-radius <f64>` (default: `64.0`) :: Radius of the suspended water sphere. Larger values create more water volume (and more aggressive spreading); smaller values are quicker for iteration.
+* `water-floor <f64>` (default: `10.0`) :: Height of the flat floor. Set to `0` to remove the floor entirely (water will free-fall with no ground interaction). Higher values reduce fall distance before impact/splash.
+* `water-noise-strength <f64>` (default: `15.0`) :: Distortion amount applied to the initial water sphere via noise. `0` gives a perfectly smooth sphere; higher values create a rougher surface that tends to break symmetry and can trigger more varied flow patterns.
+
+**Debug World**
 
 Places in the air multiple flat sphere of each material, sampling their shape and type from Perlin noise.
-- `--stone-thickness <u32>` (default: `1`) :: Thickness of the bottom stone layer (in blocks).
-- `--sphere-count <u32>` (default: `40`) :: Number of spheres to place in the world.
-- `--min-radius <u32>` (default: `8`) :: Minimum sphere radius.
-- `--max-radius <u32>` (default: `24`) :: Maximum sphere radius.
+- `stone-thickness <u32>` (default: `1`) :: Thickness of the bottom stone layer (in blocks).
+- `sphere-count <u32>` (default: `40`) :: Number of spheres to place in the world.
+- `min-radius <u32>` (default: `8`) :: Minimum sphere radius.
+- `max-radius <u32>` (default: `24`) :: Maximum sphere radius.
 
 ![](img/debug_world.png)
 
@@ -56,9 +63,9 @@ After settling:
 
 ![](img/debug_world_after.png)
 
-**Random World** (`--world random`)
+**Random World**
 Places blocks independently at random using a single density parameter.
-- `--density <f32>` (default: `0.1`) :: Probability in `[0.0, 1.0]` that a block appears at any given coordinate.
+- `density <f32>` (default: `0.1`) :: Probability in `[0.0, 1.0]` that a block appears at any given coordinate.
   `0.0` produces an empty world; `1.0` produces a completely filled world.
 
 ![](img/random_world.png)
