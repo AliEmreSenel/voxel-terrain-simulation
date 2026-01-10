@@ -533,32 +533,32 @@ impl SvoApp {
                         .default_open(true)
                         .show(ui, |ui| {
                             egui::Grid::new("keys").striped(true).show(ui, |ui| {
-                                ui.label("ESC");
-                                ui.label("Toggle Mouse / Menu");
+                                ui.label("Q");
+                                ui.label("Quit");
                                 ui.end_row();
-
-                                ui.label("F11");
-                                ui.label("Fullscreen");
-                                ui.end_row();
-
-                                ui.label("P");
-                                ui.label("Pause / Resume");
-                                ui.end_row();
-
-                                ui.label("R");
-                                ui.label("Quick Regen");
-                                ui.end_row();
-
-                                ui.label("N");
-                                ui.label("New World Menu");
+                                
+                                ui.label("ESC / Click");
+                                ui.label("Toggle Free Mouse");
                                 ui.end_row();
 
                                 ui.label("WASD");
                                 ui.label("Move");
                                 ui.end_row();
 
-                                ui.label("Q");
-                                ui.label("Quit");
+                                ui.label("P");
+                                ui.label("Pause / Resume");
+                                ui.end_row();
+
+                                ui.label("F11");
+                                ui.label("Fullscreen");
+                                ui.end_row();
+
+                                ui.label("R");
+                                ui.label("Restart World");
+                                ui.end_row();
+
+                                ui.label("N");
+                                ui.label("New World");
                                 ui.end_row();
                             });
                         });
