@@ -96,6 +96,7 @@ fn safe_scale_factor(window: &Window) -> f32 {
 pub struct SvoApp {
     // Communication & SVO
     svo: Svo,
+    initial_svo: Svo,
     init_svo: Option<GpuSvo>,
     tx_cmd: mpsc::Sender<SimCommand>,
     rx_data: mpsc::Receiver<(GpuSvo, StepStats)>,
@@ -178,6 +179,7 @@ impl SvoApp {
         gen_state.size_index = size_idx;
 
         Self {
+            initial_svo: svo.clone(),
             svo,
             init_svo,
             tx_cmd,
@@ -265,7 +267,12 @@ impl SvoApp {
             if let Some((new_svo, newgen)) = new_svo_ready {
                 let gpu_svo: GpuSvo = (&new_svo).into();
                 self.renderer.as_mut().unwrap().update_svo(&gpu_svo);
-                let _ = self.tx_cmd.send(SimCommand::Reset(new_svo));
+                let _ = self.tx_cmd.send(SimCommand::Reset(new_svo.clone()));
+
+                // Update initial_svo when a new world is generated (not on reset)
+                if newgen {
+                    self.initial_svo = new_svo;
+                }
 
                 self.sim_paused = false;
                 if !self.sim_disabled {
@@ -724,10 +731,10 @@ impl SvoApp {
         *progress_arc.lock().unwrap() = 0.5;
         let global = self.global_config.clone();
         *status_arc.lock().unwrap() = format!(
-            "Copying {}x{}x{} World...",
+            "Resetting to initial {}x{}x{} World...",
             global.size, global.size, global.size
         );
-        let new_svo = self.svo.clone();
+        let new_svo = self.initial_svo.clone();
         *progress_arc.lock().unwrap() = 1.0;
         *status_arc.lock().unwrap() = "Done!".to_string();
         let _ = tx.send((new_svo, false));
@@ -851,12 +858,13 @@ impl ApplicationHandler for SvoApp {
                 button: MouseButton::Left,
                 ..
             } => {
-                // Only capture mouse when in simulation phase and not hovering over UI
+                // Toggle mouse capture when in simulation phase and not hovering over UI
                 if self.phase == AppPhase::Simulation && !ui_wants_input {
-                    if !self.mouse_captured {
-                        self.mouse_captured = true;
-                        if let Some(window) = &self.window {
-                            set_mouse_capture(window, true);
+                    self.mouse_captured = !self.mouse_captured;
+                    if let Some(window) = &self.window {
+                        set_mouse_capture(window, self.mouse_captured);
+                        if !self.mouse_captured {
+                            self.show_settings = true;
                         }
                     }
                 }
