@@ -34,10 +34,6 @@ use winit::{
     window::{CursorGrabMode, Fullscreen, Window, WindowId},
 };
 
-// ==================================================================================
-//                                  COMMANDS & STATE
-// ==================================================================================
-
 #[derive(PartialEq)]
 enum AppPhase {
     WorldGen,
@@ -73,10 +69,6 @@ impl WorldGenState {
         }
     }
 }
-
-// ==================================================================================
-//                                      APP
-// ==================================================================================
 
 fn set_mouse_capture(window: &Window, capture: bool) -> bool {
     if capture {
@@ -170,7 +162,6 @@ impl SvoApp {
     ) -> Self {
         let now = Instant::now();
 
-        // 64(0), 128(1), 256(2), 512(3), 1024(4), 2048(5), 4096(6), 8192(7)
         let size_idx = match global_config.size {
             64 => 0,
             128 => 1,
@@ -180,7 +171,7 @@ impl SvoApp {
             2048 => 5,
             4096 => 6,
             8192 => 7,
-            _ => 4, // Default 1024
+            _ => 4,
         };
 
         let mut gen_state = WorldGenState::new();
@@ -220,12 +211,8 @@ impl SvoApp {
     }
 
     fn shutdown(&mut self) {
-        // stop sim thread first
         let _ = self.tx_cmd.send(SimCommand::Stop);
-        // drop egui-winit state first (this owns smithay_clipboard on Wayland)
         self.gui.take();
-
-        // then drop things that depend on the window
         self.renderer.take();
         self.window.take();
     }
@@ -267,7 +254,6 @@ impl SvoApp {
             self.fps = self.fps * 0.9 + current_fps * 0.1;
         }
 
-        // --- Logic: World Gen ---
         if self.phase == AppPhase::WorldGen && self.gen_state.is_building {
             let mut new_svo_ready = None;
             if let Some(rx) = &self.gen_state.rx_build {
@@ -281,7 +267,6 @@ impl SvoApp {
                 self.renderer.as_mut().unwrap().update_svo(&gpu_svo);
                 let _ = self.tx_cmd.send(SimCommand::Reset(new_svo));
 
-                // Unpause simulation if enabled (Restore State)
                 self.sim_paused = false;
                 if !self.sim_disabled {
                     let _ = self.tx_cmd.send(SimCommand::SetPaused(false));
@@ -300,16 +285,12 @@ impl SvoApp {
                 self.gen_state.is_building = false;
                 self.phase = AppPhase::Simulation;
 
-                // Regain Focus
                 self.mouse_captured = true;
                 set_mouse_capture(&window, true);
-
-                // Hide settings on successful load so user can play immediately
                 self.show_settings = false;
             }
         }
 
-        // --- Logic: Simulation (Runs even if sim is paused, just updates stats/renderer) ---
         {
             let renderer = self.renderer.as_mut().unwrap();
             if self.phase == AppPhase::Simulation {
@@ -470,7 +451,6 @@ impl SvoApp {
                     .inner_margin(8.0)
                     .corner_radius(5.0)
                     .show(ui, |ui| {
-                        // FPS display with conditional decimal
                         ui.horizontal(|ui| {
                             ui.label(RichText::new("FPS:").strong().color(Color32::LIGHT_GRAY));
                             let fps_str = if self.fps < 10.0 {
@@ -486,7 +466,6 @@ impl SvoApp {
                         });
                         ui.add_space(1.0);
                         
-                        // SIM display
                         ui.horizontal(|ui| {
                             if self.sim_paused {
                                 ui.label(RichText::new("SIM:").strong().color(Color32::LIGHT_GRAY));
@@ -505,10 +484,9 @@ impl SvoApp {
                             }
                         });
                         
-                        // Scheduled/Changed cells
                         if !self.sim_paused {
                             ui.horizontal(|ui| {
-                                ui.label(RichText::new("  ").size(10.0)); // indent
+                                ui.label(RichText::new("  ").size(10.0));
                                 ui.label(
                                     RichText::new(format!("S:{}", self.current_stats.scheduled_count))
                                         .size(10.0)
@@ -521,9 +499,8 @@ impl SvoApp {
                                 );
                             });
                             
-                            // Chunks: active / total
                             ui.horizontal(|ui| {
-                                ui.label(RichText::new("  ").size(10.0)); // indent
+                                ui.label(RichText::new("  ").size(10.0));
                                 ui.label(
                                     RichText::new(format!(
                                         "C:{}/{}",
@@ -538,7 +515,6 @@ impl SvoApp {
                         
                         ui.add_space(2.0);
                         
-                        // Render mode
                         ui.horizontal(|ui| {
                             ui.label(RichText::new("MODE:").size(10.0).color(Color32::GRAY));
                             let mode_name = match self.mode {
@@ -554,7 +530,6 @@ impl SvoApp {
                             );
                         });
                         
-                        // Position
                         ui.horizontal(|ui| {
                             ui.label(RichText::new("POS:").size(10.0).color(Color32::GRAY));
                             ui.vertical(|ui| {
@@ -598,7 +573,6 @@ impl SvoApp {
                 .resizable(false)
                 .collapsible(true)
                 .show(ctx, |ui| {
-                    // Closed by default
                     egui::CollapsingHeader::new("Simulation")
                         .default_open(false)
                         .show(ui, |ui| {
@@ -633,7 +607,6 @@ impl SvoApp {
 
                     ui.separator();
 
-                    // Open by default
                     egui::CollapsingHeader::new("Input Guide")
                         .default_open(true)
                         .show(ui, |ui| {
@@ -778,10 +751,6 @@ impl SvoApp {
     }
 }
 
-// ==================================================================================
-//                                  APP HANDLER
-// ==================================================================================
-
 impl ApplicationHandler for SvoApp {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.window.is_none() {
@@ -877,12 +846,10 @@ impl ApplicationHandler for SvoApp {
                 ..
             } => {
                 if self.phase == AppPhase::WorldGen {
-                    if k == KeyCode::Escape { /* Cancel logic */ }
                     return;
                 }
 
-                // FIX: If mouse is captured, force input to game, ignoring if UI claims "wants_input"
-                // (This happens if you hover over UI then click to capture - UI still thinks it has hover)
+                // When mouse is captured, game always gets input regardless of UI hover state
                 let game_input_active = self.mouse_captured;
 
                 if game_input_active

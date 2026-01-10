@@ -1,7 +1,3 @@
-// ==================================================================================
-//                                    RENDERER
-// ==================================================================================
-
 use std::sync::Arc;
 
 use glam::Vec3;
@@ -25,24 +21,14 @@ pub struct Renderer {
     device: wgpu::Device,
     queue: wgpu::Queue,
     config: wgpu::SurfaceConfiguration,
-
-    // Pipelines
     pipeline_compute: [wgpu::ComputePipeline; 3],
     pipeline_present: wgpu::RenderPipeline,
-
-    // Bind Group Layouts
     bgl_compute: wgpu::BindGroupLayout,
     bgl_present: wgpu::BindGroupLayout,
-
-    // Active Bind Groups
     bg_compute: wgpu::BindGroup,
     bg_present: wgpu::BindGroup,
-
-    // Resources
     ray_tex_view: wgpu::TextureView,
     sampler: wgpu::Sampler,
-
-    // Buffers
     buf_nodes: ResizeableBuffer,
     buf_children: ResizeableBuffer,
     buf_cam: wgpu::Buffer,
@@ -51,8 +37,6 @@ pub struct Renderer {
     buf_light: wgpu::Buffer,
     buf_post: wgpu::Buffer,
     buf_screen: wgpu::Buffer,
-
-    // State
     pub sun_az: f32,
     pub sun_el: f32,
 }
@@ -473,7 +457,6 @@ impl Renderer {
             rpass.set_pipeline(&self.pipeline_present);
             rpass.set_bind_group(0, &self.bg_present, &[]);
             rpass.draw(0..3, 0..1);
-            // 2. Draw the UI on top (Execute the callback)
             draw_ui(&self.device, &self.queue, rpass);
         }
 
@@ -483,7 +466,6 @@ impl Renderer {
     }
 }
 
-// Add getters so App can access Device/Queue for Egui setup
 impl Renderer {
     pub fn device(&self) -> &wgpu::Device {
         &self.device

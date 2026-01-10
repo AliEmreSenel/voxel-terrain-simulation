@@ -9,9 +9,7 @@ use rustc_hash::FxHashMap;
 use std::cell::RefCell;
 use std::time::Instant;
 
-/* ==================== 1. COMPACT RESULT STRUCTURE ==================== */
-
-// Optimization: Pack RecResult into 4 bytes (u32) instead of enum overhead.
+/// Packed recursion result in 4 bytes
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 struct PackedResult(u32);
 
@@ -27,7 +25,6 @@ impl PackedResult {
 
     #[inline(always)]
     fn leaf(val: u16) -> Self {
-        // Map 0..65535 to 1..65536
         Self(Self::LEAF_BASE + val as u32)
     }
 
@@ -289,7 +286,6 @@ impl Svo {
             return self.clone();
         }
         
-        // Build a hashmap of chunks for O(1) lookup
         let mut chunk_map: FxHashMap<IVec3, &Chunk> = FxHashMap::default();
         for chunk in dirty_chunks {
             chunk_map.insert(chunk.coords, chunk);
@@ -325,7 +321,7 @@ impl Svo {
         }
     }
 
-    // Helper to walk SVO and visualize/debug (kept from previous code)
+    /// Walk all leaf nodes in the SVO recursively
     #[inline]
     pub fn walk_leaves(
         &self,
@@ -457,32 +453,25 @@ impl<'a> UpdateContext<'a> {
         self.finalize_node(&child_results, None)
     }
 
-    // FIXED ITERATIVE BUILDER
+    /// Build 16³ block using iterative approach (optimized path)
     fn build_grid_iterative_16(&mut self, x0: u32, y0: u32, z0: u32) -> PackedResult {
         let mut level_512 = [PackedResult::empty(); 512];
-
         let mut accum_or = 0u16;
-
-        // Uniformity tracking
-        // We initialize with the first voxel we find, or handle it inside the loop.
         let mut is_uniform = true;
         let mut first_val = None;
 
         let base_offset =
             (x0 as usize) + (y0 as usize * self.stride_y) + (z0 as usize * self.stride_z);
 
-        // Iterate in 2x2x2 blocks
         for bz in 0..8 {
             let z_start = base_offset + (bz * 2) * self.stride_z;
             for by in 0..8 {
                 let y_start = z_start + (by * 2) * self.stride_y;
                 for bx in 0..8 {
-                    // Morton index for the 512-array
                     let block_idx = (spread_bits(bz as u32) << 2)
                         | (spread_bits(by as u32) << 1)
                         | spread_bits(bx as u32);
 
-                    // Read 2x2x2 block
                     let x_start = bx * 2;
                     let v0 = self.grid[y_start + x_start];
                     let v1 = self.grid[y_start + x_start + 1];
@@ -495,14 +484,11 @@ impl<'a> UpdateContext<'a> {
 
                     let vals = [v0, v1, v2, v3, v4, v5, v6, v7];
 
-                    // Process this 2x2x2 block immediately
                     level_512[block_idx as usize] = self.reduce_leaves_to_node(&vals);
 
-                    // Global stats for early exit
                     for &v in &vals {
                         accum_or |= v;
 
-                        // Strict uniformity check (including Air)
                         match first_val {
                             None => first_val = Some(v),
                             Some(fv) => {
@@ -516,33 +502,28 @@ impl<'a> UpdateContext<'a> {
             }
         }
 
-        // Global Early Exits
         if accum_or == 0 {
             return PackedResult::empty();
         }
 
-        // Only return a leaf if strictly EVERYTHING was the same (and not Air, though accum_or checks that)
         if is_uniform {
             if let Some(v) = first_val {
                 return PackedResult::leaf(v);
             }
         }
 
-        // Level 512 -> Level 64
         let mut level_64 = [PackedResult::empty(); 64];
         for i in 0..64 {
             let chunk = &level_512[i * 8..(i + 1) * 8];
             level_64[i] = self.finalize_node(chunk, None);
         }
 
-        // Level 64 -> Level 8
         let mut level_8 = [PackedResult::empty(); 8];
         for i in 0..8 {
             let chunk = &level_64[i * 8..(i + 1) * 8];
             level_8[i] = self.finalize_node(chunk, None);
         }
 
-        // Level 8 -> Root
         self.finalize_node(&level_8, None)
     }
 
@@ -783,7 +764,6 @@ impl<'a> ChunkUpdateContext<'a> {
             || z > self.dirty_max.z as u32);
 
         if !intersects {
-            // No intersection - reuse old subtree
             if let Some(idx) = old_node_idx {
                 return self.copy_subtree(idx);
             }
@@ -796,12 +776,10 @@ impl<'a> ChunkUpdateContext<'a> {
             return PackedResult::empty();
         }
 
-        // At chunk level (16x16x16), read directly from chunk data
         if size == CHUNK_SIZE {
             return self.build_from_chunk(x, y, z, old_node_idx, inherited_val);
         }
 
-        // Recurse into children
         let h = size / 2;
         let mut child_results = [PackedResult::empty(); 8];
         let mut all_empty = true;
@@ -830,7 +808,6 @@ impl<'a> ChunkUpdateContext<'a> {
             return PackedResult::empty();
         }
 
-        // Try to collapse uniform children
         if let Some(first_val) = child_results[0].as_leaf() {
             let mut all_same = true;
             for i in 1..8 {
@@ -851,21 +828,16 @@ impl<'a> ChunkUpdateContext<'a> {
     }
 
     fn build_from_chunk(&mut self, x0: u32, y0: u32, z0: u32, old_node_idx: Option<u32>, inherited_val: Option<u16>) -> PackedResult {
-        // Get chunk coordinates
         let chunk_coords = IVec3::new(
             (x0 / CHUNK_SIZE) as i32,
             (y0 / CHUNK_SIZE) as i32,
             (z0 / CHUNK_SIZE) as i32,
         );
 
-        // Check if chunk exists in our map (dirty chunk)
         if let Some(chunk) = self.chunk_map.get(&chunk_coords) {
-            // Build from chunk data using spatial iteration
             return self.build_from_chunk_data(chunk);
         }
 
-        // Chunk not in dirty map - use old data from SVO
-        // First, check if we have an inherited value (parent was a leaf)
         if let Some(val) = inherited_val {
             if ca16::is_air(val) {
                 return PackedResult::empty();
@@ -873,12 +845,10 @@ impl<'a> ChunkUpdateContext<'a> {
             return PackedResult::leaf(val);
         }
         
-        // Try to copy the subtree from old SVO
         if let Some(idx) = old_node_idx {
             return self.copy_subtree(idx);
         }
         
-        // Fallback: walk the old SVO to find the data
         if let Some(root) = self.old_svo.root {
             if let Some(old_val) = self.get_old_svo_value_at(x0, y0, z0, CHUNK_SIZE) {
                 if ca16::is_air(old_val) {
@@ -886,7 +856,6 @@ impl<'a> ChunkUpdateContext<'a> {
                 }
                 return PackedResult::leaf(old_val);
             }
-            // Need to copy subtree from old SVO at this position
             if let Some(node_idx) = self.find_node_at(root, 0, 0, 0, self.old_svo.padded_size, x0, y0, z0, CHUNK_SIZE) {
                 return self.copy_subtree(node_idx);
             }
@@ -896,42 +865,33 @@ impl<'a> ChunkUpdateContext<'a> {
     }
     
     fn build_from_chunk_data(&mut self, chunk: &Chunk) -> PackedResult {
-        // Build 16x16x16 using iterative method similar to UpdateContext
-        // Chunk data is stored in linear XYZ order, so we iterate spatially
-        // and store results at Morton indices (like build_grid_iterative_16)
         let mut level_512 = [PackedResult::empty(); 512];
         let mut accum_or = 0u16;
         let mut is_uniform = true;
         let mut first_val = None;
 
-        // Level 0: 4096 individual voxels -> 512 nodes of 2x2x2
-        // Iterate in spatial 2x2x2 blocks
         for bz in 0..8u32 {
             for by in 0..8u32 {
                 for bx in 0..8u32 {
-                    // Morton index for the 512-array
                     let block_idx = (spread_bits(bz) << 2)
                         | (spread_bits(by) << 1)
                         | spread_bits(bx);
                     
-                    // Base position of this 2x2x2 block
                     let x0 = bx * 2;
                     let y0 = by * 2;
                     let z0 = bz * 2;
                     
-                    // Read 2x2x2 block from chunk (linear XYZ order)
                     let vals = [
-                        chunk.data[Chunk::local_to_idx(x0,     y0,     z0)],     // v0
-                        chunk.data[Chunk::local_to_idx(x0 + 1, y0,     z0)],     // v1
-                        chunk.data[Chunk::local_to_idx(x0,     y0 + 1, z0)],     // v2
-                        chunk.data[Chunk::local_to_idx(x0 + 1, y0 + 1, z0)],     // v3
-                        chunk.data[Chunk::local_to_idx(x0,     y0,     z0 + 1)], // v4
-                        chunk.data[Chunk::local_to_idx(x0 + 1, y0,     z0 + 1)], // v5
-                        chunk.data[Chunk::local_to_idx(x0,     y0 + 1, z0 + 1)], // v6
-                        chunk.data[Chunk::local_to_idx(x0 + 1, y0 + 1, z0 + 1)], // v7
+                        chunk.data[Chunk::local_to_idx(x0,     y0,     z0)],
+                        chunk.data[Chunk::local_to_idx(x0 + 1, y0,     z0)],
+                        chunk.data[Chunk::local_to_idx(x0,     y0 + 1, z0)],
+                        chunk.data[Chunk::local_to_idx(x0 + 1, y0 + 1, z0)],
+                        chunk.data[Chunk::local_to_idx(x0,     y0,     z0 + 1)],
+                        chunk.data[Chunk::local_to_idx(x0 + 1, y0,     z0 + 1)],
+                        chunk.data[Chunk::local_to_idx(x0,     y0 + 1, z0 + 1)],
+                        chunk.data[Chunk::local_to_idx(x0 + 1, y0 + 1, z0 + 1)],
                     ];
                     
-                    // Process this 2x2x2 block
                     let mut mask = 0u8;
                     let mut children = [0u32; 8];
                     let mut ptr = 0;
@@ -942,7 +902,6 @@ impl<'a> ChunkUpdateContext<'a> {
                     for (sub, &val) in vals.iter().enumerate() {
                         accum_or |= val;
                         
-                        // Track global uniformity
                         match first_val {
                             None => first_val = Some(val),
                             Some(fv) if fv != val => is_uniform = false,
@@ -986,7 +945,6 @@ impl<'a> ChunkUpdateContext<'a> {
             }
         }
 
-        // Level 1: 512 -> 64
         let mut level_64 = [PackedResult::empty(); 64];
         for oct64 in 0..64 {
             let base = oct64 * 8;
@@ -994,7 +952,6 @@ impl<'a> ChunkUpdateContext<'a> {
             level_64[oct64] = self.reduce_results(children);
         }
 
-        // Level 2: 64 -> 8
         let mut level_8 = [PackedResult::empty(); 8];
         for oct8 in 0..8 {
             let base = oct8 * 8;
@@ -1002,7 +959,6 @@ impl<'a> ChunkUpdateContext<'a> {
             level_8[oct8] = self.reduce_results(children);
         }
 
-        // Level 3: 8 -> 1
         self.reduce_results(&level_8)
     }
 
@@ -1233,24 +1189,17 @@ thread_local! {
     static TL_FAST_BUILDER: RefCell<FastBuilder> = RefCell::new(FastBuilder::new(512));
 }
 
-/* ==================================================================================
-SECTION 5: PARALLEL SVDAG BUILDER (Unified with FastBuilder)
-================================================================================== */
-
 pub trait VoxelSource {
     fn voxel(&self, x: u32, y: u32, z: u32) -> Option<u16>;
     fn uniform_hint(&self, _x: u32, _y: u32, _z: u32, _s: u32) -> Option<Result<Option<u16>, ()>> {
         None
     }
-    /// Fill a 16x16x16 buffer in Morton order (default: call voxel() for each position)
     fn fill_morton_buffer(&self, x0: u32, y0: u32, z0: u32, _size: u32, buffer: &mut [u16]) {
         for i in 0..buffer.len() {
             let (x, y, z) = decode_morton_32(i as u32);
             buffer[i] = self.voxel(x0 + x, y0 + y, z0 + z).unwrap_or(0);
         }
     }
-    /// Optimized buffer fill - override for specialized implementations
-    /// Returns true if optimized path was used, false to fall back to fill_morton_buffer
     fn fill_optimized(&self, _x0: u32, _y0: u32, _z0: u32, _buffer: &mut [u16]) -> bool {
         false
     }
@@ -1354,7 +1303,6 @@ pub fn build_svo_par<S: VoxelSource + Sync + 'static>(
             prog.empties += builder.empties_cnt;
             prog.child_ptrs += svo.children.len() as u64;
 
-            // Re-calculate stats for debug
             let mut l = 0;
             let mut i = 0;
             for n in &svo.nodes {
@@ -1728,10 +1676,6 @@ fn build_iterative_16_dag<S: VoxelSource + 'static>(
 
     current_level[0]
 }
-
-/* ==================================================================================
-SECTION 6: UTILS
-================================================================================== */
 
 #[inline(always)]
 fn bump_type(v: u16, type_count: &mut [u8; ca16::MAX_TYPES]) {

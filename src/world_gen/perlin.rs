@@ -1,5 +1,3 @@
-// --- Perlin World ---
-
 use clap::Args;
 use noise::{NoiseFn, Perlin};
 

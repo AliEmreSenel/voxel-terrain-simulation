@@ -88,25 +88,19 @@ impl WaterWorld {
         x < self.requested_size && y < self.requested_size && z < self.requested_size
     }
 
-    /// Determines the voxel at a specific coordinate.
-    /// Returns: None (Air), Water (Blob), or Stone (Floor).
     #[inline]
     fn get_cell(&self, x: f64, y: f64, z: f64) -> Option<u16> {
-        // 1. Floor check
         if y < self.floor_height {
-            // Bedrock at y=0, Stone otherwise
             if y < 1.0 {
-                return Some(ca16::pack(CellType::Stone, 0, ca16::QTY_MAX)); // Indestructible-ish
+                return Some(ca16::pack(CellType::Stone, 0, ca16::QTY_MAX));
             }
             return Some(ca16::pack(CellType::Dirt, 0, ca16::QTY_MAX));
         }
 
-        // 2. Suspended Water Blob check
         let dx = x - self.center_x;
         let dy = y - self.center_y;
         let dz = z - self.center_z;
 
-        // Simple squared distance first for early exit
         let dist_sq = dx * dx + dy * dy + dz * dz;
         let max_r = self.radius + self.noise_strength;
 
@@ -114,22 +108,16 @@ impl WaterWorld {
             return None;
         }
 
-        // Detailed noise check for the "wobbly" surface
-        // We use low frequency noise for the shape distortion
         let n = self.noise.get([x * 0.02, y * 0.02, z * 0.02]);
         let distorted_radius = self.radius + (n * self.noise_strength);
 
         if dist_sq <= distorted_radius * distorted_radius {
-            // We give it QTY_MAX so it starts as a full block,
-            // but because it is suspended, the CA engine will immediately
-            // apply gravity, causing the "Unstable" behavior.
             return Some(ca16::pack(CellType::Water, 0, ca16::QTY_MAX));
         }
 
         None
     }
 
-    /// Optimized buffer fill using Morton ordering
     pub fn fill_buffer_optimized(&self, x0: u32, y0: u32, z0: u32, buffer: &mut [u16]) {
         let max_r = self.radius + self.noise_strength;
         let max_r_sq = max_r * max_r;
@@ -210,15 +198,10 @@ impl VoxelSource for WaterWorld {
         let y0_f = y0 as f64;
         let y1_f = y1 as f64;
 
-        // 1. Check Floor Uniformity
-        // If the entire chunk is below the floor, it is solid dirt/stone
         if y1_f <= self.floor_height {
-            // Simplified: just return Dirt if strictly below floor
             return Some(Ok(Some(ca16::pack(CellType::Dirt, 0, ca16::QTY_MAX))));
         }
 
-        // 2. Check Sky/Air Uniformity
-        // Bounding box of the sphere
         let max_r = self.radius + self.noise_strength;
         let min_sphere_y = self.center_y - max_r;
         let max_sphere_y = self.center_y + max_r;
@@ -227,21 +210,16 @@ impl VoxelSource for WaterWorld {
         let min_sphere_z = self.center_z - max_r;
         let max_sphere_z = self.center_z + max_r;
 
-        // If we are above the floor...
         if y0_f >= self.floor_height {
-            // And we do not intersect the sphere's bounding box...
             let intersect_x = (x0 as f64) < max_sphere_x && (x1 as f64) > min_sphere_x;
             let intersect_y = (y0 as f64) < max_sphere_y && (y1 as f64) > min_sphere_y;
             let intersect_z = (z0 as f64) < max_sphere_z && (z1 as f64) > min_sphere_z;
 
             if !intersect_x || !intersect_y || !intersect_z {
-                // It's empty air
                 return Some(Ok(None));
             }
         }
 
-        // 3. Check Water Uniformity (Deep inside the sphere)
-        // If the chunk is fully contained within the "safe" radius of the sphere (radius - noise)
         let safe_r = (self.radius - self.noise_strength).max(0.0);
         let mut all_in = true;
         for c_x in [x0, x1] {
@@ -268,7 +246,6 @@ impl VoxelSource for WaterWorld {
             return Some(Ok(Some(ca16::pack(CellType::Water, 0, ca16::QTY_MAX))));
         }
 
-        // Mixed content
         Some(Err(()))
     }
 

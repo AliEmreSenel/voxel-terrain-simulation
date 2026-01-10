@@ -154,8 +154,7 @@ macro_rules! define_automata {
             pub stride_y: usize,
             pub stride_z: usize,
             pub safe_bounds: bool,
-            pub coords: IVec3, // Needed only if safe_bounds is false
-            // Precomputed properties for extreme speed on common rules (gravity)
+            pub coords: IVec3,
             pub below_is_empty: bool,
             pub below_is_solid: bool,
         }
@@ -169,7 +168,6 @@ macro_rules! define_automata {
                                   coords.y > 0 && coords.y < n - 1 &&
                                   coords.z > 0 && coords.z < n - 1;
 
-                // Precompute below check
                 let mut below_val = 0;
                 if safe_bounds {
                      below_val = grid[center_idx - stride_y];
@@ -195,14 +193,11 @@ macro_rules! define_automata {
             #[inline(always)]
             pub fn get(&self, dx: isize, dy: isize, dz: isize) -> u16 {
                 if self.safe_bounds {
-                    // Optimized path: Direct pointer arithmetic (wrapped in safe slice index)
-                    // We know bounds are safe, so just calculate offset.
                     let offset = dx + (dy * self.stride_y as isize) + (dz * self.stride_z as isize);
                     let idx = (self.center_idx as isize + offset) as usize;
                     return self.grid[idx];
                 }
 
-                // Slow path: Boundary checks
                 let nx = self.coords.x as isize + dx;
                 let ny = self.coords.y as isize + dy;
                 let nz = self.coords.z as isize + dz;
@@ -220,12 +215,9 @@ macro_rules! define_automata {
             #[inline(always)] pub fn get_ty(&self, dx: isize, dy: isize, dz: isize) -> u16 { mat::ty_raw(self.get(dx, dy, dz)) }
             #[inline(always)] pub fn get_qty(&self, dx: isize, dy: isize, dz: isize) -> u16 { mat::qty(self.get(dx, dy, dz)) }
 
-            // Lazy counting - replaces the expensive histogram calculation
             #[inline]
             pub fn count_ty(&self, ty: u16) -> u8 {
                 let mut c = 0;
-                // Unroll loop for common 3x3x3 neighborhood?
-                // For now, simple loop is fine as it's only called when needed.
                 for dz in -1..=1 {
                     for dy in -1..=1 {
                         for dx in -1..=1 {
@@ -260,8 +252,6 @@ macro_rules! define_automata {
                 let mut c = 0;
                 for dz in -1..=1 {
                     for dx in -1..=1 {
-                         // center is included in "same" logic of original code?
-                         // Original code: if dy == 0 && dz == 0 && dx == 0 { self.same[ty] += 1; }
                          if self.get_ty(dx, 0, dz) == ty { c += 1; }
                     }
                 }
@@ -291,12 +281,9 @@ macro_rules! define_automata {
                     mat::$src_ty::ID => {
                         $(
                             {
-                                // Subtype Matcher
                                 if check_subtype_match!(st, $src_ty, $src_st) {
-                                    // Condition Matcher
                                     let condition_met = true $( && ($cond) )?;
                                     if condition_met {
-                                        // Chance Matcher
                                         let chance_met = true $( && ($chance != 0) && ((_rng_seed % $chance) == 0) )?;
                                         if chance_met {
                                             let delay_val = 0 $( + $delay )?;
@@ -348,7 +335,6 @@ define_voxel_registry! {
 }
 
 /* ==================== 3. AUTOMATA RULES ==================== */
-// Updated to use method calls (lazy eval) instead of array access
 define_automata! {
     registry: ca16,
     neighborhood: Neighborhood as n,
@@ -621,26 +607,18 @@ impl Svo {
             workspace.init(self);
         }
 
-        // Update SVO snapshot for loading
         workspace.update_svo_snapshot(self.clone());
-
-        // Tick the cache for LRU
         workspace.cache.tick();
 
-        // --- Bootstrap: Schedule initial chunks if first tick ---
         if workspace.scheduler.current_tick == 0 {
             self.bootstrap_sparse_scheduler(workspace);
         }
 
-        // --- Handle bootstrap mode: process scheduled chunks ---
-        let current_tick = workspace.scheduler.current_tick + 1;  // Pre-increment for chunk collection
+        let current_tick = workspace.scheduler.current_tick + 1;
         if workspace.scheduler.bootstrap_mode {
-            // Collect chunks ready for this tick
             let ready_chunks = workspace.scheduler.collect_chunks_for_tick(current_tick);
             
-            // Expand each chunk to individual cell events
             for chunk_coords in ready_chunks {
-                // Load chunk
                 if !workspace.cache.is_loaded(chunk_coords) {
                     let chunk = workspace.load_chunk_from_svo(chunk_coords);
                     if let Some(evicted) = workspace.cache.insert(chunk) {
@@ -651,7 +629,6 @@ impl Svo {
                     stats.chunks_loaded += 1;
                 }
                 
-                // Schedule all non-air cells in this chunk
                 let world_base = SparseWorkspace::chunk_to_world(chunk_coords);
                 for local_idx in 0..(CHUNK_SIZE * CHUNK_SIZE * CHUNK_SIZE) as usize {
                     let (lx, ly, lz) = crate::chunk::Chunk::idx_to_local(local_idx);
@@ -666,13 +643,11 @@ impl Svo {
                 }
             }
             
-            // Disable bootstrap mode once all chunks are expanded
             if !workspace.scheduler.has_scheduled_chunks() {
                 workspace.scheduler.bootstrap_mode = false;
             }
         }
 
-        // --- Collect events for this tick ---
         let mut events = Vec::new();
         let has_events = workspace.scheduler.collect_batch(&mut events);
 
@@ -683,8 +658,6 @@ impl Svo {
         stats.scheduled_count = events.len() as u32;
         let current_tick = workspace.scheduler.current_tick;
 
-        // --- Process events ---
-        // We need to track dirty chunks for the final SVO update
         let mut dirty_min = IVec3::splat(n as i32);
         let mut dirty_max = IVec3::splat(-1);
 
@@ -694,13 +667,9 @@ impl Svo {
             }
             workspace.scheduler.clear_lookup(&loc);
 
-            // Get the cell position
             let world_pos = loc.to_world();
-            
-            // Ensure chunk is loaded
             let chunk_coords = SparseWorkspace::world_to_chunk(world_pos.x, world_pos.y, world_pos.z);
             
-            // Load the chunk if not present
             if !workspace.cache.is_loaded(chunk_coords) {
                 let chunk = workspace.load_chunk_from_svo(chunk_coords);
                 if let Some(evicted) = workspace.cache.insert(chunk) {
@@ -711,13 +680,11 @@ impl Svo {
                 stats.chunks_loaded += 1;
             }
 
-            // Get current value
             let p = workspace.get_voxel(world_pos.x, world_pos.y, world_pos.z);
             if ca16::is_air(p) {
                 continue;
             }
 
-            // Check rules and apply action
             let rng_seed = splitmix32(
                 (loc.local_idx as u32)
                     .wrapping_add(current_tick as u32)
@@ -726,11 +693,7 @@ impl Svo {
                     .wrapping_add(chunk_coords.z as u32)
             );
 
-            // Create neighborhood and check rules
-            // We need to use the dense-style neighborhood check since our rules use that interface
             let rule_result = {
-                // Build a small local buffer for the neighborhood (3x3x3)
-                // get_voxel handles chunk loading internally
                 let mut local_grid = [0u16; 27];
                 for (i, dz) in (-1i32..=1).enumerate() {
                     for (j, dy) in (-1i32..=1).enumerate() {
@@ -744,10 +707,7 @@ impl Svo {
                     }
                 }
 
-                // Create neighborhood using the existing struct, with center at (1,1,1)
-                // center_idx = 1 + 1*3 + 1*9 = 13
-                let center_idx = 13;
-                let neigh = Neighborhood::new(&local_grid, center_idx, 3, IVec3::ONE);
+                let neigh = Neighborhood::new(&local_grid, 13, 3, IVec3::ONE);
                 check_rules(p, &neigh, rng_seed)
             };
 
@@ -766,24 +726,18 @@ impl Svo {
             }
         }
 
-        // Update stats from cache
         stats.cache_hits = workspace.cache.stats.hits;
         stats.cache_misses = workspace.cache.stats.misses;
         
-        // Cleanup chunks that haven't been accessed in 64 ticks
-        // This keeps memory usage bounded while simulation is running
         workspace.cache.cleanup_old_chunks(64);
         
-        // Update chunk stats
         stats.total_chunks = workspace.chunks_per_axis.pow(3);
         stats.active_chunks = workspace.cache.loaded_count() as u32;
 
-        // --- Finalize: Build new SVO from dirty chunks ---
         if dirty_min.x > dirty_max.x {
             return (self.clone(), stats);
         }
 
-        // Clamp dirty bounds to world size
         dirty_min = dirty_min.max(IVec3::ZERO);
         dirty_max = dirty_max.min(IVec3::splat(n as i32 - 1));
 
@@ -793,8 +747,6 @@ impl Svo {
         (new_svo, stats)
     }
 
-    /// Bootstrap the sparse scheduler with initial non-air cells
-    /// Uses chunk-based scheduling to reduce memory overhead
     fn bootstrap_sparse_scheduler(&self, workspace: &mut SparseWorkspace) {
         let n = self.padded_size;
         let chunk_size = CHUNK_SIZE;
@@ -819,11 +771,7 @@ impl Svo {
             });
         }
         
-        // Enable bootstrap mode so the simulation knows to process chunks
         workspace.scheduler.bootstrap_mode = true;
-        
-        #[cfg(debug_assertions)]
-        eprintln!("Bootstrap scheduled {} chunks", scheduled_chunks.len());
     }
 }
 
@@ -895,7 +843,6 @@ fn apply_sparse_action(
             }
         }
         RuleAction::Spread => {
-            // Find valid spread targets
             let mut air_dirs = [IVec3::ZERO; 4];
             let mut fluid_dirs = [IVec3::ZERO; 4];
             let mut ac = 0;
@@ -974,7 +921,6 @@ fn apply_sparse_fluid_physics(
 ) -> bool {
     let flip = (current_tick & 1) != 0;
 
-    // Flip lateral directions alternating each tick
     let offset = if offset.y == 0 {
         if offset == IVec3::X {
             if flip { IVec3::NEG_X } else { IVec3::X }
@@ -991,7 +937,6 @@ fn apply_sparse_fluid_physics(
         offset
     };
 
-    // Get latest source value
     let src_val = workspace.get_voxel(src_pos.x, src_pos.y, src_pos.z);
     let src_ty = ca16::ty_raw(src_val);
     if src_ty == ca16::Air::ID {
@@ -1071,7 +1016,6 @@ fn apply_sparse_fluid_physics(
     let t_loc = CellLoc::from_world(t_pos.x, t_pos.y, t_pos.z);
     workspace.scheduler.schedule(t_loc, 1);
 
-    // Wake above after falling
     if offset.y < 0 && src_pos.y + 1 < n {
         let a_loc = CellLoc::from_world(src_pos.x, src_pos.y + 1, src_pos.z);
         workspace.scheduler.schedule(a_loc, 0);

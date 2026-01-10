@@ -75,7 +75,6 @@ fn main() {
     // 2. Simulation Thread
     if !cli.disable_simulation {
         let mut svo_sim = svo.clone();
-        // Removed: initial_svo_state (since we can now generate new ones)
 
         std::thread::spawn(move || {
             let mut paused = false;

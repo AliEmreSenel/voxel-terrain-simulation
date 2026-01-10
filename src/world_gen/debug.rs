@@ -61,7 +61,6 @@ pub fn create(global: &GlobalConfig, local: &DebugConfig) -> DebugWorld {
         local.max_radius,
     )
 }
-// --- DebugWorld Implementation ---
 
 impl DebugWorld {
     pub fn new(
@@ -248,8 +247,6 @@ impl DebugWorld {
     }
 }
 
-// --- VoxelSource Trait Implementation ---
-
 impl VoxelSource for DebugWorld {
     #[inline]
     fn voxel(&self, x: u32, y: u32, z: u32) -> Option<u16> {
@@ -386,8 +383,6 @@ impl VoxelSource for DebugWorld {
         None
     }
 }
-
-// --- Helpers ---
 
 #[inline]
 fn iter_blob_cells<F>(b: &Blob, cell_size: u32, grid_dim: u32, mut func: F)

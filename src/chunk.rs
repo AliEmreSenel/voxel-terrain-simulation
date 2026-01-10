@@ -400,36 +400,25 @@ impl Default for ChunkCache {
 
 /* ==================== SPARSE WORKSPACE ==================== */
 
-/// Sparse simulation workspace using chunks
 pub struct SparseWorkspace {
-    /// Chunk cache with decoded chunks
     pub cache: ChunkCache,
-    /// World size in voxels
     pub world_size: u32,
-    /// Number of chunks along each axis
     pub chunks_per_axis: u32,
-    /// Reference to the SVO for loading chunks
     svo_snapshot: Option<Svo>,
-    /// Scheduler for active cells
     pub scheduler: SparseScheduler,
-    /// Processing queue for current tick
-    pub processing_queue: Vec<(IVec3, usize)>, // (chunk_coords, local_idx)
-    /// Hot chunk cache - slot index of the most recently accessed chunk (-1 if none)
+    pub processing_queue: Vec<(IVec3, usize)>,
     hot_slot: i32,
-    /// Coordinates of the hot chunk
     hot_coords: IVec3,
 }
 
 impl SparseWorkspace {
     pub fn new(world_size: u32) -> Self {
         let chunks_per_axis = (world_size + CHUNK_SIZE - 1) / CHUNK_SIZE;
-        // Allocate enough cache slots for all chunks in a reasonable active region
-        // For a 256³ world, that's 16³ = 4096 chunks
         let total_chunks = (chunks_per_axis * chunks_per_axis * chunks_per_axis) as usize;
-        let cache_size = total_chunks.min(8192); // Cap at 8K chunks (~32MB)
+        let cache_size = total_chunks.min(8192);
         
         let mut scheduler = SparseScheduler::new();
-        scheduler.world_size = world_size;  // CRITICAL: Set world_size so scheduling works!
+        scheduler.world_size = world_size;
         
         Self {
             cache: ChunkCache::with_capacity(cache_size),
@@ -443,7 +432,6 @@ impl SparseWorkspace {
         }
     }
 
-    /// Create with default size (will be resized on init)
     pub fn default_new() -> Self {
         Self::new(256)
     }
@@ -573,14 +561,11 @@ impl SparseWorkspace {
         // Load from SVO
         let chunk = self.load_chunk_from_svo(chunk_coords);
         
-        // Insert into cache, potentially evicting and flushing dirty chunk
         if let Some(evicted) = self.cache.insert(chunk) {
-            // Evicted chunk was dirty - flush to SVO snapshot
             self.flush_chunk_to_svo(&evicted);
         }
     }
 
-    /// Load a chunk from the SVO (public for use from ca.rs)
     pub fn load_chunk_from_svo(&self, chunk_coords: IVec3) -> Chunk {
         let mut chunk = Chunk::new(chunk_coords);
         
@@ -600,7 +585,6 @@ impl SparseWorkspace {
         chunk
     }
 
-    /// Recursively extract chunk data from SVO
     fn extract_chunk_from_svo(
         &self,
         svo: &Svo,
@@ -610,7 +594,6 @@ impl SparseWorkspace {
         chunk: &mut Chunk,
         cx0: u32, cy0: u32, cz0: u32,
     ) {
-        // Check if this node intersects our chunk
         let chunk_max_x = cx0 + CHUNK_SIZE - 1;
         let chunk_max_y = cy0 + CHUNK_SIZE - 1;
         let chunk_max_z = cz0 + CHUNK_SIZE - 1;
@@ -716,7 +699,6 @@ impl SparseWorkspace {
 const SPARSE_WHEEL_SIZE: usize = 128;
 const SPARSE_WHEEL_MASK: usize = SPARSE_WHEEL_SIZE - 1;
 
-/// Cell location in sparse space
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct CellLoc {
     pub chunk: IVec3,
@@ -746,19 +728,12 @@ impl CellLoc {
     }
 }
 
-/// Hybrid scheduler: chunk-level for bulk operations, cell-level for fine updates
 pub struct SparseScheduler {
-    /// Timing wheel buckets for individual cells
     buckets: Vec<Vec<CellLoc>>,
-    /// Sparse lookup for cell deduplication: world position -> scheduled tick
     lookup: FxHashMap<IVec3, u64>,
-    /// Chunks scheduled for full processing (used during bootstrap)
     scheduled_chunks: FxHashMap<IVec3, u64>,
-    /// World size (voxels per axis)
     world_size: u32,
-    /// Current simulation tick
     pub current_tick: u64,
-    /// Flag to indicate if we should process scheduled_chunks
     pub bootstrap_mode: bool,
 }
 
@@ -1269,13 +1244,11 @@ mod tests {
         let size: u32 = 64;
         eprintln!("Testing Random world at {}³", size);
         
-        // Build Random world with explicit density (Default gives 0.0!)
         let global = GlobalConfig { size, seed: 42 };
         let mut params = WorldParams::default();
-        params.random_cfg.density = 0.5; // 50% fill for lots of activity
+        params.random_cfg.density = 0.5;
         let world = crate::worlds::random::create(&global, &params.random_cfg);
         
-        // Debug: check if the voxel source actually produces voxels
         let mut voxel_count = 0;
         for z in 0..16 {
             for y in 0..16 {
