@@ -450,6 +450,7 @@ impl SvoApp {
     fn render_sim_ui(&mut self, ctx: &egui::Context) {
         egui::Area::new(egui::Id::new("hud_stats"))
             .fixed_pos(egui::pos2(10.0, 10.0))
+            .default_width(100.0)
             .show(ctx, |ui| {
                 ui.visuals_mut().widgets.noninteractive.bg_fill = Color32::from_black_alpha(150);
                 Frame::default()
@@ -460,27 +461,44 @@ impl SvoApp {
                         ui.horizontal(|ui| {
                             ui.label(RichText::new("FPS:").strong().color(Color32::LIGHT_GRAY));
                             ui.label(
-                                RichText::new(format!("{:.0}", self.fps))
+                                RichText::new(format!("{:3.0}", self.fps))
                                     .strong()
                                     .color(Color32::WHITE),
                             );
                         });
                         ui.add_space(1.0);
                         ui.horizontal(|ui| {
-                            ui.label(RichText::new("SIM:").strong().color(Color32::LIGHT_GRAY));
-                            ui.label(
-                                RichText::new(format!("{:.0}", self.real_tps))
-                                    .color(Color32::GREEN),
-                            );
+                            if self.sim_paused {
+                                ui.label(RichText::new("SIM:").strong().color(Color32::LIGHT_GRAY));
+                                ui.label(RichText::new("PAUSED").color(Color32::RED));
+                            } else {
+                                ui.label(RichText::new("SIM:").strong().color(Color32::LIGHT_GRAY));
+                                ui.label(
+                                    RichText::new(format!("{:3.0}", self.real_tps))
+                                        .color(Color32::GREEN),
+                                );
+                            }
                         });
-                        ui.label(
-                            RichText::new(format!(
-                                "POS: {:.1}, {:.1}, {:.1}",
-                                self.pos.x, self.pos.y, self.pos.z
-                            ))
-                            .size(10.0)
-                            .color(Color32::GRAY),
-                        );
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("POS:").size(10.0).color(Color32::GRAY));
+                            ui.vertical(|ui| {
+                                ui.label(
+                                    RichText::new(format!("X: {:.1}", self.pos.x))
+                                        .size(10.0)
+                                        .color(Color32::GRAY),
+                                );
+                                ui.label(
+                                    RichText::new(format!("Y: {:.1}", self.pos.y))
+                                        .size(10.0)
+                                        .color(Color32::GRAY),
+                                );
+                                ui.label(
+                                    RichText::new(format!("Z: {:.1}", self.pos.z))
+                                        .size(10.0)
+                                        .color(Color32::GRAY),
+                                );
+                            });
+                        });
                     });
             });
 
@@ -499,7 +517,7 @@ impl SvoApp {
 
         if self.show_settings {
             egui::Window::new(RichText::new("Engine Control").strong())
-                .default_width(280.0)
+                .default_width(230.0)
                 .anchor(Align2::RIGHT_TOP, egui::vec2(-10.0, 10.0))
                 .resizable(false)
                 .collapsible(true)
@@ -508,26 +526,23 @@ impl SvoApp {
                     egui::CollapsingHeader::new("Simulation")
                         .default_open(false)
                         .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                if ui
-                                    .button(if self.sim_paused {
-                                        "▶ Resume (P)"
-                                    } else {
-                                        "⏸ Pause (P)"
-                                    })
-                                    .clicked()
-                                {
-                                    self.sim_paused = !self.sim_paused;
-                                    let _ =
-                                        self.tx_cmd.send(SimCommand::SetPaused(self.sim_paused));
-                                }
-                                if ui.button("⟳ Reset (R)").clicked() {
-                                    self.sim_paused = true;
-                                    let _ = self.tx_cmd.send(SimCommand::SetPaused(true));
-                                    self.phase = AppPhase::WorldGen;
-                                    self.start_generation();
-                                }
-                            });
+                            if ui
+                                .button(if self.sim_paused {
+                                    "▶ Resume (P)"
+                                } else {
+                                    "⏸ Pause (P)"
+                                })
+                                .clicked()
+                            {
+                                self.sim_paused = !self.sim_paused;
+                                let _ = self.tx_cmd.send(SimCommand::SetPaused(self.sim_paused));
+                            }
+                            if ui.button("⟳ Reset (R)").clicked() {
+                                self.sim_paused = true;
+                                let _ = self.tx_cmd.send(SimCommand::SetPaused(true));
+                                self.phase = AppPhase::WorldGen;
+                                self.start_generation();
+                            }
 
                             if ui.button("🌍 New World... (N)").clicked() {
                                 self.sim_paused = true;
@@ -903,4 +918,3 @@ impl ApplicationHandler for SvoApp {
         }
     }
 }
-

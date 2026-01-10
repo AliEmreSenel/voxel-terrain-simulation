@@ -99,11 +99,13 @@ fn main() {
                         }
                         SimCommand::Reset(new_svo) => {
                             // Totally replace the current SVO
+                            let frame: GpuSvo = (&new_svo).into();
                             svo_sim = new_svo;
+                            if tx_data.send((frame, StepStats::default())).is_err() {
+                                return;
+                            }
+
                             sim_workspace = SimulationWorkspace::new();
-                            // Reset Stats
-                            // We don't need to send the frame back immediately here because the Main thread already has the GpuSvo of this new world.
-                            // But we should ensure the sim thread is ready.
                         }
                     }
                 }
