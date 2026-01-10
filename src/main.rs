@@ -134,6 +134,7 @@ fn main() {
     );
 
     let mut app = SvoApp::new(
+        svo,
         Some(gpu_svo),
         tx_cmd,
         rx_data,

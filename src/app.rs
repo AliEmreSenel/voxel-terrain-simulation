@@ -14,8 +14,8 @@ use pollster::block_on;
 use std::{
     collections::{HashSet, VecDeque},
     sync::{mpsc, Arc},
-    thread,
-    time::Instant,
+    thread::{self, sleep},
+    time::{Duration, Instant},
 };
 use svo_gpu::show_world_gen_ui;
 use svo_gpu::{
@@ -52,7 +52,7 @@ struct WorldGenState {
     is_building: bool,
     progress: Arc<std::sync::Mutex<f32>>,
     status: Arc<std::sync::Mutex<String>>,
-    rx_build: Option<mpsc::Receiver<Svo>>,
+    rx_build: Option<mpsc::Receiver<(Svo, bool)>>,
 }
 
 impl WorldGenState {
@@ -103,6 +103,7 @@ fn safe_scale_factor(window: &Window) -> f32 {
 
 pub struct SvoApp {
     // Communication & SVO
+    svo: Svo,
     init_svo: Option<GpuSvo>,
     tx_cmd: mpsc::Sender<SimCommand>,
     rx_data: mpsc::Receiver<(GpuSvo, StepStats)>,
@@ -157,6 +158,7 @@ struct Gui {
 
 impl SvoApp {
     pub fn new(
+        svo: Svo,
         init_svo: Option<GpuSvo>,
         tx_cmd: mpsc::Sender<SimCommand>,
         rx_data: mpsc::Receiver<(GpuSvo, StepStats)>,
@@ -185,6 +187,7 @@ impl SvoApp {
         gen_state.size_index = size_idx;
 
         Self {
+            svo,
             init_svo,
             tx_cmd,
             rx_data,
@@ -273,7 +276,7 @@ impl SvoApp {
                 }
             }
 
-            if let Some(new_svo) = new_svo_ready {
+            if let Some((new_svo, newgen)) = new_svo_ready {
                 let gpu_svo: GpuSvo = (&new_svo).into();
                 self.renderer.as_mut().unwrap().update_svo(&gpu_svo);
                 let _ = self.tx_cmd.send(SimCommand::Reset(new_svo));
@@ -284,11 +287,16 @@ impl SvoApp {
                     let _ = self.tx_cmd.send(SimCommand::SetPaused(false));
                 }
 
-                self.pos = Vec3::new(
-                    gpu_svo.padded_size as f32 * 0.5,
-                    gpu_svo.padded_size as f32 * 0.8,
-                    -(gpu_svo.padded_size as f32) * 0.8,
-                );
+                if newgen {
+                    self.pos = Vec3::new(
+                        gpu_svo.padded_size as f32 * 0.5,
+                        gpu_svo.padded_size as f32 * 0.8,
+                        -(gpu_svo.padded_size as f32) * 0.8,
+                    );
+                    self.yaw = 0.0;
+                    self.pitch = -0.3;
+                }
+
                 self.gen_state.is_building = false;
                 self.phase = AppPhase::Simulation;
 
@@ -545,7 +553,7 @@ impl SvoApp {
                                 self.sim_paused = true;
                                 let _ = self.tx_cmd.send(SimCommand::SetPaused(true));
                                 self.phase = AppPhase::WorldGen;
-                                self.start_generation();
+                                self.restart_sim();
                             }
 
                             if ui.button("🌍 New World... (N)").clicked() {
@@ -650,6 +658,24 @@ impl SvoApp {
             });
     }
 
+    fn restart_sim(&mut self) {
+        let (tx, rx) = mpsc::channel();
+        self.gen_state.rx_build = Some(rx);
+        self.gen_state.is_building = true;
+        let progress_arc = self.gen_state.progress.clone();
+        let status_arc = self.gen_state.status.clone();
+        *progress_arc.lock().unwrap() = 0.5;
+        let global = self.global_config.clone();
+        *status_arc.lock().unwrap() = format!(
+            "Copying {}x{}x{} World...",
+            global.size, global.size, global.size
+        );
+        let new_svo = self.svo.clone();
+        *progress_arc.lock().unwrap() = 1.0;
+        *status_arc.lock().unwrap() = "Done!".to_string();
+        let _ = tx.send((new_svo, false));
+    }
+
     fn start_generation(&mut self) {
         if let Ok(seed) = self.gen_state.seed_input.parse::<u32>() {
             self.global_config.seed = seed;
@@ -682,7 +708,7 @@ impl SvoApp {
 
                 *progress_arc.lock().unwrap() = 1.0;
                 *status_arc.lock().unwrap() = "Done!".to_string();
-                let _ = tx.send(svo);
+                let _ = tx.send((svo, true));
             });
         }
     }
@@ -816,7 +842,7 @@ impl ApplicationHandler for SvoApp {
                         self.sim_paused = true;
                         let _ = self.tx_cmd.send(SimCommand::SetPaused(true));
                         self.phase = AppPhase::WorldGen;
-                        self.start_generation();
+                        self.restart_sim();
                     }
                     KeyCode::KeyN => {
                         self.last_sim_paused = self.sim_paused;
