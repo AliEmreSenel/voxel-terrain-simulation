@@ -197,7 +197,7 @@ impl SvoApp {
             gen_state,
             pos: start_pos,
             yaw: 0.0,
-            pitch: 0.3,
+            pitch: -0.3,
             mode: 0,
             keys: HashSet::new(),
             mouse_captured: true,
