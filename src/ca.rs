@@ -770,6 +770,10 @@ impl Svo {
         stats.cache_hits = workspace.cache.stats.hits;
         stats.cache_misses = workspace.cache.stats.misses;
         
+        // Cleanup chunks that haven't been accessed in 64 ticks
+        // This keeps memory usage bounded while simulation is running
+        workspace.cache.cleanup_old_chunks(64);
+        
         // Update chunk stats
         stats.total_chunks = workspace.chunks_per_axis.pow(3);
         stats.active_chunks = workspace.cache.loaded_count() as u32;

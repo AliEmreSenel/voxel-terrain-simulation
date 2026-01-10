@@ -314,6 +314,33 @@ impl ChunkCache {
         None
     }
 
+    /// Cleanup chunks that haven't been accessed recently
+    /// Returns the number of chunks evicted
+    pub fn cleanup_old_chunks(&mut self, age_threshold: u64) -> usize {
+        if self.current_tick <= age_threshold {
+            return 0;
+        }
+        
+        let threshold_tick = self.current_tick - age_threshold;
+        let mut evicted = 0;
+        
+        for slot_idx in 0..self.slots.len() {
+            if let Some(slot) = &self.slots[slot_idx] {
+                // Don't evict dirty chunks - they need to be flushed first
+                if !slot.chunk.dirty && slot.chunk.last_access < threshold_tick {
+                    let coords = slot.chunk.coords;
+                    self.slots[slot_idx] = None;
+                    self.coord_to_slot.remove(&coords);
+                    self.free_slots.push(slot_idx);
+                    self.loaded_count -= 1;
+                    evicted += 1;
+                }
+            }
+        }
+        
+        evicted
+    }
+
     /// Flush all dirty chunks, returning them for SVO update
     pub fn flush_dirty(&mut self) -> Vec<Chunk> {
         let mut dirty_chunks = Vec::new();
