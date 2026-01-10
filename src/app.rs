@@ -60,7 +60,7 @@ impl WorldGenState {
         Self {
             kind: WorldKind::Perlin,
             params,
-            seed_input: "0".to_string(),
+            seed_input: "1337".to_string(),
             size_index: 4, // Default to 1024
             is_building: false,
             progress: Arc::new(std::sync::Mutex::new(0.0)),
@@ -194,7 +194,7 @@ impl SvoApp {
             pitch: -0.3,
             mode: 0,
             keys: HashSet::new(),
-            mouse_captured: true,
+            mouse_captured: false,
             sim_paused,
             last_sim_paused: sim_paused,
             sim_disabled: false,
@@ -313,7 +313,21 @@ impl SvoApp {
                 {
                     self.frame_times.pop_front();
                 }
-                self.real_tps = self.frame_times.len() as f32;
+                
+                // Calculate TPS: if we have at least 2 frames, use time between oldest and newest
+                // This allows showing fractional TPS when < 1 TPS
+                if self.frame_times.len() >= 2 {
+                    let oldest = *self.frame_times.front().unwrap();
+                    let newest = *self.frame_times.back().unwrap();
+                    let elapsed = newest.duration_since(oldest).as_secs_f32();
+                    if elapsed > 0.0 {
+                        self.real_tps = (self.frame_times.len() - 1) as f32 / elapsed;
+                    } else {
+                        self.real_tps = self.frame_times.len() as f32;
+                    }
+                } else {
+                    self.real_tps = self.frame_times.len() as f32;
+                }
 
                 if let Some(svo) = latest_svo {
                     renderer.update_svo(&svo);
@@ -448,11 +462,12 @@ impl SvoApp {
                 ui.visuals_mut().widgets.noninteractive.bg_fill = Color32::from_black_alpha(150);
                 Frame::default()
                     .fill(Color32::from_black_alpha(200))
-                    .inner_margin(8.0)
+                    .inner_margin(10.0)
                     .corner_radius(5.0)
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
-                            ui.label(RichText::new("FPS:").strong().color(Color32::LIGHT_GRAY));
+                            ui.label(RichText::new("FPS:").size(14.0).strong().color(Color32::LIGHT_GRAY))
+                                .on_hover_text("Frames per second - rendering performance");
                             let fps_str = if self.fps < 10.0 {
                                 format!("{:.1}", self.fps)
                             } else {
@@ -460,25 +475,25 @@ impl SvoApp {
                             };
                             ui.label(
                                 RichText::new(fps_str)
+                                    .size(14.0)
                                     .strong()
                                     .color(Color32::WHITE),
                             );
                         });
-                        ui.add_space(1.0);
+                        ui.add_space(2.0);
                         
                         ui.horizontal(|ui| {
                             if self.sim_paused {
-                                ui.label(RichText::new("SIM:").strong().color(Color32::LIGHT_GRAY));
-                                ui.label(RichText::new("PAUSED").color(Color32::RED));
+                                ui.label(RichText::new("SIM:").size(14.0).strong().color(Color32::LIGHT_GRAY))
+                                    .on_hover_text("Simulation ticks per second");
+                                ui.label(RichText::new("PAUSED").size(14.0).color(Color32::RED));
                             } else {
-                                ui.label(RichText::new("SIM:").strong().color(Color32::LIGHT_GRAY));
-                                let tps_str = if self.real_tps < 10.0 {
-                                    format!("{:.1}", self.real_tps)
-                                } else {
-                                    format!("{:.0}", self.real_tps)
-                                };
+                                ui.label(RichText::new("SIM:").size(14.0).strong().color(Color32::LIGHT_GRAY))
+                                    .on_hover_text("Simulation ticks per second");
+                                let tps_str = format!("{:.1}", self.real_tps);
                                 ui.label(
                                     RichText::new(tps_str)
+                                        .size(14.0)
                                         .color(Color32::GREEN),
                                 );
                             }
@@ -486,37 +501,38 @@ impl SvoApp {
                         
                         if !self.sim_paused {
                             ui.horizontal(|ui| {
-                                ui.label(RichText::new("  ").size(10.0));
+                                ui.label(RichText::new("  ").size(12.0));
                                 ui.label(
                                     RichText::new(format!("S:{}", self.current_stats.scheduled_count))
-                                        .size(10.0)
+                                        .size(12.0)
                                         .color(Color32::LIGHT_BLUE),
-                                );
+                                ).on_hover_text("Scheduled cells - cells waiting to be processed");
                                 ui.label(
                                     RichText::new(format!("Δ:{}", self.current_stats.changed_cells))
-                                        .size(10.0)
+                                        .size(12.0)
                                         .color(Color32::YELLOW),
-                                );
+                                ).on_hover_text("Changed cells - cells modified this tick");
                             });
                             
                             ui.horizontal(|ui| {
-                                ui.label(RichText::new("  ").size(10.0));
+                                ui.label(RichText::new("  ").size(12.0));
                                 ui.label(
                                     RichText::new(format!(
                                         "C:{}/{}",
                                         self.current_stats.active_chunks,
                                         self.current_stats.total_chunks
                                     ))
-                                    .size(10.0)
+                                    .size(12.0)
                                     .color(Color32::LIGHT_GREEN),
-                                );
+                                ).on_hover_text("Active/Total chunks - chunk memory usage");
                             });
                         }
                         
-                        ui.add_space(2.0);
+                        ui.add_space(4.0);
                         
                         ui.horizontal(|ui| {
-                            ui.label(RichText::new("MODE:").size(10.0).color(Color32::GRAY));
+                            ui.label(RichText::new("MODE:").size(12.0).color(Color32::GRAY))
+                                .on_hover_text("Render mode (press M to cycle)");
                             let mode_name = match self.mode {
                                 0 => "Full",
                                 1 => "Raw",
@@ -525,27 +541,28 @@ impl SvoApp {
                             };
                             ui.label(
                                 RichText::new(mode_name)
-                                    .size(10.0)
+                                    .size(12.0)
                                     .color(Color32::LIGHT_GRAY),
                             );
                         });
                         
                         ui.horizontal(|ui| {
-                            ui.label(RichText::new("POS:").size(10.0).color(Color32::GRAY));
+                            ui.label(RichText::new("POS:").size(12.0).color(Color32::GRAY))
+                                .on_hover_text("Camera position in world coordinates");
                             ui.vertical(|ui| {
                                 ui.label(
                                     RichText::new(format!("X: {:.1}", self.pos.x))
-                                        .size(10.0)
+                                        .size(12.0)
                                         .color(Color32::GRAY),
                                 );
                                 ui.label(
                                     RichText::new(format!("Y: {:.1}", self.pos.y))
-                                        .size(10.0)
+                                        .size(12.0)
                                         .color(Color32::GRAY),
                                 );
                                 ui.label(
                                     RichText::new(format!("Z: {:.1}", self.pos.z))
-                                        .size(10.0)
+                                        .size(12.0)
                                         .color(Color32::GRAY),
                                 );
                             });
@@ -652,11 +669,14 @@ impl SvoApp {
                     .rect_filled(ctx.content_rect(), 0.0, Color32::from_black_alpha(200));
             });
 
+        // Fixed height to prevent vertical jumping when changing world type
+        let menu_height = 400.0;
         egui::Window::new("World Generator")
             .anchor(Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
             .resizable(false)
             .collapsible(false)
             .default_width(450.0)
+            .min_height(menu_height)
             .show(ctx, |ui| {
                 ui.heading("Generate New World");
                 ui.separator();
@@ -792,11 +812,15 @@ impl ApplicationHandler for SvoApp {
                 state,
                 renderer: egui_renderer,
             });
-            self.window = Some(window);
+            self.window = Some(window.clone());
             self.renderer = Some(renderer);
             self.last_frame = Instant::now();
             self.start_time = Instant::now();
             self.init_svo = None;
+            
+            // Capture mouse now that window is ready
+            self.mouse_captured = true;
+            set_mouse_capture(&window, true);
         }
     }
 
@@ -827,7 +851,8 @@ impl ApplicationHandler for SvoApp {
                 button: MouseButton::Left,
                 ..
             } => {
-                if !ui_wants_input {
+                // Only capture mouse when in simulation phase and not hovering over UI
+                if self.phase == AppPhase::Simulation && !ui_wants_input {
                     if !self.mouse_captured {
                         self.mouse_captured = true;
                         if let Some(window) = &self.window {
@@ -845,7 +870,17 @@ impl ApplicationHandler for SvoApp {
                     },
                 ..
             } => {
+                // Handle Escape in WorldGen phase to cancel
                 if self.phase == AppPhase::WorldGen {
+                    if k == KeyCode::Escape && !self.gen_state.is_building {
+                        self.phase = AppPhase::Simulation;
+                        self.sim_paused = self.last_sim_paused;
+                        let _ = self.tx_cmd.send(SimCommand::SetPaused(self.last_sim_paused));
+                        if let Some(window) = &self.window {
+                            self.mouse_captured = true;
+                            set_mouse_capture(window, true);
+                        }
+                    }
                     return;
                 }
 
