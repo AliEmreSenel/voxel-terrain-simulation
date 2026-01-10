@@ -95,7 +95,8 @@ fn safe_scale_factor(window: &Window) -> f32 {
 
 pub struct SvoApp {
     // Communication & SVO
-    svo: Svo,
+    #[allow(dead_code)]
+    _svo: Svo,
     initial_svo: Svo,
     init_svo: Option<GpuSvo>,
     tx_cmd: mpsc::Sender<SimCommand>,
@@ -180,7 +181,7 @@ impl SvoApp {
 
         Self {
             initial_svo: svo.clone(),
-            svo,
+            _svo: svo,
             init_svo,
             tx_cmd,
             rx_data,
@@ -608,19 +609,28 @@ impl SvoApp {
                                 } else {
                                     "⏸ Pause (P)"
                                 })
+                                .on_hover_text(if self.sim_paused {
+                                    "Resume the cellular automaton simulation"
+                                } else {
+                                    "Pause the cellular automaton simulation"
+                                })
                                 .clicked()
                             {
                                 self.sim_paused = !self.sim_paused;
                                 let _ = self.tx_cmd.send(SimCommand::SetPaused(self.sim_paused));
                             }
-                            if ui.button("⟳ Reset (R)").clicked() {
+                            if ui.button("⟳ Reset (R)")
+                                .on_hover_text("Reset to initial world state")
+                                .clicked() {
                                 self.sim_paused = true;
                                 let _ = self.tx_cmd.send(SimCommand::SetPaused(true));
                                 self.phase = AppPhase::WorldGen;
                                 self.restart_sim();
                             }
 
-                            if ui.button("🌍 New World... (N)").clicked() {
+                            if ui.button("🌍 New World... (N)")
+                                .on_hover_text("Open world generator to create a new world")
+                                .clicked() {
                                 self.sim_paused = true;
                                 let _ = self.tx_cmd.send(SimCommand::SetPaused(true));
                                 if let Some(w) = &self.window {
@@ -637,32 +647,60 @@ impl SvoApp {
                         .default_open(true)
                         .show(ui, |ui| {
                             egui::Grid::new("keys").striped(true).show(ui, |ui| {
-                                ui.label("Q");
+                                ui.label("Q").on_hover_text("Exit the application");
                                 ui.label("Quit");
                                 ui.end_row();
 
-                                ui.label("ESC / Click");
+                                ui.label("ESC / Click").on_hover_text("Toggle between free mouse and camera control mode");
                                 ui.label("Toggle Free Mouse");
                                 ui.end_row();
 
-                                ui.label("WASD");
+                                ui.label("WASD").on_hover_text("Move forward/backward/left/right (hold Ctrl for 5x speed)");
                                 ui.label("Move");
                                 ui.end_row();
 
-                                ui.label("P");
+                                ui.label("Space / Shift").on_hover_text("Move up (Space) or down (Shift)");
+                                ui.label("Fly Up/Down");
+                                ui.end_row();
+
+                                ui.label("P").on_hover_text("Pause or resume the cellular automaton simulation");
                                 ui.label("Pause / Resume");
                                 ui.end_row();
 
-                                ui.label("F11");
+                                ui.label("F11").on_hover_text("Toggle fullscreen mode");
                                 ui.label("Fullscreen");
                                 ui.end_row();
 
-                                ui.label("R");
+                                ui.label("R").on_hover_text("Reset world to initial state");
                                 ui.label("Restart World");
                                 ui.end_row();
 
-                                ui.label("N");
+                                ui.label("N").on_hover_text("Open world generator to create a new world");
                                 ui.label("New World");
+                                ui.end_row();
+
+                                ui.label("M").on_hover_text("Cycle through render modes: Full → Raw → Heat");
+                                ui.label("Render Mode");
+                                ui.end_row();
+
+                                ui.label("Z / X").on_hover_text("Rotate sun azimuth left/right");
+                                ui.label("Sun Azimuth");
+                                ui.end_row();
+
+                                ui.label("C").on_hover_text("Raise sun elevation (hold Ctrl to lower)");
+                                ui.label("Sun Elevation");
+                                ui.end_row();
+
+                                ui.label("K").on_hover_text("Toggle automatic sun movement");
+                                ui.label("Auto Sun");
+                                ui.end_row();
+
+                                ui.label("F1").on_hover_text("Toggle this settings panel visibility");
+                                ui.label("Toggle Panel");
+                                ui.end_row();
+
+                                ui.label("F2").on_hover_text("Toggle this settings panel without affecting mouse capture");
+                                ui.label("Toggle Panel Only");
                                 ui.end_row();
                             });
                         });
