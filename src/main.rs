@@ -8,7 +8,8 @@ use std::{
     time::{Duration, Instant},
 };
 use svo_gpu::{
-    ca::{SimulationWorkspace, StepStats},
+    ca::StepStats,
+    chunk::SparseWorkspace,
     svo::{BuildProgress, Svo},
     worlds::{WorldKind, WorldParams},
     GlobalConfig,
@@ -78,7 +79,7 @@ fn main() {
 
         std::thread::spawn(move || {
             let mut paused = false;
-            let mut sim_workspace = SimulationWorkspace::new();
+            let mut sim_workspace = SparseWorkspace::default();
             let tick_dt = Duration::from_secs_f64(1.0 / 150.0);
             let mut next_tick = Instant::now();
 
@@ -98,7 +99,7 @@ fn main() {
                                 return;
                             }
 
-                            sim_workspace = SimulationWorkspace::new();
+                            sim_workspace = SparseWorkspace::default();
                         }
                     }
                 }

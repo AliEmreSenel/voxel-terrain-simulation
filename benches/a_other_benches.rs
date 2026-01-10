@@ -3,7 +3,7 @@ use std::hint::black_box;
 use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion, Throughput};
 use glam::IVec3;
 use svo_gpu::ca::ca16::{self, CellType};
-use svo_gpu::ca::{CircularScheduler, SimulationWorkspace};
+use svo_gpu::chunk::{CellLoc, SparseScheduler, SparseWorkspace};
 use svo_gpu::svo::Svo;
 
 // =========================================================================
@@ -19,15 +19,19 @@ fn bench_scheduler(c: &mut Criterion) {
 
         group.bench_with_input(BenchmarkId::from_parameter(count), &count, |b, &n| {
             b.iter(|| {
-                let mut scheduler = CircularScheduler::new();
-                scheduler.ensure_capacity(count);
+                let mut scheduler = SparseScheduler::new();
+                scheduler.init(256); // Initialize for 256^3 world
 
                 // 1. Fill the scheduler (simulating a busy tick)
-                // We scatter delays to test the HashMap bucket distribution
+                // We scatter delays to test bucket distribution
                 for i in 0..n {
                     // Random-ish delay between 0 and 100
                     let delay = (i % 100) as u32;
-                    scheduler.schedule(black_box(i), delay);
+                    // Convert index to world coordinates
+                    let x = (i % 256) as i32;
+                    let y = ((i / 256) % 256) as i32;
+                    let z = (i / 65536) as i32;
+                    scheduler.schedule_world(black_box(x), black_box(y), black_box(z), delay);
                 }
 
                 // 2. Pop the immediate batch (T=0)
@@ -40,34 +44,16 @@ fn bench_scheduler(c: &mut Criterion) {
 }
 
 // =========================================================================
-// BENCHMARK 2: PARTIAL VS FULL UPDATES
+// BENCHMARK 2: PARTIAL VS FULL UPDATES (SPARSE VERSION)
 // =========================================================================
 
-// Helper to build a stable world with a single active region
-fn setup_local_activity(size: u32) -> (Svo, SimulationWorkspace) {
-    let mut ws = SimulationWorkspace::new();
-    ws.ensure_size(size as usize);
-
-    // 1. Fill background with static AIR/STONE (Stable)
-    // No updates will happen here naturally.
-    ws.current.fill(0); // All Air
-
-    // 2. Create a small "Active Region" in the center (e.g., 16x16x16 block of falling sand)
-    // This forces the physics engine to work, but only locally.
+// Helper to build a sparse world with a single active region
+fn setup_local_activity(size: u32) -> (Svo, SparseWorkspace) {
+    // Create a simple SVO with some active material in the center
     let center = size / 2;
     let radius = 8;
 
-    for z in (center - radius)..(center + radius) {
-        for y in (center - radius)..(center + radius) {
-            for x in (center - radius)..(center + radius) {
-                let idx = (x + y * size + z * size * size) as usize;
-                // Falling Sand (active)
-                ws.current[idx] = ca16::pack(CellType::Dirt, 2, 511);
-                ws.scheduler.schedule(idx, 0); // Wake it up
-            }
-        }
-    }
-
+    // Build initial SVO
     let dummy = Svo {
         nodes: vec![],
         children: vec![],
@@ -76,13 +62,30 @@ fn setup_local_activity(size: u32) -> (Svo, SimulationWorkspace) {
         requested_size: size,
     };
 
-    // Initial Build
+    // Create a dense buffer to initialize the SVO
+    let mut grid = vec![0u16; (size * size * size) as usize];
+    
+    for z in (center - radius)..(center + radius) {
+        for y in (center - radius)..(center + radius) {
+            for x in (center - radius)..(center + radius) {
+                let idx = (x + y * size + z * size * size) as usize;
+                // Falling Sand (active)
+                grid[idx] = ca16::pack(CellType::Dirt, 2, 511);
+            }
+        }
+    }
+
+    // Build initial SVO
     let svo = dummy.update_from_dense_grid(
         size,
-        &ws.current,
+        &grid,
         IVec3::ZERO,
         IVec3::splat(size as i32 - 1),
     );
+
+    // Initialize sparse workspace
+    let mut ws = SparseWorkspace::default();
+    ws.init(&svo);
 
     (svo, ws)
 }
@@ -96,75 +99,45 @@ fn bench_partial_updates(c: &mut Criterion) {
 
     group.throughput(Throughput::Elements(active_voxels));
 
-    // A. The "Smart" Update (Normal behavior)
+    // A. The "Smart" Sparse Update
     // It should detect that only the center chunk changed and rebuild only that.
     group.bench_function("local_update_smart", |b| {
-        let (svo, ws) = setup_local_activity(size);
-        let bench_ws = ws;
+        let (svo, _ws) = setup_local_activity(size);
 
         b.iter(|| {
-            // We clone input to ensure the same state every time
-            let mut run_ws = SimulationWorkspace::new();
-            run_ws.ensure_size(size as usize);
-            run_ws.current.copy_from_slice(&bench_ws.current);
+            // Create a fresh workspace for each iteration
+            let mut run_ws = SparseWorkspace::default();
+            run_ws.init(&svo);
 
-            // Re-queue the active region events manually for the bench
-            // (Simulating the state of the scheduler at the start of the tick)
-            let center = size / 2;
-            let radius = 8;
-            for z in (center - radius)..(center + radius) {
-                for y in (center - radius)..(center + radius) {
-                    for x in (center - radius)..(center + radius) {
-                        let idx = (x + y * size + z * size * size) as usize;
-                        run_ws.scheduler.schedule(idx, 0);
-                    }
-                }
-            }
-
-            // Run step (uses dirty_min/max internally)
+            // Run step (uses sparse chunks with dirty tracking)
             black_box(svo.step_terrain_with_stats(black_box(&mut run_ws)))
         })
     });
 
     // B. The "Dumb" Update (Worst Case Baseline)
-    // We simulate what happens if we didn't have dirty tracking by forcing
-    // the builder to scan the whole array.
+    // We simulate what happens if we rebuild the whole SVO
     group.bench_function("global_update_forced", |b| {
-        let (svo, ws) = setup_local_activity(size);
-        let bench_ws = ws;
-
-        b.iter(|| {
-            // ... (Same Setup as above) ...
-            let mut run_ws = SimulationWorkspace::new();
-            run_ws.ensure_size(size as usize);
-            run_ws.current.copy_from_slice(&bench_ws.current);
-
-            // Re-queue events
-            let center = size / 2;
-            let radius = 8;
-            for z in (center - radius)..(center + radius) {
-                for y in (center - radius)..(center + radius) {
-                    for x in (center - radius)..(center + radius) {
-                        let idx = (x + y * size + z * size * size) as usize;
-                        run_ws.scheduler.schedule(idx, 0);
-                    }
+        let (svo, _ws) = setup_local_activity(size);
+        
+        // Create a dense grid for full rebuild
+        let mut grid = vec![0u16; (size * size * size) as usize];
+        let center = size / 2;
+        let radius = 8;
+        
+        for z in (center - radius)..(center + radius) {
+            for y in (center - radius)..(center + radius) {
+                for x in (center - radius)..(center + radius) {
+                    let idx = (x + y * size + z * size * size) as usize;
+                    grid[idx] = ca16::pack(CellType::Dirt, 2, 511);
                 }
             }
+        }
 
-            // --- THE DIFFERENCE ---
-            // We manually run the physics logic to get the 'next' buffer,
-            // but then we force a full SVO rebuild using 0..MAX bounds
-            // instead of letting step_terrain use its optimized bounds.
-
-            // 1. Run Physics (Only updates 'next', doesn't rebuild SVO)
-            // Note: We can't easily decouple physics from svo rebuild in your current API
-            // without modifying `step_terrain`.
-            // So for this benchmark, we will define the "Worst Case" as simply
-            // calling `update_from_dense_grid` on the whole array manually.
-
+        b.iter(|| {
+            // Force a full SVO rebuild using 0..MAX bounds
             black_box(svo.update_from_dense_grid(
                 size,
-                &run_ws.current, // Just use current for the structure bench
+                &grid,
                 IVec3::ZERO,     // Min
                 IVec3::splat(size as i32 - 1), // Max (Full World)
             ));

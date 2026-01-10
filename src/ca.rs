@@ -1,3 +1,4 @@
+use crate::chunk::{CellLoc, SparseScheduler, SparseWorkspace};
 use crate::svo::Svo;
 use glam::IVec3;
 
@@ -574,14 +575,18 @@ define_automata! {
     }
 }
 
-/* ==================== 4. SIMULATION LOGIC ==================== */
+/* ==================== 4. SPARSE CHUNK-BASED SIMULATION ==================== */
 
+/// Statistics for simulation step
 #[derive(Clone, Copy, Debug, Default)]
 pub struct StepStats {
     pub changed_cells: u32,
     pub moved_water_units: u32,
     pub scheduled_count: u32,
-    pub total_non_air: u32,
+    pub chunks_loaded: u32,
+    pub chunks_flushed: u32,
+    pub cache_hits: u64,
+    pub cache_misses: u64,
 }
 
 #[inline(always)]
@@ -594,252 +599,243 @@ fn splitmix32(mut x: u32) -> u32 {
 }
 
 impl Svo {
-    pub fn step_terrain_with_stats(&self, workspace: &mut SimulationWorkspace) -> (Svo, StepStats) {
+    /// Sparse chunk-based simulation step
+    pub fn step_terrain_with_stats(
+        &self,
+        workspace: &mut SparseWorkspace,
+    ) -> (Svo, StepStats) {
         let n = self.padded_size;
         if n == 0 {
             return (self.clone(), StepStats::default());
         }
 
-        workspace.ensure_size(n as usize);
-
         let mut stats = StepStats::default();
-
-        // --- 2. Populate Dense Grid ---
-        workspace.current.fill(0);
-        let mut min_b = IVec3::splat(n as i32);
-        let mut max_b = IVec3::splat(-1);
-        let mut has_content = false;
-        let stride_y = n as usize;
-        let stride_z = (n * n) as usize;
-
-        if let Some(root) = self.root {
-            let mut vol = 0;
-            self.walk_leaves(root, 0, 0, 0, n, &mut |x0, y0, z0, sz, v| {
-                if ca16::is_air(v) {
-                    return;
-                }
-                has_content = true;
-                vol += (sz * sz * sz) as u32;
-                min_b = min_b.min(IVec3::new(x0 as i32, y0 as i32, z0 as i32));
-                max_b = max_b.max(IVec3::new(
-                    (x0 + sz) as i32,
-                    (y0 + sz) as i32,
-                    (z0 + sz) as i32,
-                ));
-
-                let base_idx = x0 as usize + y0 as usize * stride_y + z0 as usize * stride_z;
-                for dz in 0..sz as usize {
-                    let z_offset = base_idx + dz * stride_z;
-                    for dy in 0..sz as usize {
-                        let row_start = z_offset + dy * stride_y;
-                        workspace.current[row_start..row_start + sz as usize].fill(v);
-                    }
-                }
-            });
-            stats.total_non_air = vol;
+        
+        // Initialize workspace if needed
+        if workspace.world_size != n {
+            workspace.init(self);
         }
 
-        if !has_content {
-            return (self.clone(), StepStats::default());
-        }
+        // Update SVO snapshot for loading
+        workspace.update_svo_snapshot(self.clone());
 
-        workspace.next.copy_from_slice(&workspace.current);
+        // Tick the cache for LRU
+        workspace.cache.tick();
 
-        // --- 3. Initial Scheduling (Bootstrap) ---
+        // --- Bootstrap: Schedule initial cells if first tick ---
         if workspace.scheduler.current_tick == 0 {
-            for (idx, &val) in workspace.current.iter().enumerate() {
-                if !ca16::is_air(val) {
-                    workspace.scheduler.schedule(idx, 1);
-                }
-            }
+            self.bootstrap_sparse_scheduler(workspace);
         }
 
-        // --- 4. Process Events ---
-        workspace.processing_queue.clear();
-        let has_events = workspace
-            .scheduler
-            .collect_batch(&mut workspace.processing_queue);
+        // --- Collect events for this tick ---
+        let mut events = Vec::new();
+        let has_events = workspace.scheduler.collect_batch(&mut events);
 
+        if !has_events {
+            return (self.clone(), stats);
+        }
+
+        stats.scheduled_count = events.len() as u32;
+        let current_tick = workspace.scheduler.current_tick;
+
+        // --- Process events ---
+        // We need to track dirty chunks for the final SVO update
         let mut dirty_min = IVec3::splat(n as i32);
         let mut dirty_max = IVec3::splat(-1);
 
-        if has_events {
-            stats.scheduled_count = workspace.processing_queue.len() as u32;
-            let current_tick = workspace.scheduler.current_tick;
+        for loc in events {
+            if !workspace.scheduler.is_valid_event(&loc, current_tick) {
+                continue;
+            }
+            workspace.scheduler.clear_lookup(&loc);
 
-            if (current_tick & 1) != 0 {
-                let mut start = 0usize;
-                while start < workspace.processing_queue.len() {
-                    let idx0 = workspace.processing_queue[start];
-                    let y0 = (idx0 % stride_z) / stride_y;
-
-                    let mut end = start + 1;
-                    while end < workspace.processing_queue.len() {
-                        let yi = (workspace.processing_queue[end] % stride_z) / stride_y;
-                        if yi != y0 {
-                            break;
-                        }
-                        end += 1;
+            // Get the cell position
+            let world_pos = loc.to_world();
+            
+            // Ensure chunk is loaded
+            let chunk_coords = SparseWorkspace::world_to_chunk(world_pos.x, world_pos.y, world_pos.z);
+            
+            // Load the chunk if not present
+            if !workspace.cache.is_loaded(chunk_coords) {
+                let chunk = workspace.load_chunk_from_svo(chunk_coords);
+                if let Some(evicted) = workspace.cache.insert(chunk) {
+                    if evicted.dirty {
+                        stats.chunks_flushed += 1;
                     }
-
-                    workspace.processing_queue[start..end].reverse();
-                    start = end;
                 }
+                stats.chunks_loaded += 1;
             }
 
-            let SimulationWorkspace {
-                ref mut next,
-                ref mut scheduler,
-                ref processing_queue,
-                ..
-            } = workspace;
+            // Get current value
+            let p = workspace.get_voxel(world_pos.x, world_pos.y, world_pos.z);
+            if ca16::is_air(p) {
+                continue;
+            }
 
-            // Immutable view for rules to read from (to avoid reading own writes in same tick/phase)
-            // Note: In this specific architecture, rules read 'next' (which acts as current) and modify 'next'.
-            // To be strictly correct, we should read 'current', but 'next' accumulates changes.
-            // The optimization here passes 'next' as the read source for neighborhood.
+            // Check rules and apply action
+            let rng_seed = splitmix32(
+                (loc.local_idx as u32)
+                    .wrapping_add(current_tick as u32)
+                    .wrapping_add((chunk_coords.x as u32) << 16)
+                    .wrapping_add((chunk_coords.y as u32) << 8)
+                    .wrapping_add(chunk_coords.z as u32)
+            );
 
-            for &idx in processing_queue {
-                if !scheduler.is_valid_event(idx, current_tick) {
-                    continue;
+            // Create neighborhood and check rules
+            // We need to use the dense-style neighborhood check since our rules use that interface
+            let rule_result = {
+                // Build a small local buffer for the neighborhood (3x3x3)
+                // get_voxel handles chunk loading internally
+                let mut local_grid = [0u16; 27];
+                for (i, dz) in (-1i32..=1).enumerate() {
+                    for (j, dy) in (-1i32..=1).enumerate() {
+                        for (k, dx) in (-1i32..=1).enumerate() {
+                            let nx = world_pos.x + dx;
+                            let ny = world_pos.y + dy;
+                            let nz = world_pos.z + dz;
+                            let idx = k + j * 3 + i * 9;
+                            local_grid[idx] = workspace.get_voxel(nx, ny, nz);
+                        }
+                    }
                 }
-                scheduler.clear_lookup(idx);
 
-                let p = next[idx];
-                if ca16::is_air(p) {
-                    continue;
-                }
+                // Create neighborhood using the existing struct, with center at (1,1,1)
+                // center_idx = 1 + 1*3 + 1*9 = 13
+                let center_idx = 13;
+                let neigh = Neighborhood::new(&local_grid, center_idx, 3, IVec3::ONE);
+                check_rules(p, &neigh, rng_seed)
+            };
 
-                // Decode Position
-                let z = (idx / stride_z) as i32;
-                let rem = idx % stride_z;
-                let y = (rem / stride_y) as i32;
-                let x = (rem % stride_y) as i32;
-
-                // OPTIMIZED: Create lightweight View instead of massive struct copy
-                // We pass `next` as the grid because changes happen in place here
-                let neighborhood = Neighborhood::new(next, idx, n as i32, IVec3::new(x, y, z));
-
-                if let Some(res) = check_rules(
+            if let Some(res) = rule_result {
+                apply_sparse_action(
+                    res,
+                    world_pos,
                     p,
-                    &neighborhood,
-                    splitmix32(idx as u32 + current_tick as u32),
-                ) {
-                    apply_action(
-                        res,
-                        idx,
-                        p,
-                        x,
-                        y,
-                        z,
-                        n as i32,
-                        next,
-                        scheduler,
-                        &mut stats,
-                        &mut dirty_min,
-                        &mut dirty_max,
-                        current_tick,
-                    );
-                }
+                    n as i32,
+                    workspace,
+                    &mut stats,
+                    &mut dirty_min,
+                    &mut dirty_max,
+                    current_tick,
+                );
             }
         }
 
+        // Update stats from cache
+        stats.cache_hits = workspace.cache.stats.hits;
+        stats.cache_misses = workspace.cache.stats.misses;
+
+        // --- Finalize: Build new SVO from dirty chunks ---
         if dirty_min.x > dirty_max.x {
             return (self.clone(), stats);
         }
 
+        // Clamp dirty bounds to world size
         dirty_min = dirty_min.max(IVec3::ZERO);
         dirty_max = dirty_max.min(IVec3::splat(n as i32 - 1));
 
-        let out_svo = self.update_from_dense_grid(n, &workspace.next, dirty_min, dirty_max);
-        (out_svo, stats)
+        let new_svo = workspace.finalize_with_bounds(dirty_min, dirty_max);
+        workspace.update_svo_snapshot(new_svo.clone());
+
+        (new_svo, stats)
+    }
+
+    /// Bootstrap the sparse scheduler with initial non-air cells
+    fn bootstrap_sparse_scheduler(&self, workspace: &mut SparseWorkspace) {
+        let n = self.padded_size;
+        let mut total_scheduled = 0usize;
+        
+        if let Some(root) = self.root {
+            self.walk_leaves(root, 0, 0, 0, n, &mut |x0, y0, z0, sz, v| {
+                if ca16::is_air(v) {
+                    return;
+                }
+                
+                // Schedule all cells in this leaf
+                for z in z0..z0 + sz {
+                    for y in y0..y0 + sz {
+                        for x in x0..x0 + sz {
+                            let loc = CellLoc::from_world(x as i32, y as i32, z as i32);
+                            workspace.scheduler.schedule(loc, 1);
+                            total_scheduled += 1;
+                        }
+                    }
+                }
+            });
+        }
+        
+        #[cfg(debug_assertions)]
+        if total_scheduled > 0 {
+            eprintln!("Bootstrap scheduled {} cells", total_scheduled);
+        }
     }
 }
 
-// --- Helper Functions to Simplify Main Loop ---
-
+/// Apply an action in sparse mode
 #[allow(clippy::too_many_arguments)]
-fn apply_action(
+fn apply_sparse_action(
     res: RuleResult,
-    idx: usize,
+    pos: IVec3,
     p: u16,
-    x: i32,
-    y: i32,
-    z: i32,
     n: i32,
-    next: &mut [u16], // Mutable access
-    scheduler: &mut CircularScheduler,
+    workspace: &mut SparseWorkspace,
     stats: &mut StepStats,
     d_min: &mut IVec3,
     d_max: &mut IVec3,
     current_tick: u64,
 ) {
-    let stride_y = n as usize;
-    let stride_z = (n * n) as usize;
-    let coord = IVec3::new(x, y, z);
-
     let mut mark_dirty = |c: IVec3| {
         *d_min = d_min.min(c);
         *d_max = d_max.max(c);
     };
 
-    let get_idx = |nx, ny, nz| {
-        if nx >= 0 && nx < n && ny >= 0 && ny < n && nz >= 0 && nz < n {
-            Some((nx as usize) + (ny as usize * stride_y) + (nz as usize * stride_z))
-        } else {
-            None
-        }
+    let valid_pos = |p: IVec3| -> bool {
+        p.x >= 0 && p.x < n && p.y >= 0 && p.y < n && p.z >= 0 && p.z < n
     };
 
     match res.action {
         RuleAction::Set(new_val) => {
-            if next[idx] != new_val {
-                next[idx] = new_val;
+            let current = workspace.get_voxel(pos.x, pos.y, pos.z);
+            if current != new_val {
+                workspace.set_voxel(pos.x, pos.y, pos.z, new_val);
                 stats.changed_cells += 1;
-                mark_dirty(coord);
+                mark_dirty(pos);
                 if res.delay > 0 {
-                    scheduler.schedule(idx, res.delay);
+                    let loc = CellLoc::from_world(pos.x, pos.y, pos.z);
+                    workspace.scheduler.schedule(loc, res.delay);
                 }
-                wake_neighborhood(scheduler, n as u32, x, y, z);
+                sparse_wake_neighborhood(&mut workspace.scheduler, n, pos);
             }
         }
         RuleAction::Move(offset) => {
-            let n_coord = coord + offset;
-            if let Some(target_idx) = get_idx(n_coord.x, n_coord.y, n_coord.z) {
-                let t_val = next[target_idx];
+            let n_pos = pos + offset;
+            if valid_pos(n_pos) {
+                let t_val = workspace.get_voxel(n_pos.x, n_pos.y, n_pos.z);
                 let t_ty = ca16::ty_raw(t_val);
                 if t_ty == ca16::Air::ID || t_ty == ca16::Water::ID {
-                    next[target_idx] = p;
-                    next[idx] = t_val;
+                    workspace.set_voxel(n_pos.x, n_pos.y, n_pos.z, p);
+                    workspace.set_voxel(pos.x, pos.y, pos.z, t_val);
                     stats.changed_cells += 1;
-                    mark_dirty(coord);
-                    mark_dirty(n_coord);
+                    mark_dirty(pos);
+                    mark_dirty(n_pos);
                     if res.delay > 0 {
-                        scheduler.schedule(target_idx, res.delay);
+                        let loc = CellLoc::from_world(n_pos.x, n_pos.y, n_pos.z);
+                        workspace.scheduler.schedule(loc, res.delay);
                     }
-                    wake_neighborhood(scheduler, n as u32, x, y, z);
-                    wake_neighborhood(scheduler, n as u32, n_coord.x, n_coord.y, n_coord.z);
+                    sparse_wake_neighborhood(&mut workspace.scheduler, n, pos);
+                    sparse_wake_neighborhood(&mut workspace.scheduler, n, n_pos);
                 } else if res.delay > 0 {
-                    scheduler.schedule(idx, res.delay.max(2));
+                    let loc = CellLoc::from_world(pos.x, pos.y, pos.z);
+                    workspace.scheduler.schedule(loc, res.delay.max(2));
                 }
             }
         }
         RuleAction::Transfer(offset) => {
-            if !apply_fluid_physics(
-                idx,
-                p,
-                coord,
-                offset,
-                next,
-                scheduler,
-                stats,
-                n,
-                d_min,
-                d_max,
-                current_tick,
-            ) && res.delay > 0
-            {
-                scheduler.schedule(idx, res.delay);
+            if !apply_sparse_fluid_physics(
+                pos, p, offset, workspace, stats, n, d_min, d_max, current_tick,
+            ) && res.delay > 0 {
+                let loc = CellLoc::from_world(pos.x, pos.y, pos.z);
+                workspace.scheduler.schedule(loc, res.delay);
             }
         }
         RuleAction::Spread => {
@@ -852,14 +848,10 @@ fn apply_action(
             let src_st = ca16::subtype(p);
             let src_qty = ca16::qty(p) as i32;
 
-            // FIX: Create a temporary view scope just for reading
-            {
-                // Re-borrow `next` immutably for this block.
-                // This is safe because we don't write to `next` inside this block.
-                let neigh = Neighborhood::new(next, idx, n, coord);
-
-                for dir in [IVec3::X, IVec3::NEG_X, IVec3::Z, IVec3::NEG_Z] {
-                    let n_val = neigh.get(dir.x as isize, 0, dir.z as isize);
+            for dir in [IVec3::X, IVec3::NEG_X, IVec3::Z, IVec3::NEG_Z] {
+                let n_pos = pos + dir;
+                if valid_pos(n_pos) {
+                    let n_val = workspace.get_voxel(n_pos.x, n_pos.y, n_pos.z);
                     let n_ty = ca16::ty_raw(n_val);
                     if n_ty == ca16::Air::ID {
                         air_dirs[ac] = dir;
@@ -872,69 +864,52 @@ fn apply_action(
                         fc += 1;
                     }
                 }
-            } // `neigh` dropped here. Write access to `next` is restored.
+            }
 
             let mut did_flow = false;
             if ac > 0 {
-                let r = splitmix32(idx as u32 + stats.changed_cells);
-                did_flow = apply_fluid_physics(
-                    idx,
-                    p,
-                    coord,
-                    air_dirs[(r as usize) % ac],
-                    next,
-                    scheduler,
-                    stats,
-                    n,
-                    d_min,
-                    d_max,
-                    current_tick,
+                let r = splitmix32(pos.x as u32 + stats.changed_cells);
+                did_flow = apply_sparse_fluid_physics(
+                    pos, p, air_dirs[(r as usize) % ac],
+                    workspace, stats, n, d_min, d_max, current_tick,
                 );
             } else if fc > 0 {
-                let r = splitmix32(idx as u32 + stats.changed_cells);
-                did_flow = apply_fluid_physics(
-                    idx,
-                    p,
-                    coord,
-                    fluid_dirs[(r as usize) % fc],
-                    next,
-                    scheduler,
-                    stats,
-                    n,
-                    d_min,
-                    d_max,
-                    current_tick,
+                let r = splitmix32(pos.x as u32 + stats.changed_cells);
+                did_flow = apply_sparse_fluid_physics(
+                    pos, p, fluid_dirs[(r as usize) % fc],
+                    workspace, stats, n, d_min, d_max, current_tick,
                 );
             }
 
             if !did_flow && (ac > 0 || fc > 0) && res.delay > 0 {
-                scheduler.schedule(idx, res.delay);
+                let loc = CellLoc::from_world(pos.x, pos.y, pos.z);
+                workspace.scheduler.schedule(loc, res.delay);
             }
         }
         RuleAction::Interact(offset, new_val) => {
-            let n_coord = coord + offset;
-            if let Some(t_idx) = get_idx(n_coord.x, n_coord.y, n_coord.z) {
-                if next[t_idx] != new_val {
-                    next[t_idx] = new_val;
+            let n_pos = pos + offset;
+            if valid_pos(n_pos) {
+                let current = workspace.get_voxel(n_pos.x, n_pos.y, n_pos.z);
+                if current != new_val {
+                    workspace.set_voxel(n_pos.x, n_pos.y, n_pos.z, new_val);
                     stats.changed_cells += 1;
-                    mark_dirty(n_coord);
-                    wake_neighborhood(scheduler, n as u32, n_coord.x, n_coord.y, n_coord.z);
-                    scheduler.schedule(idx, 1);
+                    mark_dirty(n_pos);
+                    sparse_wake_neighborhood(&mut workspace.scheduler, n, n_pos);
+                    let loc = CellLoc::from_world(pos.x, pos.y, pos.z);
+                    workspace.scheduler.schedule(loc, 1);
                 }
             }
         }
     }
 }
 
-// Fluid logic extracted from main loop
+/// Sparse fluid physics
 #[allow(clippy::too_many_arguments)]
-fn apply_fluid_physics(
-    src_idx: usize,
-    _src_val: u16,
+fn apply_sparse_fluid_physics(
     src_pos: IVec3,
+    _src_val: u16,
     offset: IVec3,
-    next: &mut [u16],
-    scheduler: &mut CircularScheduler,
+    workspace: &mut SparseWorkspace,
     stats: &mut StepStats,
     n: i32,
     d_min: &mut IVec3,
@@ -943,33 +918,16 @@ fn apply_fluid_physics(
 ) -> bool {
     let flip = (current_tick & 1) != 0;
 
-    // Only flip pure lateral offsets (y==0) and only for cardinal X/Z moves.
-    // (+X <-> -X) and (+Z <-> -Z) alternate each tick, removing persistent right drift.
+    // Flip lateral directions alternating each tick
     let offset = if offset.y == 0 {
         if offset == IVec3::X {
-            if flip {
-                IVec3::NEG_X
-            } else {
-                IVec3::X
-            }
+            if flip { IVec3::NEG_X } else { IVec3::X }
         } else if offset == IVec3::NEG_X {
-            if flip {
-                IVec3::X
-            } else {
-                IVec3::NEG_X
-            }
+            if flip { IVec3::X } else { IVec3::NEG_X }
         } else if offset == IVec3::Z {
-            if flip {
-                IVec3::NEG_Z
-            } else {
-                IVec3::Z
-            }
+            if flip { IVec3::NEG_Z } else { IVec3::Z }
         } else if offset == IVec3::NEG_Z {
-            if flip {
-                IVec3::Z
-            } else {
-                IVec3::NEG_Z
-            }
+            if flip { IVec3::Z } else { IVec3::NEG_Z }
         } else {
             offset
         }
@@ -977,9 +935,8 @@ fn apply_fluid_physics(
         offset
     };
 
-    // Always use latest value (prevents stale-src artifacts)
-    let src_val = next[src_idx];
-
+    // Get latest source value
+    let src_val = workspace.get_voxel(src_pos.x, src_pos.y, src_pos.z);
     let src_ty = ca16::ty_raw(src_val);
     if src_ty == ca16::Air::ID {
         return false;
@@ -995,37 +952,23 @@ fn apply_fluid_physics(
         return false;
     }
 
-    let stride_y = n as usize;
-    let stride_z = (n * n) as usize;
-    let t_idx = (t_pos.x as usize) + (t_pos.y as usize * stride_y) + (t_pos.z as usize * stride_z);
-
-    let t_val = next[t_idx];
+    let t_val = workspace.get_voxel(t_pos.x, t_pos.y, t_pos.z);
     let t_ty = ca16::ty_raw(t_val);
 
     let mut move_amt = 0;
 
     if t_ty == ca16::Air::ID {
-        // Determine if this cell is pressurized (water directly above it).
-        // Only pressurized water gets "fast" sideways flow; surface water spreads normally.
         let mut has_water_above = false;
         if src_pos.y + 1 < n {
-            let a_pos = src_pos + IVec3::new(0, 1, 0);
-            let a_idx =
-                (a_pos.x as usize) + (a_pos.y as usize * stride_y) + (a_pos.z as usize * stride_z);
-            let a_val = next[a_idx];
+            let a_val = workspace.get_voxel(src_pos.x, src_pos.y + 1, src_pos.z);
             has_water_above = ca16::ty_raw(a_val) == src_ty && ca16::subtype(a_val) == src_st;
         }
 
         if offset.y < 0 {
-            // Falling: always dump everything down
             move_amt = q;
         } else if offset.y == 0 {
-            // Sideways into air:
-            // - pressurized column: fast lateral flow
-            // - surface water: normal spread (prevents directional drift/pile-up)
             move_amt = if has_water_above { q } else { (q + 1) / 2 };
         } else {
-            // (rare) upward moves remain damped
             move_amt = (q + 1) / 2;
         }
     } else if t_ty == src_ty && ca16::subtype(t_val) == src_st {
@@ -1049,183 +992,55 @@ fn apply_fluid_physics(
     } else {
         ca16::qty(t_val) as i32
     };
-    next[t_idx] = ca16::pack_raw(src_ty, src_st, (target_base_q + move_amt) as u16);
+    
+    workspace.set_voxel(t_pos.x, t_pos.y, t_pos.z, 
+        ca16::pack_raw(src_ty, src_st, (target_base_q + move_amt) as u16));
 
     if q > 0 {
-        next[src_idx] = ca16::pack_raw(src_ty, src_st, q as u16);
-        scheduler.schedule(src_idx, 1);
+        workspace.set_voxel(src_pos.x, src_pos.y, src_pos.z,
+            ca16::pack_raw(src_ty, src_st, q as u16));
+        let loc = CellLoc::from_world(src_pos.x, src_pos.y, src_pos.z);
+        workspace.scheduler.schedule(loc, 1);
     } else {
-        next[src_idx] = 0; // Air
+        workspace.set_voxel(src_pos.x, src_pos.y, src_pos.z, 0);
     }
 
     stats.moved_water_units += move_amt as u32;
     *d_min = d_min.min(src_pos.min(t_pos));
     *d_max = d_max.max(src_pos.max(t_pos));
 
-    wake_neighborhood(scheduler, n as u32, src_pos.x, src_pos.y, src_pos.z);
-    wake_neighborhood(scheduler, n as u32, t_pos.x, t_pos.y, t_pos.z);
+    sparse_wake_neighborhood(&mut workspace.scheduler, n, src_pos);
+    sparse_wake_neighborhood(&mut workspace.scheduler, n, t_pos);
 
-    scheduler.schedule(t_idx, 1);
+    let t_loc = CellLoc::from_world(t_pos.x, t_pos.y, t_pos.z);
+    workspace.scheduler.schedule(t_loc, 1);
 
-    // Immediate wake above after falling (compression)
-    if offset.y < 0 {
-        let a_pos = src_pos + IVec3::new(0, 1, 0);
-        if a_pos.x >= 0 && a_pos.x < n && a_pos.y >= 0 && a_pos.y < n && a_pos.z >= 0 && a_pos.z < n
-        {
-            let a_idx =
-                (a_pos.x as usize) + (a_pos.y as usize * stride_y) + (a_pos.z as usize * stride_z);
-            scheduler.schedule(a_idx, 0);
-        }
+    // Wake above after falling
+    if offset.y < 0 && src_pos.y + 1 < n {
+        let a_loc = CellLoc::from_world(src_pos.x, src_pos.y + 1, src_pos.z);
+        workspace.scheduler.schedule(a_loc, 0);
     }
 
     true
 }
 
 #[inline(always)]
-fn wake_neighborhood(scheduler: &mut CircularScheduler, n: u32, x: i32, y: i32, z: i32) {
-    let ni = n as i32;
-    let stride_y = n as usize;
-    let stride_z = (n * n) as usize;
-    let min = IVec3::new(x, y, z) - IVec3::ONE;
-    let max = IVec3::new(x, y, z) + IVec3::ONE;
+fn sparse_wake_neighborhood(scheduler: &mut SparseScheduler, n: i32, pos: IVec3) {
+    let min = pos - IVec3::ONE;
+    let max = pos + IVec3::ONE;
 
     let sx = min.x.max(0);
-    let ex = max.x.min(ni - 1);
+    let ex = max.x.min(n - 1);
     let sy = min.y.max(0);
-    let ey = max.y.min(ni - 1);
+    let ey = max.y.min(n - 1);
     let sz = min.z.max(0);
-    let ez = max.z.min(ni - 1);
+    let ez = max.z.min(n - 1);
 
     for cz in sz..=ez {
-        let z_idx = (cz as usize) * stride_z;
         for cy in sy..=ey {
-            let row = z_idx + (cy as usize) * stride_y;
             for cx in sx..=ex {
-                scheduler.wake_neighbor(row + (cx as usize));
+                scheduler.wake_neighbor(cx, cy, cz);
             }
         }
-    }
-}
-
-const SCHEDULER_WHEEL_SIZE: usize = 128;
-const SCHEDULER_WHEEL_MASK: usize = SCHEDULER_WHEEL_SIZE - 1;
-
-#[derive(Clone)]
-pub struct CircularScheduler {
-    buckets: Vec<Vec<usize>>,
-    lookup: Vec<u64>,
-    pub current_tick: u64,
-}
-
-impl Default for CircularScheduler {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl CircularScheduler {
-    pub fn new() -> Self {
-        let mut buckets = Vec::with_capacity(SCHEDULER_WHEEL_SIZE);
-        for _ in 0..SCHEDULER_WHEEL_SIZE {
-            buckets.push(Vec::with_capacity(64));
-        }
-        Self {
-            buckets,
-            lookup: Vec::new(),
-            current_tick: 0,
-        }
-    }
-
-    pub fn ensure_capacity(&mut self, n_cells: usize) {
-        if self.lookup.len() < n_cells {
-            self.lookup.resize(n_cells, 0);
-        }
-    }
-
-    pub fn reset(&mut self) {
-        self.lookup.fill(0);
-        for b in &mut self.buckets {
-            b.clear();
-        }
-        self.current_tick = 0;
-    }
-
-    #[inline(always)]
-    pub fn schedule(&mut self, idx: usize, delay: u32) {
-        let target_tick = self.current_tick + (delay as u64).max(1);
-
-        let existing = self.lookup[idx];
-        if existing != 0 && existing <= target_tick {
-            return;
-        }
-
-        self.lookup[idx] = target_tick;
-        let bucket_idx = (target_tick as usize) & SCHEDULER_WHEEL_MASK;
-        self.buckets[bucket_idx].push(idx);
-    }
-
-    #[inline(always)]
-    pub fn wake_neighbor(&mut self, idx: usize) {
-        self.schedule(idx, 1);
-    }
-
-    pub fn collect_batch(&mut self, out_buffer: &mut Vec<usize>) -> bool {
-        self.current_tick += 1;
-
-        let bucket_idx = (self.current_tick as usize) & SCHEDULER_WHEEL_MASK;
-        let bucket = &mut self.buckets[bucket_idx];
-
-        if bucket.is_empty() {
-            return false;
-        }
-
-        out_buffer.extend_from_slice(bucket);
-        bucket.clear();
-
-        true
-    }
-
-    #[inline(always)]
-    pub fn is_valid_event(&self, idx: usize, tick: u64) -> bool {
-        self.lookup[idx] == tick
-    }
-
-    #[inline(always)]
-    pub fn clear_lookup(&mut self, idx: usize) {
-        self.lookup[idx] = 0;
-    }
-}
-
-#[derive(Clone)]
-pub struct SimulationWorkspace {
-    pub scheduler: CircularScheduler,
-    pub current: Vec<u16>,
-    pub next: Vec<u16>,
-    pub processing_queue: Vec<usize>,
-}
-
-impl SimulationWorkspace {
-    pub fn new() -> Self {
-        Self {
-            scheduler: CircularScheduler::new(),
-            current: Vec::new(),
-            next: Vec::new(),
-            processing_queue: Vec::with_capacity(4096),
-        }
-    }
-
-    pub fn ensure_size(&mut self, n: usize) {
-        let len = n * n * n;
-
-        if self.current.len() != len {
-            self.current.resize(len, 0);
-            self.next.resize(len, 0);
-            self.scheduler.ensure_capacity(len);
-            self.scheduler.reset();
-        } else {
-            self.scheduler.ensure_capacity(len);
-        }
-
-        self.processing_queue.clear();
     }
 }

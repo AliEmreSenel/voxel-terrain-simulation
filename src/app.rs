@@ -14,8 +14,8 @@ use pollster::block_on;
 use std::{
     collections::{HashSet, VecDeque},
     sync::{mpsc, Arc},
-    thread::{self, sleep},
-    time::{Duration, Instant},
+    thread,
+    time::Instant,
 };
 use svo_gpu::show_world_gen_ui;
 use svo_gpu::{
@@ -489,6 +489,14 @@ impl SvoApp {
                                     RichText::new(format!("{:3.0}", self.real_tps))
                                         .color(Color32::GREEN),
                                 );
+                                // Show changed cells count
+                                if self.current_stats.changed_cells > 0 {
+                                    ui.label(
+                                        RichText::new(format!("({})", self.current_stats.changed_cells))
+                                            .size(10.0)
+                                            .color(Color32::YELLOW),
+                                    );
+                                }
                             }
                         });
                         ui.horizontal(|ui| {

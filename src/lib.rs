@@ -1,4 +1,5 @@
 pub mod ca;
+pub mod chunk;
 pub mod svo;
 pub mod utils;
 

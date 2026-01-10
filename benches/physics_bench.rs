@@ -2,7 +2,7 @@ use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion, Through
 use glam::IVec3;
 use std::hint::black_box;
 use svo_gpu::ca::ca16::{self, CellType};
-use svo_gpu::ca::{CircularScheduler, SimulationWorkspace};
+use svo_gpu::chunk::SparseWorkspace;
 use svo_gpu::svo::Svo;
 
 // =========================================================================
@@ -11,16 +11,13 @@ use svo_gpu::svo::Svo;
 
 const SIZES: [u32; 5] = [16, 32, 64, 128, 256];
 const SEED: u64 = 42;
-const STEPS_PER_ITER: usize = 100; // Measure a burst of 5 frames
+const STEPS_PER_ITER: usize = 100; // Measure a burst of 100 frames
 
 // =========================================================================
 // SETUP HELPER: Generate Unstable SVO State
 // =========================================================================
 
-fn setup_unstable_svo(size: u32, seed: u64) -> (Svo, SimulationWorkspace) {
-    let mut workspace = SimulationWorkspace::new();
-    workspace.ensure_size(size as usize);
-
+fn setup_unstable_svo(size: u32, seed: u64) -> Svo {
     // Simple deterministic RNG
     let mut state = seed;
     let mut next_f32 = || {
@@ -30,7 +27,10 @@ fn setup_unstable_svo(size: u32, seed: u64) -> (Svo, SimulationWorkspace) {
         ((state >> 32) as f32) / (u32::MAX as f32)
     };
 
-    let len = workspace.current.len();
+    // Create a dense grid for initialization
+    let len = (size * size * size) as usize;
+    let mut grid = vec![0u16; len];
+    
     for i in 0..len {
         let r = next_f32();
 
@@ -46,9 +46,9 @@ fn setup_unstable_svo(size: u32, seed: u64) -> (Svo, SimulationWorkspace) {
 
             // Subtype 2 for Dirt = Falling Sand
             let subtype = if ty == CellType::Dirt { 2 } else { 0 };
-            workspace.current[i] = ca16::pack(ty, subtype, qty);
+            grid[i] = ca16::pack(ty, subtype, qty);
         } else {
-            workspace.current[i] = 0;
+            grid[i] = 0;
         }
     }
 
@@ -60,17 +60,12 @@ fn setup_unstable_svo(size: u32, seed: u64) -> (Svo, SimulationWorkspace) {
         requested_size: size,
     };
 
-    let svo = dummy_svo.update_from_dense_grid(
+    dummy_svo.update_from_dense_grid(
         size,
-        &workspace.current,
+        &grid,
         IVec3::ZERO,
         IVec3::splat(size as i32 - 1),
-    );
-
-    // Reset scheduler to ensure clean state
-    workspace.scheduler = CircularScheduler::new();
-
-    (svo, workspace)
+    )
 }
 
 // =========================================================================
@@ -93,14 +88,15 @@ fn bench_svo_physics_burst(c: &mut Criterion) {
         );
 
         // 1. SETUP & DRY RUN
-        // We calculate the TOTAL updates over the 5 steps to report accurate throughput.
-        let (start_svo, start_ws) = setup_unstable_svo(size, seed);
+        // We calculate the TOTAL updates over the steps to report accurate throughput.
+        let start_svo = setup_unstable_svo(size, seed);
 
         let mut temp_svo = start_svo.clone();
-        let mut temp_ws = start_ws.clone(); // Clone buffers for dry run
+        let mut temp_ws = SparseWorkspace::default();
+        temp_ws.init(&temp_svo);
         let mut total_updates = 0u64;
 
-        // Perform Dry Run of 5 steps
+        // Perform Dry Run of steps
         for _ in 0..STEPS_PER_ITER {
             let (next, stats) = temp_svo.step_terrain_with_stats(&mut temp_ws);
             temp_svo = next;
@@ -112,7 +108,7 @@ fn bench_svo_physics_burst(c: &mut Criterion) {
         }
 
         // Configure Throughput:
-        // "Elements" = Total distinct voxel updates performed in the 5-step sequence
+        // "Elements" = Total distinct voxel updates performed in the step sequence
         group.throughput(Throughput::Elements(total_updates));
 
         eprintln!(
@@ -126,7 +122,8 @@ fn bench_svo_physics_burst(c: &mut Criterion) {
                 // A. RESET STATE
                 // We must start from the exact same initial SVO every iteration.
                 let mut current_svo = start_svo.clone();
-                let mut current_ws = start_ws.clone();
+                let mut current_ws = SparseWorkspace::default();
+                current_ws.init(&current_svo);
 
                 // B. RUN BURST
                 for _ in 0..STEPS_PER_ITER {
