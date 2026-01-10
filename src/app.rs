@@ -470,35 +470,91 @@ impl SvoApp {
                     .inner_margin(8.0)
                     .corner_radius(5.0)
                     .show(ui, |ui| {
+                        // FPS display with conditional decimal
                         ui.horizontal(|ui| {
                             ui.label(RichText::new("FPS:").strong().color(Color32::LIGHT_GRAY));
+                            let fps_str = if self.fps < 10.0 {
+                                format!("{:.1}", self.fps)
+                            } else {
+                                format!("{:.0}", self.fps)
+                            };
                             ui.label(
-                                RichText::new(format!("{:3.0}", self.fps))
+                                RichText::new(fps_str)
                                     .strong()
                                     .color(Color32::WHITE),
                             );
                         });
                         ui.add_space(1.0);
+                        
+                        // SIM display
                         ui.horizontal(|ui| {
                             if self.sim_paused {
                                 ui.label(RichText::new("SIM:").strong().color(Color32::LIGHT_GRAY));
                                 ui.label(RichText::new("PAUSED").color(Color32::RED));
                             } else {
                                 ui.label(RichText::new("SIM:").strong().color(Color32::LIGHT_GRAY));
+                                let tps_str = if self.real_tps < 10.0 {
+                                    format!("{:.1}", self.real_tps)
+                                } else {
+                                    format!("{:.0}", self.real_tps)
+                                };
                                 ui.label(
-                                    RichText::new(format!("{:3.0}", self.real_tps))
+                                    RichText::new(tps_str)
                                         .color(Color32::GREEN),
                                 );
-                                // Show changed cells count
-                                if self.current_stats.changed_cells > 0 {
-                                    ui.label(
-                                        RichText::new(format!("({})", self.current_stats.changed_cells))
-                                            .size(10.0)
-                                            .color(Color32::YELLOW),
-                                    );
-                                }
                             }
                         });
+                        
+                        // Scheduled/Changed cells
+                        if !self.sim_paused {
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new("  ").size(10.0)); // indent
+                                ui.label(
+                                    RichText::new(format!("S:{}", self.current_stats.scheduled_count))
+                                        .size(10.0)
+                                        .color(Color32::LIGHT_BLUE),
+                                );
+                                ui.label(
+                                    RichText::new(format!("Δ:{}", self.current_stats.changed_cells))
+                                        .size(10.0)
+                                        .color(Color32::YELLOW),
+                                );
+                            });
+                            
+                            // Chunks: active / total
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new("  ").size(10.0)); // indent
+                                ui.label(
+                                    RichText::new(format!(
+                                        "C:{}/{}",
+                                        self.current_stats.active_chunks,
+                                        self.current_stats.total_chunks
+                                    ))
+                                    .size(10.0)
+                                    .color(Color32::LIGHT_GREEN),
+                                );
+                            });
+                        }
+                        
+                        ui.add_space(2.0);
+                        
+                        // Render mode
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("MODE:").size(10.0).color(Color32::GRAY));
+                            let mode_name = match self.mode {
+                                0 => "Full",
+                                1 => "Raw",
+                                2 => "Heat",
+                                _ => "?",
+                            };
+                            ui.label(
+                                RichText::new(mode_name)
+                                    .size(10.0)
+                                    .color(Color32::LIGHT_GRAY),
+                            );
+                        });
+                        
+                        // Position
                         ui.horizontal(|ui| {
                             ui.label(RichText::new("POS:").size(10.0).color(Color32::GRAY));
                             ui.vertical(|ui| {

@@ -588,6 +588,10 @@ pub struct StepStats {
     pub chunks_flushed: u32,
     pub cache_hits: u64,
     pub cache_misses: u64,
+    /// Total number of chunks in the world
+    pub total_chunks: u32,
+    /// Number of chunks currently active (loaded in cache)
+    pub active_chunks: u32,
 }
 
 #[inline(always)]
@@ -765,6 +769,10 @@ impl Svo {
         // Update stats from cache
         stats.cache_hits = workspace.cache.stats.hits;
         stats.cache_misses = workspace.cache.stats.misses;
+        
+        // Update chunk stats
+        stats.total_chunks = workspace.chunks_per_axis.pow(3);
+        stats.active_chunks = workspace.cache.loaded_count() as u32;
 
         // --- Finalize: Build new SVO from dirty chunks ---
         if dirty_min.x > dirty_max.x {
