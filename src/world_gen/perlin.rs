@@ -10,15 +10,15 @@ use crate::{
     GlobalConfig,
 };
 
-#[derive(Args, Debug, Clone, Default)]
-pub struct Config {
-    #[arg(long, default_value_t = 1.0)]
+#[derive(clap::Args, Debug, Clone, Default)]
+pub struct PerlinConfig {
+    #[arg(long = "perlin-terrain-scale", default_value_t = 1.0)]
     pub terrain_scale: f64,
 
-    #[arg(long, default_value_t = 0.25)]
+    #[arg(long = "perlin-height-scale", default_value_t = 0.25)]
     pub height_scale: f64,
 
-    #[arg(long, default_value_t = 0.1)]
+    #[arg(long = "perlin-height-bias", default_value_t = 0.1)]
     pub height_bias: f64,
 }
 
@@ -35,7 +35,7 @@ pub struct PerlinWorld {
     c3d: Perlin,
 }
 
-pub fn create(global: &GlobalConfig, local: &Config) -> PerlinWorld {
+pub fn create(global: &GlobalConfig, local: &PerlinConfig) -> PerlinWorld {
     PerlinWorld::new(
         global.size,
         global.seed,

@@ -8,10 +8,10 @@ use crate::{
     svo::VoxelSource,
 };
 
-#[derive(Args, Debug, Clone, Default)]
-pub struct Config {
+#[derive(clap::Args, Debug, Clone, Default)]
+pub struct RandomConfig {
     /// The probability (0.0 to 1.0) that a block appears at any given coordinate.
-    #[arg(long, default_value_t = 0.1)]
+    #[arg(long = "random-fill-density", default_value_t = 0.1)]
     pub density: f32,
 }
 
@@ -22,7 +22,7 @@ pub struct RandomWorld {
     pub density_threshold: u64,
 }
 
-pub fn create(global: &GlobalConfig, local: &Config) -> RandomWorld {
+pub fn create(global: &GlobalConfig, local: &RandomConfig) -> RandomWorld {
     // Clamp density between 0.0 and 1.0
     let d = local.density.clamp(0.0, 1.0);
     // Map 0.0-1.0 to 0-u64::MAX
