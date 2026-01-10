@@ -30,6 +30,7 @@ fn main() {
                 let stem = path.file_stem().unwrap().to_string_lossy();
                 let mod_name = stem.to_string();
                 let pascal_name = to_pascal_case(&mod_name);
+                let config_struct_name = format!("{}Config", pascal_name); // e.g., DebugConfig
                 let nice_title = format!("{} World", to_title_case(&mod_name));
 
                 // 1. Module Declaration
@@ -47,12 +48,10 @@ fn main() {
                 enum_variants.push(format!("    {},", pascal_name));
 
                 // 3. Struct Field
+                // Expects module::PascalConfig (e.g. debug::DebugConfig)
                 struct_fields.push(format!(
-                    "    #[command(flatten, next_help_heading = \"{}\")] pub {}_cfg: {}::{}Config,",
-                    nice_title,
-                    mod_name,
-                    mod_name,
-                    to_title_case(&mod_name)
+                    "    #[command(flatten, next_help_heading = \"{}\")] pub {}_cfg: {}::{},",
+                    nice_title, mod_name, mod_name, config_struct_name
                 ));
 
                 // 4. Build Match Arm
@@ -63,8 +62,13 @@ fn main() {
 
                 // 5. Parse File for UI and Defaults
                 let content = fs::read_to_string(&path).unwrap_or_default();
-                let (ui_code, defaults) =
-                    parse_struct_for_ui_and_defaults(&content, &format!("self.{}_cfg", mod_name));
+
+                // FIX: Pass the expected struct name to the parser
+                let (ui_code, defaults) = parse_struct_for_ui_and_defaults(
+                    &content,
+                    &format!("self.{}_cfg", mod_name),
+                    &config_struct_name,
+                );
 
                 ui_match_arms.push(format!(
                     "            WorldKind::{} => {{ \n{} \n            }}",
@@ -125,8 +129,12 @@ fn main() {
     fs::write(&dest_path, code).unwrap();
 }
 
-// Returns (UI Code, Default Init Code)
-fn parse_struct_for_ui_and_defaults(content: &str, self_prefix: &str) -> (String, String) {
+// FIX: Added `target_struct_name` parameter to find specific structs (e.g. DebugConfig)
+fn parse_struct_for_ui_and_defaults(
+    content: &str,
+    self_prefix: &str,
+    target_struct_name: &str,
+) -> (String, String) {
     let mut ui_stmts = Vec::new();
     let mut default_stmts = Vec::new();
 
@@ -140,7 +148,10 @@ fn parse_struct_for_ui_and_defaults(content: &str, self_prefix: &str) -> (String
     while let Some(line) = lines.next() {
         let trimmed = line.trim();
 
-        if trimmed.starts_with("pub struct Config") {
+        // FIX: Check for generic "Config" OR the specific "DebugConfig"
+        if trimmed.starts_with("pub struct Config")
+            || trimmed.starts_with(&format!("pub struct {}", target_struct_name))
+        {
             inside_config = true;
             continue;
         }
@@ -265,3 +276,4 @@ fn capitalize(s: &str) -> String {
         Some(f) => f.to_uppercase().collect::<String>() + c.as_str(),
     }
 }
+

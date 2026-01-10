@@ -28,7 +28,7 @@ use wgpu::CommandEncoderDescriptor;
 use winit::{
     application::ApplicationHandler,
     dpi::LogicalSize,
-    event::{DeviceEvent, ElementState, KeyEvent, WindowEvent},
+    event::{DeviceEvent, ElementState, KeyEvent, MouseButton, WindowEvent},
     event_loop::ActiveEventLoop,
     keyboard::{KeyCode, PhysicalKey},
     window::{CursorGrabMode, Fullscreen, Window, WindowId},
@@ -226,7 +226,7 @@ impl SvoApp {
         self.renderer.take();
         self.window.take();
     }
-    
+
     fn configure_egui_style(ctx: &egui::Context) {
         let mut visuals = Visuals::dark();
         visuals.window_corner_radius = CornerRadius::same(10);
@@ -278,7 +278,7 @@ impl SvoApp {
                 self.renderer.as_mut().unwrap().update_svo(&gpu_svo);
                 let _ = self.tx_cmd.send(SimCommand::Reset(new_svo));
 
-                // Unpause simulation if enabled
+                // Unpause simulation if enabled (Restore State)
                 self.sim_paused = false;
                 if !self.sim_disabled {
                     let _ = self.tx_cmd.send(SimCommand::SetPaused(false));
@@ -291,8 +291,13 @@ impl SvoApp {
                 );
                 self.gen_state.is_building = false;
                 self.phase = AppPhase::Simulation;
+
+                // Regain Focus
                 self.mouse_captured = true;
                 set_mouse_capture(&window, true);
+
+                // Hide settings on successful load so user can play immediately
+                self.show_settings = false;
             }
         }
 
@@ -442,7 +447,7 @@ impl SvoApp {
             Err(wgpu::SurfaceError::OutOfMemory) => {
                 self.shutdown();
                 event_loop.exit();
-            },
+            }
             Err(e) => eprintln!("{:?}", e),
         }
     }
@@ -450,7 +455,6 @@ impl SvoApp {
     fn render_sim_ui(&mut self, ctx: &egui::Context) {
         egui::Area::new(egui::Id::new("hud_stats"))
             .fixed_pos(egui::pos2(10.0, 10.0))
-            .default_width(100.0)
             .show(ctx, |ui| {
                 ui.visuals_mut().widgets.noninteractive.bg_fill = Color32::from_black_alpha(150);
                 Frame::default()
@@ -565,7 +569,7 @@ impl SvoApp {
                                 ui.label("Q");
                                 ui.label("Quit");
                                 ui.end_row();
-                                
+
                                 ui.label("ESC / Click");
                                 ui.label("Toggle Free Mouse");
                                 ui.end_row();
@@ -644,7 +648,11 @@ impl SvoApp {
                             let sizes = [64, 128, 256, 512, 1024, 2048, 4096, 8192];
                             let current_size = sizes[self.gen_state.size_index];
                             ui.horizontal(|ui| {
-                                ui.label(format!("{}", current_size));
+                                // FIX: Reserve fixed width to prevent slider oscillation
+                                ui.add_sized(
+                                    [40.0, 20.0],
+                                    egui::Label::new(format!("{}", current_size)),
+                                );
                                 ui.add(
                                     egui::Slider::new(&mut self.gen_state.size_index, 0..=7)
                                         .show_value(false),
@@ -794,6 +802,21 @@ impl ApplicationHandler for SvoApp {
             WindowEvent::RedrawRequested => {
                 self.update_and_render(event_loop);
             }
+            // Handle Click to Capture
+            WindowEvent::MouseInput {
+                state: ElementState::Pressed,
+                button: MouseButton::Left,
+                ..
+            } => {
+                if !ui_wants_input {
+                    if !self.mouse_captured {
+                        self.mouse_captured = true;
+                        if let Some(window) = &self.window {
+                            set_mouse_capture(window, true);
+                        }
+                    }
+                }
+            }
             WindowEvent::KeyboardInput {
                 event:
                     KeyEvent {
@@ -807,7 +830,16 @@ impl ApplicationHandler for SvoApp {
                     if k == KeyCode::Escape { /* Cancel logic */ }
                     return;
                 }
-                if !ui_wants_input || k == KeyCode::F1 || k == KeyCode::Escape || k == KeyCode::F11
+
+                // FIX: If mouse is captured, force input to game, ignoring if UI claims "wants_input"
+                // (This happens if you hover over UI then click to capture - UI still thinks it has hover)
+                let game_input_active = self.mouse_captured;
+
+                if game_input_active
+                    || !ui_wants_input
+                    || k == KeyCode::F1
+                    || k == KeyCode::Escape
+                    || k == KeyCode::F11
                 {
                     self.keys.insert(k);
                 }
@@ -853,7 +885,7 @@ impl ApplicationHandler for SvoApp {
                     KeyCode::KeyQ => {
                         self.shutdown();
                         event_loop.exit();
-                    },
+                    }
                     KeyCode::F1 | KeyCode::Escape => {
                         // Toggle logic for Menu + Mouse Capture
                         if let Some(window) = &self.window {
@@ -918,3 +950,4 @@ impl ApplicationHandler for SvoApp {
         }
     }
 }
+
