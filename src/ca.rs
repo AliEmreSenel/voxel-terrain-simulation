@@ -655,68 +655,82 @@ impl Svo {
         let mut dirty_min = IVec3::splat(n as i32);
         let mut dirty_max = IVec3::splat(-1);
 
+        // Group events by Y coordinate for layer-by-layer processing (bottom to top)
+        // This ensures falling voxels don't create gaps
+        let max_y = n as i32;
+        let mut y_layers: Vec<Vec<CellLoc>> = vec![Vec::new(); max_y as usize];
+        
         for loc in events {
-            if !workspace.scheduler.is_valid_event(&loc, current_tick) {
-                continue;
-            }
-            workspace.scheduler.clear_lookup(&loc);
-
             let world_pos = loc.to_world();
-            let chunk_coords = SparseWorkspace::world_to_chunk(world_pos.x, world_pos.y, world_pos.z);
-            
-            if !workspace.cache.is_loaded(chunk_coords) {
-                let chunk = workspace.load_chunk_from_svo(chunk_coords);
-                if let Some(evicted) = workspace.cache.insert(chunk) {
-                    if evicted.dirty {
-                        stats.chunks_flushed += 1;
-                    }
+            let y = world_pos.y.clamp(0, max_y - 1) as usize;
+            y_layers[y].push(loc);
+        }
+
+        // Process from bottom (y=0) to top
+        for layer in y_layers {
+            for loc in layer {
+                if !workspace.scheduler.is_valid_event(&loc, current_tick) {
+                    continue;
                 }
-                stats.chunks_loaded += 1;
-            }
+                workspace.scheduler.clear_lookup(&loc);
 
-            let p = workspace.get_voxel(world_pos.x, world_pos.y, world_pos.z);
-            if ca16::is_air(p) {
-                continue;
-            }
-
-            let rng_seed = splitmix32(
-                (loc.local_idx as u32)
-                    .wrapping_add(current_tick as u32)
-                    .wrapping_add((chunk_coords.x as u32) << 16)
-                    .wrapping_add((chunk_coords.y as u32) << 8)
-                    .wrapping_add(chunk_coords.z as u32)
-            );
-
-            let rule_result = {
-                let mut local_grid = [0u16; 27];
-                for (i, dz) in (-1i32..=1).enumerate() {
-                    for (j, dy) in (-1i32..=1).enumerate() {
-                        for (k, dx) in (-1i32..=1).enumerate() {
-                            let nx = world_pos.x + dx;
-                            let ny = world_pos.y + dy;
-                            let nz = world_pos.z + dz;
-                            let idx = k + j * 3 + i * 9;
-                            local_grid[idx] = workspace.get_voxel(nx, ny, nz);
+                let world_pos = loc.to_world();
+                let chunk_coords = SparseWorkspace::world_to_chunk(world_pos.x, world_pos.y, world_pos.z);
+                
+                if !workspace.cache.is_loaded(chunk_coords) {
+                    let chunk = workspace.load_chunk_from_svo(chunk_coords);
+                    if let Some(evicted) = workspace.cache.insert(chunk) {
+                        if evicted.dirty {
+                            stats.chunks_flushed += 1;
                         }
                     }
+                    stats.chunks_loaded += 1;
                 }
 
-                let neigh = Neighborhood::new(&local_grid, 13, 3, IVec3::ONE);
-                check_rules(p, &neigh, rng_seed)
-            };
+                let p = workspace.get_voxel(world_pos.x, world_pos.y, world_pos.z);
+                if ca16::is_air(p) {
+                    continue;
+                }
 
-            if let Some(res) = rule_result {
-                apply_sparse_action(
-                    res,
-                    world_pos,
-                    p,
-                    n as i32,
-                    workspace,
-                    &mut stats,
-                    &mut dirty_min,
-                    &mut dirty_max,
-                    current_tick,
+                let rng_seed = splitmix32(
+                    (loc.local_idx as u32)
+                        .wrapping_add(current_tick as u32)
+                        .wrapping_add((chunk_coords.x as u32) << 16)
+                        .wrapping_add((chunk_coords.y as u32) << 8)
+                        .wrapping_add(chunk_coords.z as u32)
                 );
+
+                let rule_result = {
+                    let mut local_grid = [0u16; 27];
+                    for (i, dz) in (-1i32..=1).enumerate() {
+                        for (j, dy) in (-1i32..=1).enumerate() {
+                            for (k, dx) in (-1i32..=1).enumerate() {
+                                let nx = world_pos.x + dx;
+                                let ny = world_pos.y + dy;
+                                let nz = world_pos.z + dz;
+                                let idx = k + j * 3 + i * 9;
+                                local_grid[idx] = workspace.get_voxel(nx, ny, nz);
+                            }
+                        }
+                    }
+
+                    let neigh = Neighborhood::new(&local_grid, 13, 3, IVec3::ONE);
+                    check_rules(p, &neigh, rng_seed)
+                };
+
+                if let Some(res) = rule_result {
+                    apply_sparse_action(
+                        res,
+                        world_pos,
+                        p,
+                        n as i32,
+                        workspace,
+                        &mut stats,
+                        &mut dirty_min,
+                        &mut dirty_max,
+                        current_tick,
+                    );
+                }
             }
         }
 
