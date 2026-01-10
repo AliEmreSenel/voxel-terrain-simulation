@@ -43,8 +43,3 @@ harness = false  # Disable default harness so Criterion manages it
 [[bench]]
 name = "world_gen_bench"
 harness = false  # Disable default harness so Criterion manages it
-
-
-[profile.release]
-debug = true
-rustflags = ["-Ctarget-cpu=native"]

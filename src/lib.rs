@@ -7,7 +7,7 @@ use clap::Args;
 
 #[derive(Args, Debug, Clone, Copy)]
 pub struct GlobalConfig {
-    #[arg(long, default_value_t = 256)]
+    #[arg(long, default_value_t = 128)]
     pub size: u32,
 
     #[arg(long, default_value_t = 1337)]
