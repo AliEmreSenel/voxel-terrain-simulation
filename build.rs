@@ -48,8 +48,11 @@ fn main() {
 
                 // 3. Struct Field
                 struct_fields.push(format!(
-                    "    #[command(flatten, next_help_heading = \"{}\")] pub {}_cfg: {}::Config,",
-                    nice_title, mod_name, mod_name
+                    "    #[command(flatten, next_help_heading = \"{}\")] pub {}_cfg: {}::{}Config,",
+                    nice_title,
+                    mod_name,
+                    mod_name,
+                    to_title_case(&mod_name)
                 ));
 
                 // 4. Build Match Arm
@@ -262,4 +265,3 @@ fn capitalize(s: &str) -> String {
         Some(f) => f.to_uppercase().collect::<String>() + c.as_str(),
     }
 }
-
