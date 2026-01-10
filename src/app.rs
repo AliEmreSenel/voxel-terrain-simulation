@@ -139,6 +139,7 @@ pub struct SvoApp {
     frame_times: VecDeque<Instant>,
     start_time: Instant,
     real_tps: f32,
+    fps: f32,
 
     // Environment
     sun_auto: bool,
@@ -208,6 +209,7 @@ impl SvoApp {
             frame_times: VecDeque::new(),
             start_time: now,
             real_tps: 0.0,
+            fps: 0.0,
             sun_auto: false,
             gui: None,
             show_settings: true,
@@ -245,6 +247,11 @@ impl SvoApp {
         let now = Instant::now();
         let dt = self.last_frame.elapsed().as_secs_f32();
         self.last_frame = now;
+
+        if dt > 0.0 {
+            let current_fps = 1.0 / dt;
+            self.fps = self.fps * 0.9 + current_fps * 0.1;
+        }
 
         // --- Logic: World Gen ---
         if self.phase == AppPhase::WorldGen && self.gen_state.is_building {
@@ -432,10 +439,19 @@ impl SvoApp {
             .show(ctx, |ui| {
                 ui.visuals_mut().widgets.noninteractive.bg_fill = Color32::from_black_alpha(150);
                 Frame::default()
-                    .fill(Color32::from_black_alpha(100))
+                    .fill(Color32::from_black_alpha(200))
                     .inner_margin(8.0)
                     .corner_radius(5.0)
                     .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("FPS:").strong().color(Color32::LIGHT_GRAY));
+                            ui.label(
+                                RichText::new(format!("{:.0}", self.fps))
+                                    .strong()
+                                    .color(Color32::WHITE),
+                            );
+                        });
+                        ui.add_space(1.0);
                         ui.horizontal(|ui| {
                             ui.label(RichText::new("SIM:").strong().color(Color32::LIGHT_GRAY));
                             ui.label(
