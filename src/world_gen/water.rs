@@ -4,6 +4,7 @@ use noise::{NoiseFn, Perlin};
 use crate::{
     ca::ca16::{self, CellType},
     svo::VoxelSource,
+    utils::spread_bits,
     GlobalConfig,
 };
 
@@ -127,6 +128,64 @@ impl WaterWorld {
 
         None
     }
+
+    /// Optimized buffer fill using Morton ordering
+    pub fn fill_buffer_optimized(&self, x0: u32, y0: u32, z0: u32, buffer: &mut [u16]) {
+        let max_r = self.radius + self.noise_strength;
+        let max_r_sq = max_r * max_r;
+        let noise_freq = 0.02;
+        
+        // Precompute some values for the floor check
+        let floor_stone = ca16::pack(CellType::Stone, 0, ca16::QTY_MAX);
+        let floor_dirt = ca16::pack(CellType::Dirt, 0, ca16::QTY_MAX);
+        let water = ca16::pack(CellType::Water, 0, ca16::QTY_MAX);
+
+        for lz in 0..16u32 {
+            let z_idx_part = spread_bits(lz) << 2;
+            let gz = (z0 + lz) as f64;
+            let dz = gz - self.center_z;
+            let dz_sq = dz * dz;
+            
+            for lx in 0..16u32 {
+                let x_idx_part = spread_bits(lx);
+                let col_idx_base = z_idx_part | x_idx_part;
+                let gx = (x0 + lx) as f64;
+                let dx = gx - self.center_x;
+                let dx_sq = dx * dx;
+                let dx_dz_sq = dx_sq + dz_sq;
+                
+                for ly in 0..16u32 {
+                    let idx = (col_idx_base | (spread_bits(ly) << 1)) as usize;
+                    let gy = (y0 + ly) as f64;
+                    
+                    // Floor check
+                    if gy < self.floor_height {
+                        buffer[idx] = if gy < 1.0 { floor_stone } else { floor_dirt };
+                        continue;
+                    }
+                    
+                    // Quick reject: outside max sphere radius
+                    let dy = gy - self.center_y;
+                    let dist_sq = dx_dz_sq + dy * dy;
+                    
+                    if dist_sq > max_r_sq {
+                        buffer[idx] = 0;
+                        continue;
+                    }
+                    
+                    // Detailed noise check
+                    let n = self.noise.get([gx * noise_freq, gy * noise_freq, gz * noise_freq]);
+                    let distorted_radius = self.radius + (n * self.noise_strength);
+                    
+                    if dist_sq <= distorted_radius * distorted_radius {
+                        buffer[idx] = water;
+                    } else {
+                        buffer[idx] = 0;
+                    }
+                }
+            }
+        }
+    }
 }
 
 impl VoxelSource for WaterWorld {
@@ -211,5 +270,10 @@ impl VoxelSource for WaterWorld {
 
         // Mixed content
         Some(Err(()))
+    }
+
+    fn fill_optimized(&self, x0: u32, y0: u32, z0: u32, buffer: &mut [u16]) -> bool {
+        self.fill_buffer_optimized(x0, y0, z0, buffer);
+        true
     }
 }

@@ -207,6 +207,11 @@ impl VoxelSource for PerlinWorld {
         }
     }
 
+    fn fill_optimized(&self, x0: u32, y0: u32, z0: u32, buffer: &mut [u16]) -> bool {
+        self.fill_buffer_optimized(x0, y0, z0, buffer);
+        true
+    }
+
     fn uniform_hint(
         &self,
         x0: u32,

@@ -2,7 +2,6 @@ use crate::ca::ca16;
 use crate::chunk::{Chunk, CHUNK_SIZE};
 use crate::utils::decode_morton_32;
 use crate::utils::spread_bits;
-use crate::worlds::perlin::PerlinWorld;
 use glam::IVec3;
 use log::debug;
 use rayon::join;
@@ -94,7 +93,7 @@ struct InternalEntry {
 pub struct FastBuilder {
     pub nodes: Vec<Node>,
     pub children: Vec<u32>,
-    leaf_cache: Vec<u32>,
+    leaf_cache: FxHashMap<u16, u32>,  // HashMap for memory efficiency
     table: Vec<Option<InternalEntry>>,
     table_mask: usize,
     count: usize,
@@ -104,24 +103,44 @@ pub struct FastBuilder {
 impl FastBuilder {
     pub fn new(capacity_hint: usize) -> Self {
         let table_cap = (capacity_hint * 2).max(1024).next_power_of_two();
-        let leaf_cache = vec![u32::MAX; 65536];
 
         Self {
             nodes: Vec::with_capacity(capacity_hint),
             children: Vec::with_capacity(capacity_hint * 4),
-            leaf_cache,
+            leaf_cache: FxHashMap::default(),
             table: vec![None; table_cap],
             table_mask: table_cap - 1,
             count: 0,
             empties_cnt: 0,
         }
     }
+    
+    /// Create a minimal builder for small chunks (uses less memory)
+    pub fn new_small() -> Self {
+        Self {
+            nodes: Vec::with_capacity(512),
+            children: Vec::with_capacity(2048),
+            leaf_cache: FxHashMap::default(),
+            table: vec![None; 1024],
+            table_mask: 1023,
+            count: 0,
+            empties_cnt: 0,
+        }
+    }
+
+    /// Clear the builder for reuse without deallocating memory
+    pub fn clear(&mut self) {
+        self.leaf_cache.clear();
+        self.nodes.clear();
+        self.children.clear();
+        self.table.fill(None);
+        self.count = 0;
+        self.empties_cnt = 0;
+    }
 
     #[inline(always)]
     pub fn get_leaf(&mut self, val: u16) -> u32 {
-        let v_idx = val as usize;
-        let cached = self.leaf_cache[v_idx];
-        if cached != u32::MAX {
+        if let Some(&cached) = self.leaf_cache.get(&val) {
             return cached;
         }
 
@@ -132,7 +151,7 @@ impl FastBuilder {
             child_mask: 0,
             value: val,
         });
-        self.leaf_cache[v_idx] = idx;
+        self.leaf_cache.insert(val, idx);
         idx
     }
 
@@ -1211,6 +1230,7 @@ impl Default for MortonBuffer {
 
 thread_local! {
     static TL_MORTON_BUFFER: RefCell<MortonBuffer> = RefCell::new(MortonBuffer::default());
+    static TL_FAST_BUILDER: RefCell<FastBuilder> = RefCell::new(FastBuilder::new(512));
 }
 
 /* ==================================================================================
@@ -1222,11 +1242,17 @@ pub trait VoxelSource {
     fn uniform_hint(&self, _x: u32, _y: u32, _z: u32, _s: u32) -> Option<Result<Option<u16>, ()>> {
         None
     }
+    /// Fill a 16x16x16 buffer in Morton order (default: call voxel() for each position)
     fn fill_morton_buffer(&self, x0: u32, y0: u32, z0: u32, _size: u32, buffer: &mut [u16]) {
         for i in 0..buffer.len() {
             let (x, y, z) = decode_morton_32(i as u32);
             buffer[i] = self.voxel(x0 + x, y0 + y, z0 + z).unwrap_or(0);
         }
+    }
+    /// Optimized buffer fill - override for specialized implementations
+    /// Returns true if optimized path was used, false to fall back to fill_morton_buffer
+    fn fill_optimized(&self, _x0: u32, _y0: u32, _z0: u32, _buffer: &mut [u16]) -> bool {
+        false
     }
 }
 
@@ -1580,9 +1606,8 @@ fn build_iterative_16_dag<S: VoxelSource + 'static>(
     morton_buf.0.resize(COUNT, 0);
     let buffer = &mut morton_buf.0[0..COUNT];
 
-    if let Some(pw) = (src as &dyn std::any::Any).downcast_ref::<PerlinWorld>() {
-        pw.fill_buffer_optimized(x0, y0, z0, buffer);
-    } else {
+    // Try optimized path first, fall back to generic
+    if !src.fill_optimized(x0, y0, z0, buffer) {
         src.fill_morton_buffer(x0, y0, z0, SIZE, buffer);
     }
 

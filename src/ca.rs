@@ -1,6 +1,7 @@
-use crate::chunk::{CellLoc, SparseScheduler, SparseWorkspace};
+use crate::chunk::{CellLoc, SparseScheduler, SparseWorkspace, CHUNK_SIZE};
 use crate::svo::Svo;
 use glam::IVec3;
+use rustc_hash::FxHashSet;
 
 /* ==================== 1. MACROS ==================== */
 
@@ -622,9 +623,49 @@ impl Svo {
         // Tick the cache for LRU
         workspace.cache.tick();
 
-        // --- Bootstrap: Schedule initial cells if first tick ---
+        // --- Bootstrap: Schedule initial chunks if first tick ---
         if workspace.scheduler.current_tick == 0 {
             self.bootstrap_sparse_scheduler(workspace);
+        }
+
+        // --- Handle bootstrap mode: process scheduled chunks ---
+        let current_tick = workspace.scheduler.current_tick + 1;  // Pre-increment for chunk collection
+        if workspace.scheduler.bootstrap_mode {
+            // Collect chunks ready for this tick
+            let ready_chunks = workspace.scheduler.collect_chunks_for_tick(current_tick);
+            
+            // Expand each chunk to individual cell events
+            for chunk_coords in ready_chunks {
+                // Load chunk
+                if !workspace.cache.is_loaded(chunk_coords) {
+                    let chunk = workspace.load_chunk_from_svo(chunk_coords);
+                    if let Some(evicted) = workspace.cache.insert(chunk) {
+                        if evicted.dirty {
+                            stats.chunks_flushed += 1;
+                        }
+                    }
+                    stats.chunks_loaded += 1;
+                }
+                
+                // Schedule all non-air cells in this chunk
+                let world_base = SparseWorkspace::chunk_to_world(chunk_coords);
+                for local_idx in 0..(CHUNK_SIZE * CHUNK_SIZE * CHUNK_SIZE) as usize {
+                    let (lx, ly, lz) = crate::chunk::Chunk::idx_to_local(local_idx);
+                    let wx = world_base.x + lx as i32;
+                    let wy = world_base.y + ly as i32;
+                    let wz = world_base.z + lz as i32;
+                    
+                    let val = workspace.get_voxel(wx, wy, wz);
+                    if !ca16::is_air(val) {
+                        workspace.scheduler.schedule_world(wx, wy, wz, 1);
+                    }
+                }
+            }
+            
+            // Disable bootstrap mode once all chunks are expanded
+            if !workspace.scheduler.has_scheduled_chunks() {
+                workspace.scheduler.bootstrap_mode = false;
+            }
         }
 
         // --- Collect events for this tick ---
@@ -741,33 +782,36 @@ impl Svo {
     }
 
     /// Bootstrap the sparse scheduler with initial non-air cells
+    /// Uses chunk-based scheduling to reduce memory overhead
     fn bootstrap_sparse_scheduler(&self, workspace: &mut SparseWorkspace) {
         let n = self.padded_size;
-        let mut total_scheduled = 0usize;
+        let chunk_size = CHUNK_SIZE;
+        let mut scheduled_chunks = FxHashSet::default();
         
         if let Some(root) = self.root {
-            self.walk_leaves(root, 0, 0, 0, n, &mut |x0, y0, z0, sz, v| {
+            self.walk_leaves(root, 0, 0, 0, n, &mut |x0, y0, z0, _sz, v| {
                 if ca16::is_air(v) {
                     return;
                 }
                 
-                // Schedule all cells in this leaf
-                for z in z0..z0 + sz {
-                    for y in y0..y0 + sz {
-                        for x in x0..x0 + sz {
-                            let loc = CellLoc::from_world(x as i32, y as i32, z as i32);
-                            workspace.scheduler.schedule(loc, 1);
-                            total_scheduled += 1;
-                        }
-                    }
+                // Get chunk containing this leaf and schedule the whole chunk
+                let cx = (x0 / chunk_size) as i32;
+                let cy = (y0 / chunk_size) as i32;
+                let cz = (z0 / chunk_size) as i32;
+                let chunk_coords = IVec3::new(cx, cy, cz);
+                
+                if !scheduled_chunks.contains(&chunk_coords) {
+                    scheduled_chunks.insert(chunk_coords);
+                    workspace.scheduler.schedule_chunk(chunk_coords, 1);
                 }
             });
         }
         
+        // Enable bootstrap mode so the simulation knows to process chunks
+        workspace.scheduler.bootstrap_mode = true;
+        
         #[cfg(debug_assertions)]
-        if total_scheduled > 0 {
-            eprintln!("Bootstrap scheduled {} cells", total_scheduled);
-        }
+        eprintln!("Bootstrap scheduled {} chunks", scheduled_chunks.len());
     }
 }
 

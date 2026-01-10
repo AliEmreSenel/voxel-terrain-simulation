@@ -719,16 +719,20 @@ impl CellLoc {
     }
 }
 
-/// Truly sparse scheduler using FxHashMap for O(1) operations without O(n³) memory
+/// Hybrid scheduler: chunk-level for bulk operations, cell-level for fine updates
 pub struct SparseScheduler {
-    /// Timing wheel buckets, each containing scheduled cells
+    /// Timing wheel buckets for individual cells
     buckets: Vec<Vec<CellLoc>>,
-    /// Sparse lookup: world position -> scheduled tick (using fast hash)
+    /// Sparse lookup for cell deduplication: world position -> scheduled tick
     lookup: FxHashMap<IVec3, u64>,
-    /// World size (voxels per axis) - for bounds checking only
+    /// Chunks scheduled for full processing (used during bootstrap)
+    scheduled_chunks: FxHashMap<IVec3, u64>,
+    /// World size (voxels per axis)
     world_size: u32,
     /// Current simulation tick
     pub current_tick: u64,
+    /// Flag to indicate if we should process scheduled_chunks
+    pub bootstrap_mode: bool,
 }
 
 impl SparseScheduler {
@@ -740,8 +744,10 @@ impl SparseScheduler {
         Self {
             buckets,
             lookup: FxHashMap::default(),
+            scheduled_chunks: FxHashMap::default(),
             world_size: 0,
             current_tick: 0,
+            bootstrap_mode: false,
         }
     }
 
@@ -753,10 +759,27 @@ impl SparseScheduler {
 
     pub fn clear(&mut self) {
         self.lookup.clear();
+        self.scheduled_chunks.clear();
         for b in &mut self.buckets {
             b.clear();
         }
         self.current_tick = 0;
+        self.bootstrap_mode = false;
+    }
+
+    /// Schedule a chunk for full processing (used during bootstrap)
+    #[inline]
+    pub fn schedule_chunk(&mut self, chunk_coords: IVec3, delay: u32) {
+        let target_tick = self.current_tick + (delay as u64).max(1);
+        
+        // Check if already scheduled for earlier tick
+        if let Some(&existing) = self.scheduled_chunks.get(&chunk_coords) {
+            if existing <= target_tick {
+                return;
+            }
+        }
+        
+        self.scheduled_chunks.insert(chunk_coords, target_tick);
     }
 
     /// Schedule a cell for future processing
@@ -805,7 +828,7 @@ impl SparseScheduler {
         let bucket_idx = (self.current_tick as usize) & SPARSE_WHEEL_MASK;
         let bucket = &mut self.buckets[bucket_idx];
 
-        if bucket.is_empty() {
+        if bucket.is_empty() && self.scheduled_chunks.is_empty() {
             return false;
         }
 
@@ -813,6 +836,29 @@ impl SparseScheduler {
         bucket.clear();
 
         true
+    }
+
+    /// Collect scheduled chunks for this tick and expand to cells
+    /// Returns iterator over (chunk_coords, tick) pairs ready for processing
+    pub fn collect_chunks_for_tick(&mut self, tick: u64) -> Vec<IVec3> {
+        let mut ready_chunks = Vec::new();
+        
+        // Collect chunks ready for this tick
+        self.scheduled_chunks.retain(|&chunk, &mut scheduled_tick| {
+            if scheduled_tick <= tick {
+                ready_chunks.push(chunk);
+                false // Remove from map
+            } else {
+                true // Keep in map
+            }
+        });
+        
+        ready_chunks
+    }
+
+    /// Check if there are any scheduled chunks
+    pub fn has_scheduled_chunks(&self) -> bool {
+        !self.scheduled_chunks.is_empty()
     }
 
     /// Check if an event is still valid (using world position directly)
