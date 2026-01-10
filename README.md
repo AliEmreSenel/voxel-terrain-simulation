@@ -1,10 +1,10 @@
 # Project Scope
 
-The program acts as a simulation and rendering tool which generates and evolves terrain based on naturalistic cellular automata rules. The project is coded in Rust, with WGSL shaders to leverage GPU support. Moreover, it relies on a high-level declarative language, which is defined internally as a series of replacement rules which determine the state updates based on the neighborhood. Terrain generation and update is decoupled from rendering, allowing the two algorithms to run independently. Three world types are provided for initialization, which can be further customized with world-specific features. Finally, as a program, the codebase can be used as a basis for the simulation of complex and naturally evolving environments, with arbitrary refinement due to efficient data structures, as well as a simulation sandbox for any arbitrary 3D cellular automata rules. 
+The program acts as a simulation and rendering tool which generates and evolves terrain based on naturalistic cellular automata rules. The project is coded in Rust, with WGSL shaders to leverage GPU support. Moreover, it relies on a high-level declarative language, which is defined internally as a series of replacement rules for the different blocks. At each update, information on the surrounding is gathered, to decide how to update a block from its current state. Terrain generation and update is fully independent of rendering, which allows the two algorithms to run independently and at different speeds. We provide a variety of world types, for initialization, which can be further customized with world-specific features. Finally, as a program, the codebase can be used as a basis for the simulation of complex and naturally evolving environments, with support for arbitrary refinement of world size, due to its reliance on octrees and adaptive mesh refinement, as well as a simulation sandbox for any arbitrary 3D cellular automata rules. 
 
-![](img/presentation_video.webm)
+![](img/perlin_world.png)
 
-> Consult the [report](Voxel_Report.pdf) for an overview
+> Consult the [report](Voxel_Report.pdf) for a more technical overview
 
 # Installation and Quickstart
 
@@ -16,22 +16,21 @@ After installing Rust, you can download the repository and compile the code usin
 
 ## Quickstart Parameters
 
-The program can be started from a shell, picking world size and rule set, which determines how rules behave. Consult **#CLI_Documentation** for the full list of commands:
+The program can be started from a shell, with the following command:
 
-- Perlin (Mountains): 
-`cargo run --release -- --size 256 --terrain-scale 1.5 --height-scale 0.5 --world perlin`
+```shell
+cargo run --release
+```
 
-- Perlin (Plains):
-`cargo run --release -- --size 512 --terrain-scale 0.5 --height-scale 0.5 -- world perlin`
+From the program, commands and further options are visible through a simple menu which allows the user to modify terrain parameters, regenerate the world, and vary the time of day. It is also possible to move navigate inside of it with the mouse and WASD keys.
 
-- Debug: flat "blobs" are placed in the air to fall, producing irregular shapes that resemble islands.
- `cargo run --release -- --world debug --sphere-count 300 --max-radius 30 --size 512 --seed 42 --terrain-scale 1.0 `
-- Random: the full volume is filled with random blocks, with density depending on a sparseness parameter, which can be set from from 1 to 0.
+The simulation runs with two speeds: the graphical side, which runs smoothly on the GPU, and the physics update side, which relies on the CPU. Depending on world size, the update schedule runs as fast as possible, depending on the number of voxels which require updating during a "simulation tick". 
 
+In the interface, the number of updates is shown as "SIM" (simulation speed), while "FPS" refers to the number of rendered frames per second. Simulation time grows linearly in surface, as it populates the terrain Octree to a greater extent, while rendering time scales primarily with screen resolution, though water effects and a high number of blocks plays an additional role on performance. 
 
-Note that the simulation runs with two speeds: the graphical side runs as needed on the GPU, while the physics update side runs as fast as possible, given the number of voxels. The number of updates is shown on the name of the window as 'Moving Average TPS', which corresponds to the total of full world updates in the last 10 seconds. Having more blocks will naturally result in lower TPS. 
+To make the simulation run faster, you can reduce the `--size` parameter to a small number such as 128. For reference, a world with `--size 1024` runs on an AMD Ryzen 7 cpu with 16 GB ram, taking 10 additional GB for swap at 0.40 TPS. At the same time, each reduction in size by half, results in approximately a 8x speedup. At the same time, excessive size results in dramatic slowdowns due to the reliance on swap memory instead of ram.
 
-To make the simulation run faster, you can reduce the `--size` parameter to a small number such as 128. For reference, a world with `--size 1024` runs on an AMD Ryzen 7 cpu with 16 GB ram, taking 10 additional GB for swap at 0.40 TPS. Each reduction in size by half, approximately results in an 8x speedup. At the same time, excessive size results in dramatic slowdowns due to the reliance on swap memory instead of ram.
+![](img/perlin_world_menu.png)
 
 ## Full list of CLI parameters:
 
@@ -41,7 +40,7 @@ Natural terrain, generated as layers of stone and dirt using Perlin noise.
 - `--height-scale <f64>` (default: `0.25`) :: Vertical amplitude applied to the noise. Increase for taller mountains / deeper valleys; decrease for flatter terrain.
 - `--height-bias <f64>` (default: `0.1`) :: Constant offset applied to the height before material layers are chosen. Use this to shift the average terrain up/down (e.g., raise/lower the “sea level” or the general ground plane).
 
-![](img/perlin_world.png)
+![](img/mountain_riverside.png)
 
 **Debug World** (`--world debug`)
 
@@ -89,9 +88,11 @@ In the project, we implemented rules to model some natural phenomena of land ero
 
 [Tree growth](img/tree_growth.webm) can be observed in real time.
 
-# Extend the rules
+# Extending the rules
 
-The automata rules are loosely hardcoded: it is possible to quickly define new behaviors by replacing the rules and the terrain generation function. For a quick reference on how the macro language is used, we provide the implementation of Conway's Game of Life, embedded in 3d. Naturally, changing the code from natural to 
+The automata rules are loosely hardcoded: it is possible to quickly define new behaviors and blocks by simply creating a new world type as a `.rs` file in the `src/world_gen/` folder. This involves defining the world generation function and defining new blocks and block colors. Using an extended macro system, new code is dynamically produced to define the user menu and handle all customizations, such as passing block colors to the GPU. 
+
+For a quick reference on how the macro language is used, we provide the implementation of Conway's Game of Life, embedded in 3d. Colors 
 
 ```rust
 define_voxel_registry! {
@@ -121,4 +122,4 @@ define_automata! {
 }
 ```
 
-Additional utilities are also present, such as water flow and solid transport, as well checks for the block above or below. We also include support for 'directional' rules (eg. change A->B if the block **to its right** of A has type B). 
+Additional utilities are also present for the Perlin world. For example, we opted to define water physics and solid transport relating to gravity separately for performance reasons: these functions can be readily accessed as a reference. It should be noted that the current rule set supports directional rules, which are much more complex and flexible than what is needed to encode Conway's Game of Life: the macro language within the code supports, such as block updates which react to modifications from one side, but not from the other (eg. change A->B if the block **to its right** of A has type B). 
