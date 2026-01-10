@@ -68,7 +68,7 @@ impl DebugWorld {
         seed: u32,
         stone_thickness: u32,
         blob_count: u32,
-        min_radius: u32,
+        mut min_radius: u32,
         max_radius: u32,
     ) -> Self {
         // 1. Setup RNGs
@@ -81,6 +81,9 @@ impl DebugWorld {
 
         // Constants for blob shape
         let distortion_factor = 0.4; // Max distortion (+/- 40%)
+        if min_radius > max_radius {
+            min_radius = max_radius;
+        }
         let min_factor = 1.0 - distortion_factor;
         let max_factor = 1.0 + distortion_factor;
 
