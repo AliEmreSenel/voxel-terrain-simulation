@@ -3,8 +3,6 @@ use crate::svo::Svo;
 use glam::IVec3;
 use rustc_hash::FxHashSet;
 
-/* ==================== 1. MACROS ==================== */
-
 #[macro_export]
 macro_rules! define_voxel_registry {
     (
@@ -305,7 +303,6 @@ macro_rules! define_automata {
     };
 }
 
-/* ==================== 2. REGISTRY DEFINITION ==================== */
 define_voxel_registry! {
     materials {
         Air   = 0 => { color: [0.0, 0.0, 0.0, 0.0] },
@@ -334,7 +331,6 @@ define_voxel_registry! {
     }
 }
 
-/* ==================== 3. AUTOMATA RULES ==================== */
 define_automata! {
     registry: ca16,
     neighborhood: Neighborhood as n,
@@ -562,8 +558,6 @@ define_automata! {
     }
 }
 
-/* ==================== 4. SPARSE CHUNK-BASED SIMULATION ==================== */
-
 /// Statistics for simulation step
 #[derive(Clone, Copy, Debug, Default)]
 pub struct StepStats {
@@ -648,7 +642,7 @@ impl Svo {
             }
         }
 
-        let mut events = Vec::new();
+        let mut events: Vec<CellLoc> = Vec::new();
         let has_events = workspace.scheduler.collect_batch(&mut events);
 
         if !has_events {

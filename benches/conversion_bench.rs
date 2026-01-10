@@ -9,7 +9,7 @@ use svo_gpu::svo::Svo;
 // CONFIGURATION
 // =========================================================================
 
-const SIZES: [u32; 5] = [16, 32, 64, 128, 256];
+const SIZES: [u32; 3] = [128, 256, 512];
 // We test two data patterns:
 // 1. CHAOS: Worst-case scenario (random noise, no compression possible).
 // 2. STRUCTURED: Realistic scenario (large solid chunks, high compression).
