@@ -292,9 +292,11 @@ impl SvoApp {
                 self.gen_state.is_building = false;
                 self.phase = AppPhase::Simulation;
 
-                self.mouse_captured = true;
-                set_mouse_capture(&window, true);
-                self.show_settings = false;
+                // Keep settings visible and mouse free after generation/reset
+                // so user can see the result
+                self.mouse_captured = false;
+                set_mouse_capture(&window, false);
+                self.show_settings = true;
             }
         }
 
