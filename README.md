@@ -98,7 +98,7 @@ In the project, we implemented rules to model some natural phenomena of land ero
 
 # Extending the rules
 
-The automata rules are loosely hardcoded: it is possible to quickly define new behaviors and voxels by simply creating a new world type as a `.rs` file in the `src/world_gen/` folder. This involves defining the world generation function and defining new voxels and voxel colors. Using an extended macro system, new code is dynamically produced to define the user menu and handle all customizations, such as passing voxel colors to the GPU.
+The automata rules are loosely hardcoded: it is possible to quickly define new behaviors and voxels by simply creating a new world type as a `.rs` file in the `src/world_gen/` folder. This involves defining the world generation function and defining new voxels and voxel colors. Using an extended macro/build system, new code is dynamically produced to define the user menu and handle all customizations, such as passing voxel colors to the GPU.
 
 For a quick reference on how the macro language is used, we provide the implementation of Conway's Game of Life, embedded in 3d. Colors
 
