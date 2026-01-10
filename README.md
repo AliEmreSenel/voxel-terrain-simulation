@@ -32,7 +32,9 @@ To make the simulation run faster, you can reduce the `size` parameter to a smal
 
 ![](img/perlin_world_menu.png)
 
-## Full list of CLI parameters:
+## Full list of World parameters:
+
+We implemented the generation of multiple world kinds in order to view more easily the range of patterns that were implemented through the Cellular Automata rules. Moreover, 
 
 **Perlin World**
 Natural terrain, generated as layers of stone and dirt using Perlin noise.
@@ -82,8 +84,6 @@ In the project, we implemented rules to model some natural phenomena of land ero
 
 **Water Physics**: large masses of water flow spread evenly, resulting in puddles, lakes or oceans. Leftover patches of water are made to evaporate, though for all other water behaviors, mass is conserved. Flow is coded as a function for performance reasons. In addition, water update appears slow compared to the other blocks, though
 
-![](img/water_flow.webm)
-
 **Dirt, Mud, Sand and Gravel Cycle**: it is possible for dirt to transform, depending on the amount of water in the proximity. This creates more realistic biomes near water.
 
 ![](img/muddy_river_bank.png)
@@ -92,8 +92,6 @@ In the project, we implemented rules to model some natural phenomena of land ero
 
 **Shrubs and Tree growth**: dense areas of grass may turn into shrubs and eventually trees, which develop foliage in irregular patterns. Since local CA rules cannot react to distant, 
 ![](img/procedural_trees.png)
-
-[Tree growth](img/tree_growth.webm) can be observed in real time.
 
 # Extending the rules
 
