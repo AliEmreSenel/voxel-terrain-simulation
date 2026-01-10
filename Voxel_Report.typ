@@ -7,8 +7,8 @@
   columns: 2,
   margin: (
   top: 4em,
-  bottom: 4em,
-  x: 4em,
+  bottom: 3em,
+  x: 3em,
 )
 )
 #show title: set text(size: 14pt)
@@ -65,7 +65,7 @@ Finally, the loop schedules all the neighbors of a "changed" voxel for update in
 
 = Challenges
 
-The combination of many interactive elements was challenging in the code, as user input, render and update all have to combine seamlessly. In addition, enforcing determinism is necessary for self-consistency, such as conservation of mass, but reduces heavily the ability to parallelize the simulation. "Good" natural rules must also be developed, guaranteeing a balance between _fixed point dynamics_ and _attractors_, to avoid the simulation going stale too quickly. The other unexpected balancing issue comes from the update timings: different objects move at different rates, which must be accounted for in timing and physics. In fact, we allowed ourselves some concessions in synchronizing of time scales (ie. compare speed between water and grass), opting for a more stylized system so it felt more alive (gravity and water are slow, and the world mostly converges). Finally, the constraint of only using locality-based rules made it impossible to hardcode effects that depend on the state of the world beyond the neighborhood: there is no "transitive physics", such as overhangs holding some voxels before collapsing: instead, all unsupported voxels fall, which produces a "delayed fall" effect due to updates having to chain together. We also introduced chances to cover the lack of distant interaction: falling voxels may fall to any near position with equal probability, while always have a chance of spreading, assuming a sufficient number of neighbors, resulting in irregular shapes and "expansion" beyond the originating tree trunk.
+The combination of many interactive elements was challenging in the code, as user input, render and update all have to combine seamlessly. In addition, enforcing determinism is necessary for self-consistency, such as conservation of mass, but reduces heavily the ability to parallelize the simulation. "Good" natural rules must also be developed, guaranteeing a balance between _fixed point dynamics_ and _attractors_, to avoid the simulation going stale too quickly. The other unexpected balancing issue comes from the update timings: different objects move at different rates, which must be accounted for in timing and physics. In fact, we allowed ourselves some concessions in synchronizing of time scales (ie. water speed is slower by orders of magnitude compared to gravity or vegetation dynamics), opting for a more stylized system so it felt more alive (gravity and water are slow, and the world mostly converges). Finally, the constraint of only using locality-based rules made it impossible to hardcode effects that depend on the state of the world beyond the neighborhood: there is no "transitive physics", such as overhangs holding some voxels before collapsing: instead, all unsupported voxels fall, which produces a "delayed fall" effect due to updates having to chain together. We also introduced chances to cover the lack of distant interaction: falling voxels may fall to any near position with equal probability, while always have a chance of spreading, assuming a sufficient number of neighbors, resulting in irregular shapes and "expansion" beyond the originating tree trunk.
 
 #align(center)[
   #figure(
@@ -94,4 +94,15 @@ The project hosts a large variety of technical optimizations in the generation, 
 
 In the code, we also some used meta-programming technique to produce utility functions dynamically, in order to guarantee the ability to extend the update rules with new world generation, which are parsed at pre- The automata rules are loosely hardcoded: it is possible to quickly define new behaviors and voxels by simply creating a new world type as a `.rs` file in the `src/world_gen/` folder. This involves defining the world generation function and defining new voxels and voxel colors. Using an extended macro system, new code is dynamically produced to define the user menu and handle all customizations, such as passing voxel colors to the GPU.
 
-Some extensions to the codebase would involve time-based dynamics as opposed to tick updates, as tick update rules are harder and less intuitive to develop, since they involve visualizing the dynamics of the voxels as dynamics in time. Moreover, a different implementation of the water logic may help improve its behavior, as current rules produce "melting ice-cube" behavior, which does not look real enough, especially when comparing its behavior with the other voxels, which "sprout" and "die" at a much higher rate.
+#align(center)[
+  #figure(
+    image("img/muddy_river_bank.png", width: 100%),
+    numbering: none,
+    caption: [
+      #set text(style: "italic")
+      Mountain riverside
+    ],
+  )
+]
+
+Some extensions to the codebase would involve looking into parallelizing the simulation ticks to improve performance and potentially create even more complex rulesets. Moreover, a different implementation of the water logic may help improve its behavior, as current rules produce "melting ice-cube" behavior, which does not look real enough, especially when comparing its behavior with the other voxels, which "sprout" and "die" at a much higher rate. Additionally, researching how to apply some rule over larger uniform areas of the voxel octree taking advantage of sparsity to improve performance.
