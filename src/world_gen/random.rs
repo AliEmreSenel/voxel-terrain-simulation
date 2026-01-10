@@ -8,7 +8,7 @@ use crate::{
     svo::VoxelSource,
 };
 
-#[derive(clap::Args, Debug, Clone, Default)]
+#[derive(Args, Debug, Clone, Default)]
 pub struct RandomConfig {
     /// The probability (0.0 to 1.0) that a block appears at any given coordinate.
     #[arg(long = "random-fill-density", default_value_t = 0.1)]

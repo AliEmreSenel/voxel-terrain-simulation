@@ -30,7 +30,7 @@ struct SpatialGrid {
     cell_indices: Vec<u32>,
 }
 
-#[derive(clap::Args, Debug, Clone, Default)]
+#[derive(Args, Debug, Clone, Default)]
 pub struct DebugConfig {
     #[arg(long = "debug-stone-thickness", default_value_t = 1)]
     pub stone_thickness: u32,

@@ -19,7 +19,6 @@ use crate::{app::SvoApp, gpu::buffers::GpuSvo};
 
 enum SimCommand {
     SetPaused(bool),
-    SetTps(f64),
     Stop,
     Reset(Svo),
 }
@@ -80,7 +79,7 @@ fn main() {
         std::thread::spawn(move || {
             let mut paused = false;
             let mut sim_workspace = SimulationWorkspace::new();
-            let mut tick_dt = Duration::from_secs_f64(1.0 / 150.0);
+            let tick_dt = Duration::from_secs_f64(1.0 / 150.0);
             let mut next_tick = Instant::now();
 
             loop {
@@ -90,12 +89,6 @@ fn main() {
                         SimCommand::SetPaused(p) => {
                             paused = p;
                             next_tick = Instant::now();
-                        }
-                        SimCommand::SetTps(t) => {
-                            if t > 0.0 {
-                                tick_dt = Duration::from_secs_f64(1.0 / t);
-                                next_tick = Instant::now();
-                            }
                         }
                         SimCommand::Reset(new_svo) => {
                             // Totally replace the current SVO

@@ -1,10 +1,3 @@
-use std::{
-    collections::{HashSet, VecDeque},
-    sync::{mpsc, Arc},
-    thread,
-    time::Instant,
-};
-
 use crate::{
     gpu::{buffers::GpuSvo, renderer::Renderer},
     SimCommand,
@@ -18,6 +11,13 @@ use egui_wgpu::{Renderer as EguiRenderer, RendererOptions, ScreenDescriptor};
 use egui_winit::State as EguiWinitState;
 use glam::Vec3;
 use pollster::block_on;
+use std::{
+    collections::{HashSet, VecDeque},
+    sync::{mpsc, Arc},
+    thread,
+    time::Instant,
+};
+use svo_gpu::show_world_gen_ui;
 use svo_gpu::{
     ca::StepStats,
     svo::{BuildProgress, Svo},
@@ -130,8 +130,8 @@ pub struct SvoApp {
 
     // Simulation State
     sim_paused: bool,
+    last_sim_paused: bool,
     sim_disabled: bool,
-    target_tps: f64,
     current_stats: StepStats,
 
     // Timing
@@ -202,8 +202,8 @@ impl SvoApp {
             keys: HashSet::new(),
             mouse_captured: true,
             sim_paused,
+            last_sim_paused: sim_paused,
             sim_disabled: false,
-            target_tps: 150.0,
             current_stats: StepStats::default(),
             last_frame: now,
             frame_times: VecDeque::new(),
@@ -604,7 +604,7 @@ impl SvoApp {
             .fixed_pos(egui::pos2(0.0, 0.0))
             .show(ctx, |ui| {
                 ui.painter()
-                    .rect_filled(ctx.screen_rect(), 0.0, Color32::from_black_alpha(200));
+                    .rect_filled(ctx.content_rect(), 0.0, Color32::from_black_alpha(200));
             });
 
         egui::Window::new("World Generator")
@@ -625,56 +625,16 @@ impl SvoApp {
                     ui.label(RichText::new(status).italics().color(Color32::GRAY));
                     ui.add_space(20.0);
                 } else {
-                    egui::Grid::new("gen_grid")
-                        .num_columns(2)
-                        .spacing([10.0, 10.0])
-                        .show(ui, |ui| {
-                            ui.label("Generator Type:");
-                            egui::ComboBox::from_id_salt("gen_type")
-                                .selected_text(format!("{:?}", self.gen_state.kind))
-                                .show_ui(ui, |ui| {
-                                    for variant in WorldKind::value_variants() {
-                                        ui.selectable_value(
-                                            &mut self.gen_state.kind,
-                                            variant.clone(),
-                                            format!("{:?}", variant),
-                                        );
-                                    }
-                                });
-                            ui.end_row();
-
-                            ui.label("World Size:");
-                            // 64 to 8192 (0-7)
-                            let sizes = [64, 128, 256, 512, 1024, 2048, 4096, 8192];
-                            let current_size = sizes[self.gen_state.size_index];
-                            ui.horizontal(|ui| {
-                                // FIX: Reserve fixed width to prevent slider oscillation
-                                ui.add_sized(
-                                    [40.0, 20.0],
-                                    egui::Label::new(format!("{}", current_size)),
-                                );
-                                ui.add(
-                                    egui::Slider::new(&mut self.gen_state.size_index, 0..=7)
-                                        .show_value(false),
-                                );
-                            });
-                            ui.end_row();
-
-                            ui.label("Seed:");
-                            ui.text_edit_singleline(&mut self.gen_state.seed_input);
-                            ui.end_row();
-
-                            ui.separator();
-                            ui.end_row();
-
-                            // AUTO-GENERATED UI
-                            self.gen_state.params.show_ui(ui, &self.gen_state.kind);
-                        });
+                    show_world_gen_ui!(self, ui);
 
                     ui.add_space(20.0);
                     ui.horizontal(|ui| {
                         if ui.button("Cancel").clicked() {
                             self.phase = AppPhase::Simulation;
+                            self.sim_paused = self.last_sim_paused;
+                            let _ = self
+                                .tx_cmd
+                                .send(SimCommand::SetPaused(self.last_sim_paused));
                             self.mouse_captured = true;
                             set_mouse_capture(window, true);
                         }
@@ -859,6 +819,7 @@ impl ApplicationHandler for SvoApp {
                         self.start_generation();
                     }
                     KeyCode::KeyN => {
+                        self.last_sim_paused = self.sim_paused;
                         self.sim_paused = true;
                         let _ = self.tx_cmd.send(SimCommand::SetPaused(true));
                         if let Some(window) = &self.window {

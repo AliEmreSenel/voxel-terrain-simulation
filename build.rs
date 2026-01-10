@@ -30,7 +30,7 @@ fn main() {
                 let stem = path.file_stem().unwrap().to_string_lossy();
                 let mod_name = stem.to_string();
                 let pascal_name = to_pascal_case(&mod_name);
-                let config_struct_name = format!("{}Config", pascal_name); // e.g., DebugConfig
+                let config_struct_name = format!("{}Config", pascal_name);
                 let nice_title = format!("{} World", to_title_case(&mod_name));
 
                 // 1. Module Declaration
@@ -48,7 +48,6 @@ fn main() {
                 enum_variants.push(format!("    {},", pascal_name));
 
                 // 3. Struct Field
-                // Expects module::PascalConfig (e.g. debug::DebugConfig)
                 struct_fields.push(format!(
                     "    #[command(flatten, next_help_heading = \"{}\")] pub {}_cfg: {}::{},",
                     nice_title, mod_name, mod_name, config_struct_name
@@ -63,15 +62,21 @@ fn main() {
                 // 5. Parse File for UI and Defaults
                 let content = fs::read_to_string(&path).unwrap_or_default();
 
-                // FIX: Pass the expected struct name to the parser
+                // KEY CHANGE: The prefix is now a macro variable path relative to the parent
+                let macro_access_prefix = format!("$parent.gen_state.params.{}_cfg", mod_name);
+
+                // Defaults still run on &mut WorldParams, so they use a simple prefix
+                let default_access_prefix = format!("self.{}_cfg", mod_name);
+
                 let (ui_code, defaults) = parse_struct_for_ui_and_defaults(
                     &content,
-                    &format!("self.{}_cfg", mod_name),
+                    &macro_access_prefix,
+                    &default_access_prefix,
                     &config_struct_name,
                 );
 
                 ui_match_arms.push(format!(
-                    "            WorldKind::{} => {{ \n{} \n            }}",
+                    "                    WorldKind::{} => {{ \n{} \n                    }}",
                     pascal_name, ui_code
                 ));
 
@@ -100,22 +105,69 @@ fn main() {
             pub fn build(&self, global: &crate::GlobalConfig, params: &WorldParams, prog: &mut crate::svo::BuildProgress) -> crate::svo::Svo {{
                 match self {{
                     {build_match_arms}
-                    _ => panic!("No worlds defined"),
                 }}
             }}
         }}
 
         impl WorldParams {{
-            pub fn show_ui(&mut self, ui: &mut egui::Ui, kind: &WorldKind) {{
-                match kind {{
-                    {ui_match_arms}
-                    _ => {{ ui.label("No configuration available."); }}
-                }}
-            }}
-
             pub fn apply_defaults(&mut self) {{
                 {defaults_stmts}
             }}
+        }}
+
+        // MACRO GENERATION
+        // This macro "inlines" the UI code into your application context.
+        // Usage: show_world_gen_ui!(self, ui); 
+        // Requirements: $parent (self) must have a field `gen_state`.
+        #[macro_export]
+        macro_rules! show_world_gen_ui {{
+            ($parent:ident, $ui:ident) => {{
+                egui::Grid::new("gen_grid")
+                    .num_columns(2)
+                    .spacing([10.0, 10.0])
+                    .show($ui, |ui| {{
+                        ui.label("Generator Type:");
+                        egui::ComboBox::from_id_salt("gen_type")
+                            .selected_text(format!("{{:?}}", $parent.gen_state.kind))
+                            .show_ui(ui, |ui| {{
+                                for variant in WorldKind::value_variants() {{
+                                    ui.selectable_value(
+                                        &mut $parent.gen_state.kind,
+                                        variant.clone(),
+                                        format!("{{:?}}", variant),
+                                    );
+                                }}
+                            }});
+                        ui.end_row();
+
+                        ui.label("World Size:");
+                        let sizes = [64, 128, 256, 512, 1024, 2048, 4096, 8192];
+                        let current_size = sizes[$parent.gen_state.size_index];
+                        ui.horizontal(|ui| {{
+                            ui.add_sized(
+                                [40.0, 20.0],
+                                egui::Label::new(format!("{{}}", current_size)),
+                            );
+                            ui.add(
+                                egui::Slider::new(&mut $parent.gen_state.size_index, 0..=7)
+                                    .show_value(false),
+                            );
+                        }});
+                        ui.end_row();
+
+                        ui.label("Seed:");
+                        ui.text_edit_singleline(&mut $parent.gen_state.seed_input);
+                        ui.end_row();
+
+                        ui.separator();
+                        ui.end_row();
+
+                        // Dynamic Config UI based on Kind
+                        match $parent.gen_state.kind {{
+                            {ui_match_arms}
+                        }}
+                    }});
+            }};
         }}
         "#,
         mod_decls = mod_decls.join("\n"),
@@ -129,10 +181,10 @@ fn main() {
     fs::write(&dest_path, code).unwrap();
 }
 
-// FIX: Added `target_struct_name` parameter to find specific structs (e.g. DebugConfig)
 fn parse_struct_for_ui_and_defaults(
     content: &str,
-    self_prefix: &str,
+    macro_prefix: &str,   // e.g. "$parent.gen_state.params.debug_cfg"
+    default_prefix: &str, // e.g. "self.debug_cfg"
     target_struct_name: &str,
 ) -> (String, String) {
     let mut ui_stmts = Vec::new();
@@ -148,7 +200,6 @@ fn parse_struct_for_ui_and_defaults(
     while let Some(line) = lines.next() {
         let trimmed = line.trim();
 
-        // FIX: Check for generic "Config" OR the specific "DebugConfig"
         if trimmed.starts_with("pub struct Config")
             || trimmed.starts_with(&format!("pub struct {}", target_struct_name))
         {
@@ -190,23 +241,22 @@ fn parse_struct_for_ui_and_defaults(
                 let parts: Vec<&str> = trimmed.split(':').collect();
                 if parts.len() >= 2 {
                     let name_part = parts[0].trim().strip_prefix("pub ").unwrap_or("").trim();
-                    // Handle cases like "f32," or "f32 // comment"
                     let type_part_raw = parts[1].trim();
                     let type_part = type_part_raw.split([',', ' ', '/']).next().unwrap_or("");
 
-                    // Add Default Stmt
+                    // Add Default Stmt (Uses simple self prefix)
                     if let Some(def) = &pending_default {
-                        default_stmts.push(format!("{}.{} = {};", self_prefix, name_part, def));
+                        default_stmts.push(format!("{}.{} = {};", default_prefix, name_part, def));
                     }
 
-                    // Add UI Stmt
+                    // Add UI Stmt (Uses Macro prefix)
                     let label = to_title_case(name_part);
-                    let field_access = format!("{}.{}", self_prefix, name_part);
+                    // This generates code like: $parent.gen_state.params.debug_cfg.field
+                    let field_access = format!("{}.{}", macro_prefix, name_part);
 
                     let range_code = if let Some((min, max)) = &pending_range {
                         format!("{}..={}", min, max)
                     } else {
-                        // Intelligent Fallback ranges
                         match type_part {
                             "f32" | "f64" => "0.0..=1.0".to_string(),
                             "u32" | "i32" => "0..=100".to_string(),
@@ -247,7 +297,6 @@ fn parse_struct_for_ui_and_defaults(
                         ui_stmts.push("ui.end_row();".to_string());
                     }
 
-                    // Reset state
                     pending_default = None;
                     pending_range = None;
                 }
@@ -276,4 +325,3 @@ fn capitalize(s: &str) -> String {
         Some(f) => f.to_uppercase().collect::<String>() + c.as_str(),
     }
 }
-

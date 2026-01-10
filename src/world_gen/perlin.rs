@@ -10,15 +10,15 @@ use crate::{
     GlobalConfig,
 };
 
-#[derive(clap::Args, Debug, Clone, Default)]
+#[derive(Args, Debug, Clone, Default)]
 pub struct PerlinConfig {
-    #[arg(long = "perlin-terrain-scale", default_value_t = 1.0)]
+    #[arg(long = "perlin-terrain-scale", default_value_t = 1.0)] // range: 0.0..4.0
     pub terrain_scale: f64,
 
-    #[arg(long = "perlin-height-scale", default_value_t = 0.25)]
+    #[arg(long = "perlin-height-scale", default_value_t = 2.0)] // range: 0.0..3.0
     pub height_scale: f64,
 
-    #[arg(long = "perlin-height-bias", default_value_t = 0.1)]
+    #[arg(long = "perlin-height-bias", default_value_t = 0.1)] // range: -1.0..1.0
     pub height_bias: f64,
 }
 
@@ -114,8 +114,6 @@ impl PerlinWorld {
     }
 
     pub fn fill_buffer_optimized(&self, x0: u32, y0: u32, z0: u32, buffer: &mut [u16]) {
-        let s = self.requested_size as f64;
-        let terrain_scale = self.terrain_scale / s;
         let mut heights = [0.0f64; 256];
 
         // 1. Precompute Heights
